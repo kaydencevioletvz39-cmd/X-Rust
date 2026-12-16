@@ -218,11 +218,42 @@ async fn resolve_freedom(target: &Target, strategy: FreedomResolve) -> Result<Ve
     Ok(ordered)
 }
 
+/// Parses Xray `sendThrough`: empty / unspecified addresses mean "no bind".
+fn parse_send_through(raw: Option<&str>) -> Result<Option<IpAddr>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let ip: IpAddr = s
+        .parse()
+        .with_context(|| format!("sendThrough \"{s}\" is not an IP address"))?;
+    if ip.is_unspecified() {
+        return Ok(None);
+    }
+    Ok(Some(ip))
+}
+
+/// Connects to `remote` from a socket bound to `local` (`sendThrough`).
+async fn connect_from(local: IpAddr, remote: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = if remote.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.bind(SocketAddr::new(local, 0))?;
+    socket.connect(remote).await
+}
+
 struct Outbound {
     tag: String,
     kind: OutboundKind,
     stream: Option<StreamSettings>,
     mux: Option<MuxOutbound>,
+    /// Xray `sendThrough`: source IP for outgoing sockets (freedom outbounds).
+    send_through: Option<IpAddr>,
 }
 
 /// Mux client settings and the pool of live mux connections for one outbound.
@@ -1459,11 +1490,19 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             "outbound protocol \"{other}\" is not supported by this build (supported: freedom, blackhole, vless, vmess, trojan, shadowsocks, socks, http)"
         ),
     };
+    let send_through = parse_send_through(cfg.send_through.as_deref())?;
+    if send_through.is_some() && !matches!(&kind, OutboundKind::Freedom { .. }) {
+        bail!(
+            "sendThrough is only supported for freedom outbounds by this build (protocol \"{}\")",
+            cfg.protocol
+        );
+    }
     Ok(Outbound {
         tag,
         kind,
         stream: cfg.stream_settings.clone(),
         mux: build_mux(cfg)?,
+        send_through,
     })
 }
 
@@ -1907,14 +1946,28 @@ impl Instance {
             OutboundKind::Freedom { domain_strategy } => {
                 let addrs = resolve_freedom(target, *domain_strategy).await?;
                 let mut last_err: Option<std::io::Error> = None;
-                for addr in addrs {
-                    match TcpStream::connect(addr).await {
+                let mut tried = false;
+                for addr in addrs.into_iter().filter(|a| match outbound.send_through {
+                    Some(ip) => ip.is_ipv4() == a.is_ipv4(),
+                    None => true,
+                }) {
+                    tried = true;
+                    let result = match outbound.send_through {
+                        Some(local) => connect_from(local, addr).await,
+                        None => TcpStream::connect(addr).await,
+                    };
+                    match result {
                         Ok(tcp) => {
                             let _ = tcp.set_nodelay(true);
                             return Ok(boxed(tcp));
                         }
                         Err(e) => last_err = Some(e),
                     }
+                }
+                if !tried {
+                    bail!(
+                        "direct connect to {target} failed: no address matches the sendThrough address family"
+                    );
                 }
                 let detail = last_err
                     .map(|e| e.to_string())
@@ -2007,11 +2060,22 @@ impl Instance {
         match &outbound.kind {
             OutboundKind::Freedom { domain_strategy } => {
                 let addrs = resolve_freedom(target, *domain_strategy).await?;
-                let addr = addrs[0];
-                let bind = if addr.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
+                let addr = match outbound.send_through {
+                    Some(ip) => addrs
+                        .iter()
+                        .copied()
+                        .find(|a| a.is_ipv4() == ip.is_ipv4())
+                        .context(
+                            "UDP connect failed: no address matches the sendThrough address family",
+                        )?,
+                    None => addrs[0],
+                };
+                let bind = match outbound.send_through {
+                    Some(ip) => SocketAddr::new(ip, 0),
+                    None if addr.is_ipv4() => {
+                        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                    }
+                    None => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
                 };
                 let socket = UdpSocket::bind(bind).await?;
                 socket

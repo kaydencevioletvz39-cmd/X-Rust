@@ -37,7 +37,7 @@
 | Shadowsocks（AEAD-2017 四种、2022 三种、legacy stream 八种、`none`；TCP+UDP；单/多用户；2022 relay 服务端；SIP003 插件） | ✅ | ✅ | AEAD-2017 与 2022 的 TCP/UDP、单/多用户、PSK 列表、2022 relay（TCP/UDP）与 Mux 双向通过；legacy stream / `none`、SIP003 插件由本地测试覆盖（Xray 配置层不接受 legacy 方法，Xray-core 也不支持 SIP003） |
 | SOCKS5 / SOCKS4 / SOCKS4a | ✅ | ✅（SOCKS5） | CONNECT 与 SOCKS5 `UDP ASSOCIATE` 双向通过；SOCKS5 出站 UDP 支持 freedom / VLESS / VMess / Trojan / Mux |
 | HTTP 代理（CONNECT + 明文 HTTP 转发，可选 Basic 认证） | ✅ | ✅（CONNECT） | 双向通过；明文转发按 HTTP 帧边界处理，支持客户端 keep-alive 与上游连接复用 |
-| freedom / blackhole 出站 | — | ✅ | freedom 支持 `settings.domainStrategy`（AsIs/UseIP/UseIPv4/UseIPv6/UseIPv4v6/UseIPv6v4 及 Force* 变体，按策略过滤/排序系统解析结果并依次尝试连接，未知值报错）；blackhole 已实现但无独立用例 |
+| freedom / blackhole 出站 | — | ✅ | freedom 支持 `settings.domainStrategy`（AsIs/UseIP/UseIPv4/UseIPv6/UseIPv4v6/UseIPv6v4 及 Force* 变体，按策略过滤/排序系统解析结果并依次尝试连接，未知值报错）与出站 `sendThrough`（绑定源 IP；空/`0.0.0.0`/`::` 视为不绑定；非 freedom 出站使用 `sendThrough` 报错）；blackhole 已实现但无独立用例 |
 
 ### 传输与安全
 
@@ -375,7 +375,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 | 检查 | 结果 |
 | --- | --- |
 | `cargo test --lib` | **148 passed**（含 geosite/geoip 解析、source 路由、protocol 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
-| `cargo test --test integration` | **35 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy） |
+| `cargo test --test integration` | **36 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
 | `cargo fmt --all --check` | 通过 |

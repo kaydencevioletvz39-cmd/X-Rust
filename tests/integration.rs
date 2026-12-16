@@ -2552,3 +2552,54 @@ async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Re
     running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freedom_send_through_binds_source_ip_and_validates() -> Result<()> {
+    init_logging();
+    let echo_addr = echo_server().await?.0;
+    let cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom",
+            "sendThrough": "127.0.0.1", "settings": {}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(cfg)?);
+    let running = instance.start().await?;
+    let stream = socks_connect(running.addrs[0], echo_addr).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let payload = b"freedom-send-through";
+    writer.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    reader.read_exact(&mut got).await?;
+    anyhow::ensure!(got == payload, "sendThrough echo mismatch");
+    running.shutdown().await;
+
+    let make = |outbound: Value| -> Config {
+        serde_json::from_value(json!({
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+            "outbounds": [outbound],
+        }))
+        .unwrap()
+    };
+    // Unspecified addresses mean "do not bind".
+    Instance::from_config(make(json!({
+        "protocol": "freedom", "sendThrough": "0.0.0.0", "settings": {}
+    })))
+    .context("sendThrough 0.0.0.0 must load")
+    .unwrap();
+    let err = match Instance::from_config(make(json!({
+        "protocol": "freedom", "sendThrough": "not-an-ip", "settings": {}
+    }))) {
+        Ok(_) => panic!("invalid sendThrough must be rejected"),
+        Err(e) => e,
+    };
+    anyhow::ensure!(format!("{err:#}").contains("sendThrough"), "{err:#}");
+    let err = match Instance::from_config(make(json!({
+        "protocol": "blackhole", "sendThrough": "127.0.0.1", "settings": {}
+    }))) {
+        Ok(_) => panic!("sendThrough on non-freedom must be rejected"),
+        Err(e) => e,
+    };
+    anyhow::ensure!(format!("{err:#}").contains("sendThrough"), "{err:#}");
+    Ok(())
+}

@@ -95,6 +95,9 @@ pub struct OutboundConfig {
     pub protocol: String,
     #[serde(default)]
     pub settings: Value,
+    /// Xray `sendThrough`: source IP to bind outgoing sockets to.
+    #[serde(default)]
+    pub send_through: Option<String>,
     #[serde(default)]
     pub stream_settings: Option<StreamSettings>,
     #[serde(default)]
