@@ -44,3 +44,21 @@ impl Accepted {
         }
     }
 }
+
+impl InboundSession {
+    /// Email of the authenticated user, used for per-user traffic counters
+    /// (`user>>>{email}>>>traffic>>>uplink|downlink`) and the `email:` field
+    /// of access-log lines.
+    ///
+    /// P1/P3 wiring point: carry the authenticated account's email in your
+    /// inbound/session type (for example add `email: Option<String>` to
+    /// `VmessServerSession`, or replace the unit `Vless`/`Trojan` variants
+    /// with `Vless { email: Option<String> }` / `Trojan { email: ... }`) and
+    /// return it here. Returning `None` is fully supported: the connection is
+    /// still proxied and the inbound/outbound tag counters are still updated,
+    /// only the `user>>>...` counters and the access-log `email:` field are
+    /// empty for it.
+    pub fn email(&self) -> Option<&str> {
+        None
+    }
+}

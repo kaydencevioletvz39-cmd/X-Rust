@@ -138,9 +138,8 @@ async fn reality_wrong_short_id_is_not_accepted() -> Result<()> {
         reality::connect(&target, &settings),
     )
     .await;
-    match result {
-        Ok(Ok(_)) => anyhow::bail!("wrong shortId unexpectedly authenticated"),
-        Ok(Err(_)) | Err(_) => {}
+    if let Ok(Ok(_)) = result {
+        anyhow::bail!("wrong shortId unexpectedly authenticated");
     }
     running.shutdown().await;
     Ok(())

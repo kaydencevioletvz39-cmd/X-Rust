@@ -1417,6 +1417,24 @@ async fn connect_with(
     )))
 }
 
+impl crate::protocol::users::UserStore for VmessInbound {
+    fn add_user(
+        &self,
+        tag: &str,
+        user: &crate::protocol::users::DynamicUser,
+    ) -> anyhow::Result<()> {
+        VmessInbound::add_user(self, tag, user)
+    }
+
+    fn remove_user(&self, tag: &str, email: &str) -> anyhow::Result<()> {
+        VmessInbound::remove_user(self, tag, email)
+    }
+
+    fn user_emails(&self, tag: &str) -> Vec<String> {
+        VmessInbound::user_emails(self, tag)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,5 @@
 use crate::address::{read_target_vmess, write_target_vmess};
+use crate::protocol::users::{DynamicUser, UserStore};
 use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
 use crate::transport::vision::{normalize_flow, VisionStream, FLOW_VISION};
@@ -18,19 +19,24 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
         .map(|u| *u.as_bytes())
 }
 
-/// A user supplied at runtime (e.g. through the P4 gRPC HandlerService).
-#[derive(Debug, Clone)]
-pub struct DynamicUser {
-    pub email: String,
-    pub secret: String,
-    pub flow: Option<String>,
-    pub method: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 struct VlessUser {
     email: String,
     flow: String,
+}
+
+impl UserStore for VlessInbound {
+    fn add_user(&self, tag: &str, user: &DynamicUser) -> Result<()> {
+        VlessInbound::add_user(self, tag, user)
+    }
+
+    fn remove_user(&self, tag: &str, email: &str) -> Result<()> {
+        VlessInbound::remove_user(self, tag, email)
+    }
+
+    fn user_emails(&self, tag: &str) -> Vec<String> {
+        VlessInbound::user_emails(self, tag)
+    }
 }
 
 pub struct VlessInbound {

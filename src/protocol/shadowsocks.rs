@@ -2683,3 +2683,21 @@ async fn connect_2022(
         pending_pos: 0,
     }))
 }
+
+impl crate::protocol::users::UserStore for SsInbound {
+    fn add_user(
+        &self,
+        tag: &str,
+        user: &crate::protocol::users::DynamicUser,
+    ) -> anyhow::Result<()> {
+        SsInbound::add_user(self, tag, user)
+    }
+
+    fn remove_user(&self, tag: &str, email: &str) -> anyhow::Result<()> {
+        SsInbound::remove_user(self, tag, email)
+    }
+
+    fn user_emails(&self, tag: &str) -> Vec<String> {
+        SsInbound::user_emails(self, tag)
+    }
+}

@@ -204,6 +204,24 @@ pub async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Ta
     }
 }
 
+impl crate::protocol::users::UserStore for TrojanInbound {
+    fn add_user(
+        &self,
+        tag: &str,
+        user: &crate::protocol::users::DynamicUser,
+    ) -> anyhow::Result<()> {
+        TrojanInbound::add_user(self, tag, user)
+    }
+
+    fn remove_user(&self, tag: &str, email: &str) -> anyhow::Result<()> {
+        TrojanInbound::remove_user(self, tag, email)
+    }
+
+    fn user_emails(&self, tag: &str) -> Vec<String> {
+        TrojanInbound::user_emails(self, tag)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

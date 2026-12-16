@@ -77,16 +77,16 @@
 - Mux.Cool / XUDP（已实现，见 `src/protocol/mux.rs`）
 - Fallbacks
 - sockopt：mark、interface、TFO、拥塞控制、Happy Eyeballs、MPTCP、transparent（tproxy）、acceptProxyProtocol 等
-- Policy / levels
+- Policy / levels —— 部分完成（P4）：`levels."0".connIdle`（空闲超时关闭连接）与 `statsUserUplink/Downlink`、`system.statsInbound*/statsOutbound*` 开关生效；`handshake`、`uplinkOnly`、`downlinkOnly`、`statsUserOnline`、`bufferSize` 只解析不生效；用户只能使用 level 0
 - 反向代理（reverse 的 bridge/portal）
-- Stats / Metrics / gRPC API（Handler、Stats、Routing、Commander 等按基线实现）
-- 日志与访问日志
+- Stats / Metrics / gRPC API —— 部分完成（P4）：`StatsService`（`GetStats` / `QueryStats` / `GetSysStats`）、`HandlerService.AlterInbound`（仅 `AddUserOperation` / `RemoveUserOperation`）、`LoggerService.RestartLogger`，计数器名与 Xray 一致（`user>>>{email}>>>traffic>>>uplink|downlink`、`inbound>>>{tag}>>>...`、`outbound>>>{tag}>>>...`）；Metrics 导出、`RoutingService`、`Commander`、`ObservatoryService`、gRPC Reflection 未实现；动态用户的协议侧实现依赖各协议 inbound 实现 `UserStore`（契约在 `src/protocol/users.rs`）
+- 日志与访问日志 —— 完成（P4）：`log.access` / `log.error` 文件（Xray 行格式，XrayR-rs 解析器可读）、`log.loglevel` 与 `RUST_LOG`、日志轮转自动重开、`SIGHUP` 与 `LoggerService.RestartLogger` 重开
 
 ### L5 配置与运维
 
 - Xray JSON 字段名、默认值、校验规则与错误提示
 - geoip.dat / geosite.dat protobuf 读取
-- CLI：run、-test、-version、-format 等常用能力
+- CLI：run、-test、-version、-format 等常用能力 —— 部分完成（P4）：`run`、`check`（= `-test`）、`--version`、`api`（`statsquery` / `statsget` / `statssys` / `adduser` / `removeuser` / `restartlogger`，自写 h2c gRPC 客户端）；没有 `-format`
 - 与 Xray 相同的监听、再加载/关闭行为（按基线能支持的范围）
 
 ## 3. 架构设计
@@ -279,3 +279,16 @@ struct Link {
 4. 制定互通矩阵格式与兼容性看板。
 5. 建立基准测试环境，记录 Xray 在 RAW/TLS/Vision 下的吞吐与延迟基线。
 6. 冻结“1.0 范围”，按本文件的分层定义完成标准。
+
+## 10. 当前进度（P4：控制面与工程化）
+
+分支 `feat/p4-control`（合并顺序 P4 → P1 → P2 → P3）交付的内容与勾选状态：
+
+- [x] access/error 日志文件：`log.access` / `log.error`，Xray 行格式（`<date> from <ip>:<port> accepted tcp:<host>:<port> [<inbound> >> <outbound>] email: <email>`），接受/拒绝/直连/UDP 关联都写；`log.loglevel` 与 `RUST_LOG`；文件被移走或截断后自动重开；Unix `SIGHUP` 与 gRPC `RestartLogger` 重开
+- [x] 流量统计：`stats` 段开启；按用户 email、入站 tag、出站 tag 计数；`GetStats` / `QueryStats` 支持 reset；`policy` 段解析，`connIdle` 与 stats 开关生效
+- [x] gRPC API（`src/api/`）：`api` 段与 `dokodemo-door` API 入站（明文 h2c，默认 `127.0.0.1`），`StatsService` / `HandlerService.AlterInbound` / `LoggerService.RestartLogger`，未知服务或操作返回 `UNIMPLEMENTED`；`x-rust api` CLI
+- [x] 动态用户契约（`src/protocol/users.rs`）：`DynamicUser` / `UserStore`，`Instance::add_user` / `remove_user` 转发，无 `UserStore` 的入站返回 `UNIMPLEMENTED`；协议 inbound 的 `impl UserStore` 由 P1/P3 各自补齐（未实现前多用户入站只有入站/出站 tag 计数）
+- [x] 工程化：`.github/workflows/ci.yml`（fmt、clippy 门禁含基线 `-A`、lib/integration/control_plane 测试、三平台构建、互通矩阵下载 Xray v1.8.20 与 v26.11.9）；`.github/workflows/release.yml`（`v*` 标签或 dry-run，7 个固定名字资产 `x-rust-linux-amd64|arm64|armv7`、`x-rust-windows-amd64.exe|arm64.exe`、`x-rust-darwin-amd64|arm64`）
+- [x] `tests/xray_interop.py`：跨平台（Linux/macOS/Windows）、固定 Xray-core 1.8.20 与 26.11.9、机器可读 JSON 报告、保留并统一 P1–P3 的场景扩展点（`register(...)` / `CASES`）
+- [x] 基准与稳定性脚本：`scripts/bench.py`（吞吐/并发/延迟）、`scripts/stability_smoke.py`（默认 72 小时，可 `--seconds` 冒烟）、`scripts/verify_control_plane.py`（XrayR-rs 风格配置 + access 日志 + api 统计自检）
+- [ ] 依赖审计（`cargo-deny`、`audit`）、fuzz 目标、Metrics 导出、`policy` 的其余超时

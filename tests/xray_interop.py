@@ -1,21 +1,48 @@
 #!/usr/bin/env python3
-"""Cross-check x-rust against a real Xray-core binary over loopback.
+"""Cross-check x-rust against real Xray-core binaries over loopback.
+
+Works on Linux, macOS and Windows. Only the Python standard library is used.
 
 Usage:
-    set XRAY_BIN=D:\\tools\\xray\\xray.exe
-    set XRUST_BIN=target\\debug\\x-rust.exe
-    python tests\\xray_interop.py
+    # one Xray-core binary (version detected from `xray version`)
+    XRAY_BIN=/path/to/xray XRUST_BIN=target/debug/x-rust python3 tests/xray_interop.py
 
-Every case starts a TCP echo target, then tests both directions:
+    # both pinned kernels (Xray-core v1.8.20 and v26.11.9)
+    XRAY_BIN_1_8_20=/path/to/xray-1.8.20 XRAY_BIN_26_11_9=/path/to/xray-26.11.9 \
+        python3 tests/xray_interop.py
+
+    # explicit flags, filters and a machine-readable report
+    python3 tests/xray_interop.py --version both \
+        --xray-bin-1.8.20 /opt/xray-1.8.20/xray --xray-bin-26.11.9 /opt/xray/xray \
+        --json target/tmp/xray-interop.json vless trojan
+
+Every case starts a TCP (and UDP) echo target, then tests both directions:
   * Xray server  <- x-rust client (SOCKS inbound)
   * x-rust server -> Xray client (SOCKS inbound)
+
+Pinned kernels: Xray-core **1.8.20** and **26.11.9**. Environment variables
+XRAY_BIN_1_8_20 / XRAY_BIN_26_11_9 (or --xray-bin-1.8.20 / --xray-bin-26.11.9)
+select the binaries; a generic XRAY_BIN / --xray-bin is used for every
+requested version that has no dedicated binary. The detected version is always
+reported so a mislabeled binary cannot go unnoticed.
+
+Output: one human-readable line per case and direction, then a final line
+
+    XRAY_INTEROP_RESULT {"tool": "xray_interop", ...}
+
+with the full machine-readable report (also written to --json PATH when given).
+Exit status is 0 only when every case passed in both directions on every
+selected kernel.
 """
-import json
+import argparse
+import base64
 import hashlib
+import json
 import os
+import platform
+import re
 import socket
 import ssl
-import base64
 import subprocess
 import sys
 import tempfile
@@ -24,13 +51,46 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-XRAY = Path(os.environ.get("XRAY_BIN", r"D:\tools\xray\xray.exe"))
-XRUST = Path(os.environ.get("XRUST_BIN", ROOT / "target" / "debug" / "x-rust.exe"))
+EXE = ".exe" if os.name == "nt" else ""
 CERT = ROOT / "tests" / "fixtures" / "localhost.crt"
 KEY = ROOT / "tests" / "fixtures" / "localhost.key"
 UUID = "00112233-4455-6677-8899-aabbccddeeff"
 CERT_SHA256 = hashlib.sha256(ssl.PEM_cert_to_DER_cert(CERT.read_text())).hexdigest()
 
+# The two Xray-core versions this harness is pinned to.
+PINNED_VERSIONS = ("1.8.20", "26.11.9")
+ENV_KEYS = {v: "XRAY_BIN_" + v.replace(".", "_") for v in PINNED_VERSIONS}
+
+
+def default_xrust():
+    return Path(os.environ.get("XRUST_BIN", ROOT / "target" / "debug" / ("x-rust" + EXE)))
+
+
+# ---------------------------------------------------------------------------
+# Scenario registry
+# ---------------------------------------------------------------------------
+
+#: Scenarios to run. Each entry is ``(name, protocol, server_settings,
+#: client_settings, transport)``; see :func:`register`.
+CASES = []
+
+
+def register(name, protocol, server_settings, client_settings, transport):
+    """Adds one interop scenario.
+
+    ``server_settings`` is a dict (or a callable(port) -> dict) used verbatim
+    as the inbound's ``settings``. ``client_settings`` is a callable(port) ->
+    dict producing the outbound's ``settings``. ``transport`` is one of
+    ``tcp``, ``ws``, ``tls``, ``ws-tls`` or ``grpc``. A scenario whose name
+    contains ``-udp`` is driven through SOCKS5 UDP ASSOCIATE instead of a TCP
+    echo.
+    """
+    CASES.append((name, protocol, server_settings, client_settings, transport))
+
+
+# ---------------------------------------------------------------------------
+# Loopback helpers
+# ---------------------------------------------------------------------------
 
 def free_port():
     s = socket.socket()
@@ -94,16 +154,26 @@ def wait_port(port, timeout=8.0):
     return False
 
 
+def recv_exact(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise AssertionError(f"EOF after {len(data)}/{n}")
+        data.extend(chunk)
+    return bytes(data)
+
+
 def probe(proxy_port, target_addr, timeout=15):
     payload = bytes((i * 37 + 11) & 0xFF for i in range(90_000))
     s = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
     s.settimeout(timeout)
     try:
         s.sendall(b"\x05\x01\x00")
-        assert s.recv(2) == b"\x05\x00", "SOCKS greeting failed"
+        assert recv_exact(s, 2) == b"\x05\x00", "SOCKS greeting failed"
         host = socket.inet_aton(target_addr[0])
         s.sendall(b"\x05\x01\x00\x01" + host + target_addr[1].to_bytes(2, "big"))
-        reply = s.recv(10)
+        reply = recv_exact(s, 10)
         assert len(reply) == 10 and reply[:2] == b"\x05\x00", f"SOCKS CONNECT failed: {reply!r}"
 
         sender_error = []
@@ -127,16 +197,6 @@ def probe(proxy_port, target_addr, timeout=15):
         assert bytes(got) == payload, "payload mismatch"
     finally:
         s.close()
-
-
-def recv_exact(sock, n):
-    data = bytearray()
-    while len(data) < n:
-        chunk = sock.recv(n - len(data))
-        if not chunk:
-            raise AssertionError(f"EOF after {len(data)}/{n}")
-        data.extend(chunk)
-    return bytes(data)
 
 
 def probe_udp(proxy_port, target_addr, timeout=15):
@@ -203,69 +263,81 @@ def stream_for(kind):
     raise ValueError(kind)
 
 
-def case(name, protocol, server_settings, client_settings, transport):
-    udp = "-udp" in name
-    srv_stream, cli_stream = stream_for(transport)
-    print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        srv_port, cli_port = free_port(), free_port()
-        xray_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
-        }
-        xrust_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
-            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
-        }
-        run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, udp)
+# ---------------------------------------------------------------------------
+# Kernels
+# ---------------------------------------------------------------------------
 
-    print("OK")
-    print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        srv_port, cli_port = free_port(), free_port()
-        xrust_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
-            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
-        }
-        xray_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}],
-            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
-        }
-        run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, udp)
-    print("OK")
+class Kernel:
+    """One Xray-core binary to compare against."""
+
+    def __init__(self, requested, path):
+        self.requested = requested
+        self.path = Path(path)
+        self.version = detect_xray_version(self.path)
+        self.major = major_version(self.version or requested)
+
+    def label(self):
+        return self.version or self.requested
 
 
-def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
-    configs = {server_kind: td / f"{server_kind}.json", client_kind: td / f"{client_kind}.json"}
+def detect_xray_version(path):
+    try:
+        out = subprocess.run([str(path), "version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"Xray\s+(\d+\.\d+\.\d+)", out)
+    return match.group(1) if match else None
+
+
+def major_version(version):
+    try:
+        return int(str(version).split(".")[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def is_modern(kernel):
+    """Xray 26.x semantics: `pinnedPeerCertSha256` instead of `allowInsecure`,
+    and freedom blocks loopback targets unless `finalRules` allows them."""
+    return kernel.major >= 2
+
+
+def prepare_configs(kernel, server_kind, server_cfg, client_kind, client_cfg):
+    """Applies the per-version configuration differences in place."""
     if server_kind == "xray-server":
         # Xray 26+ blocks private targets by default in freedom. Loopback echo
         # targets are intentional here.
-        server_cfg["outbounds"][0]["settings"] = {"finalRules": [{"action": "allow"}]}
+        if is_modern(kernel):
+            server_cfg["outbounds"][0]["settings"] = {"finalRules": [{"action": "allow"}]}
     if client_kind == "xray-client":
         stream = client_cfg.get("outbounds", [{}])[0].get("streamSettings", {})
         if stream.get("security") == "tls":
             tls = stream.setdefault("tlsSettings", {})
-            if _p1_xray_major_version() < 26:
-                # Xray 1.8.x still accepts allowInsecure.
-                tls.pop("pinnedPeerCertSha256", None)
-                tls["allowInsecure"] = True
-            else:
+            if is_modern(kernel):
                 # Xray 26 removed allowInsecure in favour of certificate pinning.
                 tls.pop("allowInsecure", None)
                 tls["pinnedPeerCertSha256"] = CERT_SHA256
+            else:
+                # Xray 1.8.20 has allowInsecure; the 26.x pin field is ignored
+                # there, so keep the simple insecure flag for the test cert.
+                tls.pop("pinnedPeerCertSha256", None)
+                tls["allowInsecure"] = True
+
+
+# ---------------------------------------------------------------------------
+# Running one direction of one case
+# ---------------------------------------------------------------------------
+
+def _run_pair_new(kernel, xrust, name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
+    configs = {server_kind: td / f"{server_kind}.json", client_kind: td / f"{client_kind}.json"}
+    prepare_configs(kernel, server_kind, server_cfg, client_kind, client_cfg)
     procs = []
     logs = []
     try:
         for kind, cfg in ((server_kind, server_cfg), (client_kind, client_cfg)):
             path = configs[kind]
             path.write_text(json.dumps(cfg), encoding="utf-8")
-            exe = XRAY if kind.startswith("xray") else XRUST
+            exe = kernel.path if kind.startswith("xray") else xrust
             log = open(td / f"{kind}.log", "wb")
             logs.append(log)
             env = os.environ.copy()
@@ -283,18 +355,6 @@ def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port
         else:
             probe(client_port, echo.addr)
     except Exception as e:
-        for log in logs:
-            log.flush()
-        for p in procs:
-            if p.poll() is None:
-                p.kill()
-        for p in procs:
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        for log in logs:
-            log.close()
         detail = ""
         for kind in (server_kind, client_kind):
             p = td / f"{kind}.log"
@@ -314,11 +374,86 @@ def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port
             log.close()
 
 
-def main():
-    if not XRAY.exists() or not XRUST.exists():
-        print(f"missing binary: XRAY_BIN={XRAY} XRUST_BIN={XRUST}")
-        return 2
+def build_direction_configs(protocol, server_settings, client_settings, transport, srv_port, cli_port, direction):
+    """Returns ``(server_kind, server_cfg, client_kind, client_cfg, client_port)``."""
+    udp = "-udp" in direction["name"]
+    srv_stream, cli_stream = stream_for(transport)
+    server_settings = server_settings(srv_port) if callable(server_settings) else server_settings
+    if direction["server_kind"] == "xray-server":
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        }
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
+        }
+        return "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, udp
+    xrust_cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }
+    xray_cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}],
+        "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
+    }
+    return "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, udp
 
+
+def run_case(kernel, xrust, case, quiet=False):
+    """Runs both directions of one scenario; returns a list of result dicts."""
+    name, protocol, server_settings, client_settings, transport = case
+    results = []
+    for direction in (
+        {"name": name, "server_kind": "xray-server", "label": "Xray server <- x-rust client"},
+        {"name": name, "server_kind": "x-rust-server", "label": "x-rust server -> Xray client"},
+    ):
+        started = time.time()
+        result = {
+            "name": name,
+            "protocol": protocol,
+            "transport": transport,
+            "udp": "-udp" in name,
+            "kernel": kernel.label(),
+            "kernel_requested": kernel.requested,
+            "direction": direction["server_kind"],
+            "ok": False,
+            "error": None,
+            "duration_ms": 0,
+        }
+        if not quiet:
+            print(f"[{kernel.label()}] [{name}] {direction['label']} ... ", end="", flush=True)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                srv_port, cli_port = free_port(), free_port()
+                server_kind, server_cfg, client_kind, client_cfg, client_port, udp = build_direction_configs(
+                    protocol, server_settings, client_settings, transport, srv_port, cli_port, direction
+                )
+                run_pair(kernel, xrust, name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp)
+            result["ok"] = True
+            if not quiet:
+                print("OK")
+        except Exception as e:  # noqa: BLE001 - every failure is reported
+            result["error"] = str(e)
+            if not quiet:
+                print("FAIL")
+                print(e)
+        result["duration_ms"] = int((time.time() - started) * 1000)
+        results.append(result)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Built-in scenarios
+# ---------------------------------------------------------------------------
+
+def build_cases():
+    """The protocol matrix verified against both pinned Xray-core versions."""
     vless_server = {"clients": [{"id": UUID}], "decryption": "none"}
     vless_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "encryption": "none"}]}]}
     vmess_server = {"clients": [{"id": UUID}]}
@@ -326,6 +461,7 @@ def main():
     vmess_chacha_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "security": "chacha20-poly1305"}]}]}
     trojan_server = {"clients": [{"password": "interop-password"}]}
     trojan_client = lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "password": "interop-password"}]}
+
     def proxy_client(p):
         return {"servers": [{"address": "127.0.0.1", "port": p, "users": []}]}
 
@@ -398,7 +534,7 @@ def main():
             "network": "tcp,udp",
         }
         client_password = f"{master}:{user}"
-        for suffix, udp in (("", False), ("-udp", True)):
+        for suffix, _udp in (("", False), ("-udp", True)):
             client_settings = lambda p, method=method, password=client_password: {
                 "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]
             }
@@ -421,24 +557,218 @@ def main():
         cases.append(
             (f"shadowsocks-classic-multi{suffix}", "shadowsocks", {"clients": classic_users, "network": "tcp,udp"}, client_settings, "tcp")
         )
+    return cases
 
-    filters = sys.argv[1:]
-    if filters:
-        cases = [c for c in cases if any(f in c[0] for f in filters)]
 
-    failures = []
-    for name, protocol, s, c, t in cases:
-        try:
-            case(name, protocol, s, c, t)
-        except Exception as e:
-            failures.append((name, e))
-            print("FAIL")
-            print(e)
+for _case in build_cases():
+    CASES.append(_case)
+del _case
+
+
+# ---------------------------------------------------------------------------
+# Kernel resolution
+# ---------------------------------------------------------------------------
+
+def resolve_kernels(args):
+    """Returns the list of kernels selected by the command line."""
+    explicit = {}
+    for version in PINNED_VERSIONS:
+        flag = getattr(args, "xray_bin_" + version.replace(".", "_"), None)
+        path = flag or os.environ.get(ENV_KEYS[version])
+        if path:
+            explicit[version] = path
+    generic = args.xray_bin or os.environ.get("XRAY_BIN") or shutil_which("xray")
+    wanted = args.version
+    if wanted in (None, "auto"):
+        wanted = "both" if len(explicit) > 1 else ("both" if explicit and not generic else "auto")
+    selected = []
+    if wanted == "auto":
+        if explicit:
+            selected = list(explicit)
+        elif generic:
+            # A generic XRAY_BIN is not tied to a version: the detected
+            # `xray version` decides the configuration semantics.
+            selected = ["auto"]
+        else:
+            return []
+    elif wanted == "both":
+        selected = list(PINNED_VERSIONS)
+    else:
+        selected = [wanted]
+    kernels = []
+    for version in selected:
+        path = explicit.get(version) or generic
+        if not path:
+            raise SystemExit(
+                f"no Xray-core binary for {version}: set XRAY_BIN_{version.replace('.', '_')} or XRAY_BIN (or pass --xray-bin / --xray-bin-{version})"
+            )
+        if not Path(path).exists():
+            raise SystemExit(f"Xray-core binary for {version} does not exist: {path}")
+        kernels.append(Kernel(version, path))
+    return kernels
+
+
+def shutil_which(name):
+    from shutil import which
+
+    return which(name)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="X-Rust <-> Xray-core interop harness", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("filters", nargs="*", help="only run cases whose name contains one of these substrings")
+    parser.add_argument("--version", choices=("auto", "both") + PINNED_VERSIONS, default="auto", help="Xray-core version(s) to compare against (default: auto)")
+    parser.add_argument("--xray-bin", help="Xray-core binary used for every version without a dedicated binary (default: $XRAY_BIN or `xray` on PATH)")
+    parser.add_argument("--xray-bin-1.8.20", dest="xray_bin_1_8_20", help="Xray-core v1.8.20 binary (default: $XRAY_BIN_1_8_20)")
+    parser.add_argument("--xray-bin-26.11.9", dest="xray_bin_26_11_9", help="Xray-core v26.11.9 binary (default: $XRAY_BIN_26_11_9)")
+    parser.add_argument("--xrust-bin", default=os.environ.get("XRUST_BIN", str(default_xrust())), help="x-rust binary (default: $XRUST_BIN or target/debug/x-rust)")
+    parser.add_argument("--json", help="write the machine-readable report to this path")
+    parser.add_argument("--list", action="store_true", help="list scenario names and exit")
+    parser.add_argument("--quiet", action="store_true", help="only print failures and the final report")
+    args = parser.parse_args(argv)
+
+    xrust = Path(args.xrust_bin)
+    cases = list(CASES)
+    if args.filters:
+        cases = [c for c in cases if any(f in c[0] for f in args.filters)]
+    if args.list:
+        for case in cases:
+            print(case[0])
+        return 0
+    if not xrust.exists():
+        print(f"missing x-rust binary: {xrust}", file=sys.stderr)
+        return 2
+
+    kernels = resolve_kernels(args)
+    global _SELECTED_KERNELS
+    _SELECTED_KERNELS = kernels
+    if not kernels:
+        print("missing Xray-core binary: set XRAY_BIN, XRAY_BIN_1_8_20, XRAY_BIN_26_11_9 or pass --xray-bin", file=sys.stderr)
+        return 2
+
+    report = {
+        "tool": "xray_interop",
+        "platform": platform.system(),
+        "python": platform.python_version(),
+        "xrust_bin": str(xrust),
+        "xrust_version": detect_xrust_version(xrust),
+        "kernels": [
+            {"requested": k.requested, "detected": k.version, "bin": str(k.path), "major": k.major} for k in kernels
+        ],
+        "filters": args.filters,
+        "results": [],
+        "summary": {},
+    }
+    for kernel in kernels:
+        if not args.quiet:
+            print(f"== Xray-core {kernel.label()} ({kernel.path}) ==")
+    total = passed = 0
+    kernel_summary_keys = {}
+    for kernel in kernels:
+        kernel_results = []
+        for case in cases:
+            kernel_results.extend(run_case(kernel, xrust, case, quiet=args.quiet))
+        report["results"].extend(kernel_results)
+        ok = sum(1 for r in kernel_results if r["ok"])
+        total += len(kernel_results)
+        passed += ok
+        key = kernel.label()
+        if key in report["summary"]:
+            key = f"{key} ({kernel.requested})"
+        report["summary"][key] = {
+            "total": len(kernel_results),
+            "passed": ok,
+            "failed": len(kernel_results) - ok,
+            "cases": len(cases),
+        }
+        kernel_summary_keys[kernel.label()] = key
+    failures = [r for r in report["results"] if not r["ok"]]
+    report["summary"]["total"] = total
+    report["summary"]["passed"] = passed
+    report["summary"]["failed"] = len(failures)
+    report["ok"] = not failures
+
+    if not args.quiet:
+        for kernel in kernels:
+            stats = report["summary"][kernel_summary_keys[kernel.label()]]
+            print(f"Xray-core {kernel.label()}: {stats['passed']}/{stats['total']} directions passed across {stats['cases']} cases")
     if failures:
-        print(f"\n{len(failures)} failure(s): {', '.join(n for n, _ in failures)}")
-        return 1
-    print(f"\nAll {len(cases)} Xray interop cases passed in both directions.")
-    return 0
+        print(f"\n{len(failures)} failure(s):")
+        for r in failures:
+            print(f"  [{r['kernel']}] {r['name']} ({r['direction']}): {(r['error'] or '').splitlines()[0]}")
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("XRAY_INTEROP_RESULT " + json.dumps(report, ensure_ascii=False))
+    return 0 if not failures else 1
+
+
+def detect_xrust_version(path):
+    try:
+        out = subprocess.run([str(path), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"x-rust\s+(\S+)", out)
+    return match.group(1) if match else None
+
+
+# ===========================================================================
+# P1/P2/P3 extension point: append new scenario blocks ABOVE this line and
+# register them with `register(name, protocol, server_settings,
+# client_settings, transport)` (or append a tuple to `CASES`). Scenarios run
+# for every selected Xray-core version and both directions.
+# ===========================================================================
+
+
+# ===========================================================================
+# Compatibility layer for the P1/P2/P3 blocks appended below: they were
+# written against the older single-kernel harness. `run_pair` dispatches on
+# the first argument so both the new harness and the legacy blocks work.
+# ===========================================================================
+
+XRAY = Path(os.environ.get("XRAY_BIN") or "xray")
+XRUST = Path(os.environ.get("XRUST_BIN") or str(default_xrust()))
+_SELECTED_KERNELS = []
+
+
+def _legacy_filters():
+    """Positional case filters from argv, ignoring harness options and their values."""
+    takes_value = {"--version", "--xray-bin", "--xray-bin-1.8.20", "--xray-bin-26.11.9", "--xrust-bin", "--json"}
+    out = []
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in takes_value:
+            i += 2
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def _legacy_kernel():
+    if _SELECTED_KERNELS:
+        return _SELECTED_KERNELS[0]
+    return Kernel("auto", XRAY)
+
+
+def _run_pair_legacy(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
+    return _run_pair_new(_legacy_kernel(), XRUST, name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp)
+
+
+def run_pair(*args, **kwargs):
+    if args and isinstance(args[0], Kernel):
+        return _run_pair_new(*args, **kwargs)
+    return _run_pair_legacy(*args, **kwargs)
+
 
 
 # --- P1 ---
@@ -521,7 +851,7 @@ def run_p1_cases():
         ("p1-fingerprint-chrome", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "chrome"}}),
         ("p1-fingerprint-firefox", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "firefox"}}),
     ]
-    filters = sys.argv[1:]
+    filters = _legacy_filters()
     if filters:
         p1_cases = [c for c in p1_cases if any(f in c[0] for f in filters)]
     failures = []
@@ -767,7 +1097,7 @@ def p2_main():
         return 2
     major = p2_xray_version()[0]
     cases = p2_build_cases(major)
-    filters = sys.argv[1:]
+    filters = _legacy_filters()
     if filters:
         cases = [c for c in cases if any(f in c[0] for f in filters)]
     failures = []
@@ -788,9 +1118,12 @@ def p2_main():
 def main():
     # Run the original scenarios first, then the P1 security cases, then the
     # P2 transport cases. All three honour the same argv filters.
+    global XRAY
     code = P2_ORIGINAL_MAIN()
     if code != 0:
         return code
+    if _SELECTED_KERNELS:
+        XRAY = Path(_SELECTED_KERNELS[0].path)
     code = run_p1_cases()
     if code != 0:
         return code
@@ -1116,7 +1449,7 @@ def main_p3():
         ("vmess-udp-tcp", "vmess", vmess_server, vmess_client, "tcp", None, True),
         ("vmess-udp-ws-tls", "vmess", vmess_server, vmess_client, "ws-tls", None, True),
     ]
-    filters = sys.argv[1:]
+    filters = _legacy_filters()
     if filters:
         cases = [c for c in cases if any(f in c[0] for f in filters)]
     failures = []

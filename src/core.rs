@@ -1,3 +1,4 @@
+use crate::accesslog::{AccessRecord, Logs};
 use crate::address::{encode_target_socks, parse_target_socks, Address, Target};
 use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
@@ -8,18 +9,25 @@ use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdp
 use crate::protocol::socks::{self, Socks5Inbound};
 use crate::protocol::ss_plugin;
 use crate::protocol::trojan::{self, TrojanInbound};
+use crate::protocol::users::{DynamicUser, UserStore};
 use crate::protocol::vless::{self, VlessInbound};
 use crate::protocol::vless_enc;
 use crate::protocol::vmess::{self, VmessInbound};
 use crate::protocol::{Accepted, InboundSession};
 use crate::router::Router;
+use crate::stats::{PolicySettings, Stats, TrafficReporter};
 use crate::stream::{boxed, BoxStream};
 use crate::transport;
+use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
@@ -77,6 +85,9 @@ enum InboundKind {
     Vmess(Arc<VmessInbound>),
     Trojan(Arc<TrojanInbound>),
     Shadowsocks(Arc<SsInbound>),
+    /// Control-plane gRPC API inbound (`dokodemo-door` whose tag matches
+    /// `api.tag`). Served by `crate::api`, never by the proxy dispatcher.
+    Api,
 }
 
 struct Inbound {
@@ -95,6 +106,15 @@ struct Inbound {
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
     /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
     ss_plugin: Option<(String, String)>,
+    /// Dynamic credential table when the protocol handler implements
+    /// `UserStore` (P1/P3 fill this in `build_inbound`; `None` means the
+    /// gRPC `AlterInbound` path answers UNIMPLEMENTED for this inbound).
+    users: Option<Arc<dyn UserStore>>,
+    /// Email of the only configured client, when an inbound has exactly one.
+    /// Used as the traffic-counter/access-log identity for protocols whose
+    /// `InboundSession` does not report the authenticated user yet (see
+    /// `InboundSession::email`); with a single client there is no ambiguity.
+    single_user_email: Option<String>,
 }
 
 enum OutboundKind {
@@ -367,6 +387,12 @@ pub struct Instance {
     inbounds: Vec<Arc<Inbound>>,
     outbounds: Vec<Outbound>,
     router: Router,
+    stats: Arc<Stats>,
+    policy: PolicySettings,
+    logs: Logs,
+    api_services: Vec<String>,
+    user_stores: RwLock<HashMap<String, Arc<dyn UserStore>>>,
+    started: Instant,
 }
 
 fn network_flags(settings: &Value) -> Result<(bool, bool)> {
@@ -624,14 +650,36 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             }
             InboundKind::Shadowsocks(Arc::new(handler))
         }
+        "dokodemo-door" => {
+            // The only dokodemo-door use supported by this build is Xray's
+            // control-plane API inbound; `Instance::from_config` verifies that
+            // its tag matches `api.tag` and rejects every other dokodemo-door.
+            if settings
+                .get("followRedirect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                bail!("dokodemo-door followRedirect is not supported by this build");
+            }
+            if let Some(network) = json_str(settings, "network") {
+                if !network.eq_ignore_ascii_case("tcp") {
+                    bail!(
+                        "dokodemo-door network \"{network}\" is not supported by this build (only the API inbound over TCP is implemented)"
+                    );
+                }
+            }
+            InboundKind::Api
+        }
         other => bail!(
             "inbound protocol \"{other}\" is not supported by this build (supported: socks, http, vless, vmess, trojan, shadowsocks)"
         ),
     };
+    let users = user_store_for(&kind);
     Ok(Inbound {
         tag,
         listen: cfg.listen.clone(),
         port: cfg.port,
+        single_user_email: single_client_email(settings, &kind),
         kind,
         stream: cfg.stream_settings.clone(),
         tcp_enabled,
@@ -639,7 +687,21 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         vless_ids,
         vless_enc,
         ss_plugin,
+        users,
     })
+}
+
+/// Dynamic credential table of a protocol inbound, when its handler
+/// implements `UserStore`. Socks/HTTP/API inbounds have none, so `AlterInbound`
+/// answers `UNIMPLEMENTED` for them.
+fn user_store_for(kind: &InboundKind) -> Option<Arc<dyn UserStore>> {
+    match kind {
+        InboundKind::Vless(h) => Some(h.clone()),
+        InboundKind::Vmess(h) => Some(h.clone()),
+        InboundKind::Trojan(h) => Some(h.clone()),
+        InboundKind::Shadowsocks(h) => Some(h.clone()),
+        InboundKind::Socks(_) | InboundKind::Http(_) | InboundKind::Api => None,
+    }
 }
 
 fn build_mux(cfg: &OutboundConfig) -> Result<Option<MuxOutbound>> {
@@ -674,6 +736,33 @@ fn build_mux(cfg: &OutboundConfig) -> Result<Option<MuxOutbound>> {
         tcp: tokio::sync::Mutex::new(Vec::new()),
         udp: tokio::sync::Mutex::new(Vec::new()),
     }))
+}
+
+/// Email of the only configured client of an inbound, if there is exactly
+/// one. Multi-user inbounds return `None`: their identity comes from the
+/// protocol handler (`InboundSession::email`).
+fn single_client_email(settings: &Value, kind: &InboundKind) -> Option<String> {
+    match kind {
+        InboundKind::Vless(_) | InboundKind::Vmess(_) | InboundKind::Trojan(_) => {
+            let clients = json_array(settings, "clients");
+            if clients.len() == 1 {
+                json_str(&clients[0], "email").map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        InboundKind::Shadowsocks(_) => {
+            let clients = json_array(settings, "clients");
+            if clients.len() == 1 {
+                json_str(&clients[0], "email").map(str::to_owned)
+            } else if clients.is_empty() {
+                json_str(settings, "email").map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        InboundKind::Socks(_) | InboundKind::Http(_) | InboundKind::Api => None,
+    }
 }
 
 fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
@@ -823,9 +912,14 @@ impl Instance {
             bail!("configuration needs at least one outbound");
         }
         let default_outbound = outbounds[0].tag.clone();
+        // Xray serves the API through an outbound named after `api.tag` and a
+        // routing rule `inboundTag: ["api"] -> outboundTag: "api"`. This build
+        // serves the API directly on the api-tagged inbound, but the rule is
+        // accepted so an unmodified Xray/XrayR config passes validation.
+        let api_route_tag = config.api.as_ref().map(|api| api.tag().to_owned());
         for rule in &config.routing.rules {
             if let Some(tag) = &rule.outbound_tag {
-                if !tags.contains(tag) {
+                if !tags.contains(tag) && api_route_tag.as_deref() != Some(tag.as_str()) {
                     bail!("routing rule references unknown outbound tag \"{tag}\"");
                 }
             }
@@ -840,10 +934,97 @@ impl Instance {
             }
             inbounds.push(Arc::new(inbound));
         }
+        // Control-plane wiring: `api.services` are validated against Xray's
+        // whitelist; the API is served on the inbound tagged `api.tag`
+        // (normally a dokodemo-door inbound), or on `api.listen:api.port`
+        // when `api.port` is set and no such inbound exists.
+        let mut api_services = Vec::new();
+        if let Some(api) = &config.api {
+            for service in &api.services {
+                if !crate::config::API_SERVICES.contains(&service.as_str()) {
+                    bail!(
+                        "api.services contains unknown service \"{service}\" (supported: HandlerService, LoggerService, StatsService)"
+                    );
+                }
+                api_services.push(service.clone());
+            }
+            let api_tag = api.tag().to_owned();
+            match inbounds.iter().find(|inbound| inbound.tag == api_tag) {
+                Some(inbound) => {
+                    if !matches!(inbound.kind, InboundKind::Api) {
+                        bail!(
+                            "api.tag \"{api_tag}\" matches inbound \"{api_tag}\" whose protocol is not dokodemo-door; the API is only served on a dokodemo-door inbound"
+                        );
+                    }
+                    if let Some(stream) = &inbound.stream {
+                        if stream.network() != "tcp" || stream.security() != "none" {
+                            bail!(
+                                "api inbound \"{api_tag}\" must not use streamSettings (the API is plaintext HTTP/2 only)"
+                            );
+                        }
+                    }
+                    if api.port != 0 && api.port != inbound.port {
+                        tracing::warn!(
+                            "api.port {} is ignored: the API listens on inbound \"{}\" ({}:{})",
+                            api.port,
+                            inbound.tag,
+                            inbound.listen,
+                            inbound.port
+                        );
+                    }
+                }
+                None if api.port != 0 => {
+                    let inbound = Inbound {
+                        tag: api_tag.clone(),
+                        listen: api.listen().to_owned(),
+                        port: api.port,
+                        kind: InboundKind::Api,
+                        stream: None,
+                        tcp_enabled: true,
+                        udp_enabled: false,
+                        vless_ids: Vec::new(),
+                        vless_enc: None,
+                        ss_plugin: None,
+                        users: None,
+                        single_user_email: None,
+                    };
+                    if !in_tags.insert(inbound.tag.clone()) {
+                        bail!("duplicate inbound tag {}", inbound.tag);
+                    }
+                    inbounds.push(Arc::new(inbound));
+                }
+                None => bail!(
+                    "api is configured but no inbound has tag \"{api_tag}\": add a dokodemo-door inbound with that tag or set api.port"
+                ),
+            }
+        }
+        for inbound in &inbounds {
+            if matches!(inbound.kind, InboundKind::Api) {
+                let hosted = config
+                    .api
+                    .as_ref()
+                    .map(|api| api.tag() == inbound.tag)
+                    .unwrap_or(false);
+                if !hosted {
+                    bail!(
+                        "dokodemo-door inbound \"{}\" is only supported as the API inbound: set api.tag to \"{}\" (or remove the inbound)",
+                        inbound.tag,
+                        inbound.tag
+                    );
+                }
+            }
+        }
+        let logs = Logs::from_config(&config.log)?;
         Ok(Self {
             inbounds,
             outbounds,
             router,
+            stats: Arc::new(Stats::new(config.stats.is_some())),
+            policy: PolicySettings::from_config(config.policy.as_ref()),
+            logs,
+            api_services,
+            user_stores: RwLock::new(HashMap::new()),
+            started: Instant::now(),
         })
     }
 
@@ -938,6 +1119,144 @@ impl Instance {
         let client = mux::MuxClient::new(stream);
         clients.push(client.clone());
         Ok(client)
+    }
+
+    /// Process log sinks (access + error files) used by the kernel.
+    pub fn logs(&self) -> &Logs {
+        &self.logs
+    }
+
+    /// Traffic counters; empty until `stats` is enabled by the configuration.
+    pub fn stats(&self) -> Arc<Stats> {
+        self.stats.clone()
+    }
+
+    /// Seconds since the instance was constructed (reported by GetSysStats).
+    pub fn uptime_seconds(&self) -> u32 {
+        u32::try_from(self.started.elapsed().as_secs()).unwrap_or(u32::MAX)
+    }
+
+    /// True when an inbound with this tag exists (including the API inbound).
+    pub fn has_inbound(&self, tag: &str) -> bool {
+        self.inbounds.iter().any(|inbound| inbound.tag == tag)
+    }
+
+    /// Dynamic credential table of an inbound, when its protocol handler
+    /// implements `UserStore` (or a store was registered manually).
+    pub fn user_store(&self, tag: &str) -> Option<Arc<dyn UserStore>> {
+        if let Ok(stores) = self.user_stores.read() {
+            if let Some(store) = stores.get(tag) {
+                return Some(store.clone());
+            }
+        }
+        self.inbounds
+            .iter()
+            .find(|inbound| inbound.tag == tag)
+            .and_then(|inbound| inbound.users.clone())
+    }
+
+    /// Registers a `UserStore` for an existing inbound. Protocol inbounds do
+    /// this from `build_inbound`; tests and embedders can attach one to an
+    /// inbound whose protocol does not implement `UserStore` yet.
+    pub fn register_user_store(&self, tag: &str, store: Arc<dyn UserStore>) -> Result<()> {
+        if !self.has_inbound(tag) {
+            bail!("cannot register a user store for unknown inbound \"{tag}\"");
+        }
+        self.user_stores
+            .write()
+            .map_err(|_| anyhow!("user store registry is poisoned"))?
+            .insert(tag.to_owned(), store);
+        Ok(())
+    }
+
+    /// Adds a user to the inbound's `UserStore` (`AlterInbound` backing call).
+    pub fn add_user(&self, tag: &str, user: &DynamicUser) -> Result<()> {
+        let store = self.user_store(tag).with_context(|| {
+            format!("inbound \"{tag}\" does not support dynamic users (no UserStore is registered)")
+        })?;
+        store.add_user(tag, user)
+    }
+
+    /// Removes a user from the inbound's `UserStore`.
+    pub fn remove_user(&self, tag: &str, email: &str) -> Result<()> {
+        let store = self.user_store(tag).with_context(|| {
+            format!("inbound \"{tag}\" does not support dynamic users (no UserStore is registered)")
+        })?;
+        store.remove_user(tag, email)
+    }
+
+    /// Emails currently accepted by the inbound's `UserStore`.
+    pub fn user_emails(&self, tag: &str) -> Vec<String> {
+        self.user_store(tag)
+            .map(|store| store.user_emails(tag))
+            .unwrap_or_default()
+    }
+
+    fn traffic_reporter(
+        &self,
+        inbound: &str,
+        outbound: &str,
+        email: Option<String>,
+    ) -> Option<TrafficReporter> {
+        if !self.stats.enabled() {
+            return None;
+        }
+        Some(TrafficReporter::new(
+            self.stats.clone(),
+            email,
+            inbound,
+            outbound,
+            self.policy.clone(),
+        ))
+    }
+
+    fn log_accept(
+        &self,
+        peer: Option<SocketAddr>,
+        network: &str,
+        target: &Target,
+        inbound: &str,
+        outbound: &str,
+        email: Option<&str>,
+    ) {
+        if !self.logs.access_logging_enabled() {
+            return;
+        }
+        let dest = target.to_string();
+        let line = crate::accesslog::format_access(&AccessRecord {
+            src: peer,
+            accepted: true,
+            network,
+            dest: Some(&dest),
+            inbound,
+            outbound: Some(outbound),
+            email,
+        });
+        self.logs.log_access(&line);
+    }
+
+    fn log_reject(
+        &self,
+        peer: Option<SocketAddr>,
+        network: &str,
+        target: Option<&str>,
+        inbound: &str,
+        outbound: Option<&str>,
+        email: Option<&str>,
+    ) {
+        if !self.logs.access_logging_enabled() {
+            return;
+        }
+        let line = crate::accesslog::format_access(&AccessRecord {
+            src: peer,
+            accepted: false,
+            network,
+            dest: target,
+            inbound,
+            outbound,
+            email,
+        });
+        self.logs.log_access(&line);
     }
 
     pub(crate) async fn dial(&self, tag: &str, target: &Target) -> Result<BoxStream> {
@@ -1639,8 +1958,9 @@ impl Instance {
         tcp: TcpStream,
     ) -> Result<()> {
         let _ = tcp.set_nodelay(true);
+        let peer = tcp.peer_addr().ok();
         let raw: BoxStream = boxed(tcp);
-        self.handle_transport_stream(inbound, raw).await
+        self.handle_transport_stream(inbound, raw, peer).await
     }
 
     /// Runs the transport handshake (TLS, WS, gRPC, ...) on a byte stream that
@@ -1649,11 +1969,16 @@ impl Instance {
         self: Arc<Self>,
         inbound: Arc<Inbound>,
         raw: BoxStream,
+        peer: Option<SocketAddr>,
     ) -> Result<()> {
-        let stream = transport::accept(raw, inbound.stream.as_ref())
-            .await
-            .context("inbound transport handshake")?;
-        self.handle_protocol_stream(inbound, stream).await
+        let stream = match transport::accept(raw, inbound.stream.as_ref()).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
+                return Err(e).context("inbound transport handshake");
+            }
+        };
+        self.handle_protocol_stream(inbound, stream, peer).await
     }
 
     /// Runs the inbound protocol handshake on a stream whose transport layer
@@ -1663,6 +1988,7 @@ impl Instance {
         self: Arc<Self>,
         inbound: Arc<Inbound>,
         stream: BoxStream,
+        peer: Option<SocketAddr>,
     ) -> Result<()> {
         let stream = if let Some(enc) = &inbound.vless_enc {
             vless_enc::server_handshake(stream, enc)
@@ -1671,15 +1997,21 @@ impl Instance {
         } else {
             stream
         };
-        let accepted = match &inbound.kind {
+        let accepted = match match &inbound.kind {
             InboundKind::Socks(h) => h.accept(stream).await,
             InboundKind::Http(h) => h.accept(stream).await,
             InboundKind::Vless(h) => mux::accept_vless(stream, &inbound.vless_ids, h).await,
             InboundKind::Vmess(h) => h.accept(stream).await,
             InboundKind::Trojan(h) => h.accept(stream).await,
             InboundKind::Shadowsocks(h) => h.accept(stream).await,
-        }
-        .with_context(|| format!("inbound \"{}\" handshake", inbound.tag))?;
+            InboundKind::Api => unreachable!("API inbounds never reach the proxy dispatcher"),
+        } {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
+                return Err(e).with_context(|| format!("inbound \"{}\" handshake", inbound.tag));
+            }
+        };
 
         let Accepted {
             target,
@@ -1690,13 +2022,19 @@ impl Instance {
         if mux::is_mux_target(&target) {
             return self.handle_mux_session(inbound, stream, session).await;
         }
+        let email = session
+            .email()
+            .map(str::to_owned)
+            .or_else(|| inbound.single_user_email.clone());
         if matches!(&session, InboundSession::Socks5Udp { .. }) {
             let InboundSession::Socks5Udp { hint } = session else {
                 unreachable!()
             };
+            self.log_accept(peer, "udp", &hint, &inbound.tag, "", email.as_deref());
             return self.handle_socks_udp(inbound, stream, hint).await;
         }
         if matches!(&session, InboundSession::TrojanUdp) {
+            self.log_accept(peer, "udp", &target, &inbound.tag, "", email.as_deref());
             return self.handle_inbound_trojan_udp(inbound, stream).await;
         }
         let out_tag = self.router.select(&target, &inbound.tag).to_owned();
@@ -1707,6 +2045,14 @@ impl Instance {
             "dispatching connection"
         );
         if matches!(&session, InboundSession::VlessUdp) {
+            self.log_accept(
+                peer,
+                "udp",
+                &target,
+                &inbound.tag,
+                &out_tag,
+                email.as_deref(),
+            );
             return self
                 .handle_inbound_vless_udp(
                     Accepted {
@@ -1744,21 +2090,43 @@ impl Instance {
             Ok(s) => s,
             Err(e) => {
                 Self::reject(stream, &session, &e.to_string()).await;
+                let dest = target.to_string();
+                self.log_reject(
+                    peer,
+                    "tcp",
+                    Some(&dest),
+                    &inbound.tag,
+                    Some(&out_tag),
+                    email.as_deref(),
+                );
                 return Err(e).context(format!("outbound \"{out_tag}\" failed"));
             }
         };
+        self.log_accept(
+            peer,
+            "tcp",
+            &target,
+            &inbound.tag,
+            &out_tag,
+            email.as_deref(),
+        );
+        let reporter = self.traffic_reporter(&inbound.tag, &out_tag, email.clone());
+        let idle = self.policy.conn_idle.filter(|d| !d.is_zero());
 
         let mut stream = stream;
         let mut outbound = outbound;
         if !early_data.is_empty() {
             outbound.write_all(&early_data).await?;
             outbound.flush().await?;
+            if let Some(reporter) = &reporter {
+                reporter.uplink(early_data.len() as u64);
+            }
         }
         let bytes = match session {
-            InboundSession::Plain => relay(stream, outbound).await?,
+            InboundSession::Plain => relay_tracked(stream, outbound, reporter, idle).await?,
             InboundSession::Vless => {
                 vless::send_response(&mut stream).await?;
-                relay(stream, outbound).await?
+                relay_tracked(stream, outbound, reporter, idle).await?
             }
             InboundSession::VlessVision { user_id } => {
                 vless::send_response(&mut stream).await?;
@@ -1775,7 +2143,7 @@ impl Instance {
                     .complete(stream)
                     .await
                     .context("VMess response header")?;
-                relay(vmess, outbound).await?
+                relay_tracked(vmess, outbound, reporter, idle).await?
             }
             InboundSession::Socks5 { reply, version } => {
                 if reply {
@@ -1785,7 +2153,7 @@ impl Instance {
                         stream.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
                     }
                 }
-                relay(stream, outbound).await?
+                relay_tracked(stream, outbound, reporter, idle).await?
             }
             InboundSession::Http { reply } => {
                 if reply {
@@ -1793,7 +2161,7 @@ impl Instance {
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await?;
                 }
-                relay(stream, outbound).await?
+                relay_tracked(stream, outbound, reporter, idle).await?
             }
         };
         tracing::debug!(
@@ -1856,6 +2224,14 @@ impl Instance {
                     if stale {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                         let out_tag = self.router.select(&decoded.target, &inbound.tag).to_owned();
+                        self.log_accept(
+                            Some(peer),
+                            "udp",
+                            &decoded.target,
+                            &inbound.tag,
+                            &out_tag,
+                            None,
+                        );
                         let engine = self.clone();
                         let target = decoded.target.clone();
                         let sink = UdpResponseSink::Shadowsocks {
@@ -1905,10 +2281,12 @@ impl Instance {
                     let inbound = inb.clone();
                     tokio::spawn(async move {
                         let result = if xhttp {
-                            engine.handle_protocol_stream(inbound.clone(), stream).await
+                            engine
+                                .handle_protocol_stream(inbound.clone(), stream, None)
+                                .await
                         } else {
                             engine
-                                .handle_transport_stream(inbound.clone(), stream)
+                                .handle_transport_stream(inbound.clone(), stream, None)
                                 .await
                         };
                         if let Err(e) = result {
@@ -2023,6 +2401,21 @@ impl Instance {
                 inbound.udp_enabled
             );
 
+            if matches!(inbound.kind, InboundKind::Api) {
+                let Some(listener) = tcp_listener else {
+                    bail!("api inbound \"{}\" must listen on TCP", inbound.tag);
+                };
+                let instance = self.clone();
+                let services = self.api_services.clone();
+                let rx = shutdown_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = crate::api::serve(listener, instance, services, rx).await {
+                        tracing::warn!(error = %format!("{e:#}"), "API service ended");
+                    }
+                }));
+                continue;
+            }
+
             if let Some(listener) = tcp_listener {
                 let instance = self.clone();
                 let inbound = inbound.clone();
@@ -2084,6 +2477,7 @@ impl Inbound {
             InboundKind::Vmess(_) => "vmess",
             InboundKind::Trojan(_) => "trojan",
             InboundKind::Shadowsocks(_) => "shadowsocks",
+            InboundKind::Api => "api",
         }
     }
 }
@@ -2105,6 +2499,154 @@ async fn relay(mut a: BoxStream, mut b: BoxStream) -> Result<u64> {
         }
         Err(e) => Err(e).context("relay failed"),
     }
+}
+
+/// Same as [`relay`], but reports per-direction byte counts to the traffic
+/// counters as they happen and enforces `policy.levels."0".connIdle` when an
+/// idle timeout is configured.
+async fn relay_tracked(
+    a: BoxStream,
+    b: BoxStream,
+    reporter: Option<TrafficReporter>,
+    idle: Option<Duration>,
+) -> Result<u64> {
+    if reporter.is_none() && idle.is_none() {
+        return relay(a, b).await;
+    }
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let start = Instant::now();
+    // Milliseconds since `start` of the last byte moved in either direction.
+    let last_activity = Arc::new(AtomicU64::new(0));
+    let uplink = {
+        let reporter = reporter.clone();
+        let activity = last_activity.clone();
+        tokio::spawn(async move {
+            copy_counted(
+                &mut a_read,
+                &mut b_write,
+                reporter.as_ref(),
+                &activity,
+                idle,
+                start,
+                true,
+            )
+            .await
+        })
+    };
+    let downlink = {
+        let activity = last_activity.clone();
+        tokio::spawn(async move {
+            copy_counted(
+                &mut b_read,
+                &mut a_write,
+                reporter.as_ref(),
+                &activity,
+                idle,
+                start,
+                false,
+            )
+            .await
+        })
+    };
+    let up = match uplink.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(anyhow!("uplink relay task failed: {e}")),
+    };
+    let down = match downlink.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(anyhow!("downlink relay task failed: {e}")),
+    };
+    Ok(up + down)
+}
+
+/// Copies one direction of a relay, reporting every chunk to `reporter`
+/// (`uplink` selects which counter set) and stopping when the connection has
+/// been idle for `idle` in both directions. Transport-level resets end the
+/// direction quietly, matching [`relay`].
+#[allow(clippy::too_many_arguments)]
+async fn copy_counted<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    reporter: Option<&TrafficReporter>,
+    activity: &Arc<AtomicU64>,
+    idle: Option<Duration>,
+    start: Instant,
+    uplink: bool,
+) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = match idle {
+            Some(idle) => loop {
+                let last = Duration::from_millis(activity.load(Ordering::Relaxed));
+                let deadline = last + idle;
+                let elapsed = start.elapsed();
+                if elapsed >= deadline {
+                    tracing::debug!(idle_seconds = idle.as_secs(), "relay idle timeout");
+                    let _ = writer.shutdown().await;
+                    return Ok(total);
+                }
+                let remaining = deadline - elapsed;
+                match tokio::time::timeout(remaining, reader.read(&mut buf)).await {
+                    Ok(result) => break result,
+                    Err(_) => continue,
+                }
+            },
+            None => reader.read(&mut buf).await,
+        };
+        let n = match read {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e).context("relay read failed"),
+        };
+        match writer.write_all(&buf[..n]).await {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e).context("relay write failed"),
+        }
+        total += n as u64;
+        activity.store(
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        if let Some(reporter) = reporter {
+            if uplink {
+                reporter.uplink(n as u64);
+            } else {
+                reporter.downlink(n as u64);
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+    Ok(total)
 }
 
 pub struct Running {
