@@ -896,6 +896,7 @@ pub async fn accept_vless(
     }
     let addons_len = stream.read_u8().await? as usize;
     header.push(addons_len as u8);
+    let mut requested_flow = String::new();
     if addons_len > 0 {
         let mut addons = vec![0u8; addons_len];
         stream.read_exact(&mut addons).await?;
@@ -903,14 +904,16 @@ pub async fn accept_vless(
         if addons.first() == Some(&0x0a) && addons.len() >= 2 {
             let n = addons[1] as usize;
             if addons.len() >= 2 + n && n > 0 {
-                let flow = String::from_utf8_lossy(&addons[2..2 + n]);
-                bail!("VLESS flow \"{flow}\" is not supported by this build");
+                requested_flow = String::from_utf8_lossy(&addons[2..2 + n]).into_owned();
             }
         }
     }
     let command = stream.read_u8().await?;
     header.push(command);
     if command == 3 {
+        if !requested_flow.is_empty() {
+            bail!("VLESS flow \"{requested_flow}\" cannot be combined with mux");
+        }
         // Xray's VLESS `mux` command (3) carries no address at all: both
         // ends know the target is v1.mux.cool (see `proxy/vless/encoding`).
         let target = Target::new(crate::address::Address::Domain(MUX_ADDRESS.to_owned()), 0);

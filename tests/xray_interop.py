@@ -1522,11 +1522,10 @@ def main_p3():
 
 
 if __name__ == "__main__":
-    # The original run_pair() always switches an Xray TLS client to
-    # pinnedPeerCertSha256 (Xray 26+). Xray 1.8.20 only understands
-    # allowInsecure, so the version-aware runner from the P3 block above
-    # replaces it at runtime (the original definition is left untouched).
-    run_pair = run_pair_p3
+    # `main()` runs the new harness (base cases, --version/--json support),
+    # then the P1/P2 blocks run through the legacy `run_pair` shim and the P3
+    # block through its own `run_pair_p3`. The module-level `run_pair` must
+    # stay the dispatcher so the new harness keeps working.
     rc = main()
     if rc == 0:
         rc = main_p3()
