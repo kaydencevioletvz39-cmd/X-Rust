@@ -33,6 +33,7 @@ hex = "0.4"
 hkdf = "0.12"
 http = "1"
 md-5 = "0.10"
+ml-kem = { version = "0.2", features = ["deterministic"] }
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
@@ -48,6 +49,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [profile.release]
 opt-level = 3

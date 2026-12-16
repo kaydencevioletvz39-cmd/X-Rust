@@ -7,6 +7,7 @@ pub mod shadowsocks;
 pub mod socks;
 pub mod trojan;
 pub mod vless;
+pub mod vless_enc;
 pub mod vmess;
 
 /// What the inbound protocol needs to do once an outbound has accepted the target.

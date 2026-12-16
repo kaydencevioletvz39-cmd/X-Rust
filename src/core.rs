@@ -8,6 +8,7 @@ use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdp
 use crate::protocol::socks::{self, Socks5Inbound};
 use crate::protocol::trojan::{self, TrojanInbound};
 use crate::protocol::vless::{self, VlessInbound};
+use crate::protocol::vless_enc;
 use crate::protocol::vmess::{self, VmessInbound};
 use crate::protocol::{Accepted, InboundSession};
 use crate::router::Router;
@@ -109,6 +110,8 @@ struct Inbound {
     /// `protocol::mux` can authenticate the VLESS `mux` command without
     /// touching `vless.rs`.
     vless_ids: Vec<[u8; 16]>,
+    /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
+    vless_enc: Option<Arc<vless_enc::ServerInstance>>,
 }
 
 enum OutboundKind {
@@ -117,6 +120,7 @@ enum OutboundKind {
     Vless {
         server: Target,
         id: [u8; 16],
+        encryption: Option<Arc<vless_enc::ClientInstance>>,
     },
     Vmess {
         server: Target,
@@ -439,6 +443,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let mut tcp_enabled = true;
     let mut udp_enabled = false;
     let mut vless_ids: Vec<[u8; 16]> = Vec::new();
+    let mut vless_enc = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
             let users = users_from_accounts(settings)?;
@@ -451,7 +456,10 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         "vless" => {
             let decryption = json_str(settings, "decryption").unwrap_or("none");
             if !decryption.eq_ignore_ascii_case("none") {
-                bail!("VLESS encryption/decryption is not supported by this build");
+                vless_enc = Some(Arc::new(
+                    vless_enc::ServerInstance::parse(decryption)
+                        .context("VLESS inbound \"decryption\"")?,
+                ));
             }
             let mut ids = Vec::new();
             for client in json_array(settings, "clients") {
@@ -514,6 +522,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         tcp_enabled,
         udp_enabled,
         vless_ids,
+        vless_enc,
     })
 }
 
@@ -577,10 +586,19 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
                 bail!("VLESS flow \"{flow}\" is not supported by this build (no XTLS Vision)");
             }
             let enc = json_str(user, "encryption").unwrap_or("none");
-            if !enc.eq_ignore_ascii_case("none") {
-                bail!("VLESS encryption \"{enc}\" is not supported by this build");
+            let encryption = if enc.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(Arc::new(
+                    vless_enc::ClientInstance::parse(enc)
+                        .context("VLESS outbound user \"encryption\"")?,
+                ))
+            };
+            OutboundKind::Vless {
+                server: target,
+                id,
+                encryption,
             }
-            OutboundKind::Vless { server: target, id }
         }
         "vmess" => {
             let server = first_server(settings).context("VMess outbound requires servers/vnext")?;
@@ -702,12 +720,29 @@ impl Instance {
         self.router.select(target, inbound_tag).to_owned()
     }
 
+    async fn vless_transport(
+        &self,
+        server: &Target,
+        stream_cfg: Option<&StreamSettings>,
+        encryption: &Option<Arc<vless_enc::ClientInstance>>,
+    ) -> Result<BoxStream> {
+        let stream = transport::connect(server, stream_cfg).await?;
+        match encryption {
+            Some(enc) => vless_enc::client_handshake(stream, enc).await,
+            None => Ok(stream),
+        }
+    }
+
     async fn dial_mux_session(&self, outbound: &Outbound) -> Result<BoxStream> {
         let stream_cfg = outbound.stream.as_ref();
         let target = Target::new(Address::Domain(mux::MUX_ADDRESS.to_owned()), mux::MUX_PORT);
         match &outbound.kind {
-            OutboundKind::Vless { server, id } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+            OutboundKind::Vless {
+                server,
+                id,
+                encryption,
+            } => {
+                let stream = self.vless_transport(server, stream_cfg, encryption).await?;
                 mux::connect_vless_mux(stream, *id).await
             }
             OutboundKind::Vmess {
@@ -771,8 +806,12 @@ impl Instance {
                 Ok(boxed(tcp))
             }
             OutboundKind::Blackhole => bail!("connection blocked by blackhole outbound \"{tag}\""),
-            OutboundKind::Vless { server, id } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+            OutboundKind::Vless {
+                server,
+                id,
+                encryption,
+            } => {
+                let stream = self.vless_transport(server, stream_cfg, encryption).await?;
                 vless::connect(stream, *id, target).await
             }
             OutboundKind::Vmess {
@@ -858,8 +897,14 @@ impl Instance {
             OutboundKind::Blackhole => {
                 bail!("datagram blocked by blackhole outbound \"{tag}\"")
             }
-            OutboundKind::Vless { server, id } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+            OutboundKind::Vless {
+                server,
+                id,
+                encryption,
+            } => {
+                let stream = self
+                    .vless_transport(server, stream_cfg, encryption)
+                    .await?;
                 let stream = vless::connect_udp(stream, *id, target).await?;
                 let (reader, writer) = tokio::io::split(stream);
                 Ok(UdpTunnel::Vless { reader, writer })
@@ -1296,6 +1341,13 @@ impl Instance {
         let stream = transport::accept(raw, inbound.stream.as_ref())
             .await
             .context("inbound transport handshake")?;
+        let stream = if let Some(enc) = &inbound.vless_enc {
+            vless_enc::server_handshake(stream, enc)
+                .await
+                .context("inbound VLESS encryption handshake")?
+        } else {
+            stream
+        };
         let accepted = match &inbound.kind {
             InboundKind::Socks(h) => h.accept(stream).await,
             InboundKind::Http(h) => h.accept(stream).await,
