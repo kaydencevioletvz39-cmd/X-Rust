@@ -218,13 +218,11 @@ pub fn parse_target_vmess(buf: &[u8]) -> Result<(Target, usize)> {
             (Address::Ip(IpAddr::V4(octets.into())), 7)
         }
         3 => {
-            let len = *buf.get(3).context("truncated VMess IPv6 target")? as usize;
-            if len != 16 {
-                bail!("bad VMess IPv6 target length {len}");
-            }
-            let b = buf.get(4..20).context("truncated VMess IPv6 target")?;
+            // VMess/VLESS IPv6: the type byte is followed by the 16 address
+            // bytes directly (no length byte).
+            let b = buf.get(3..19).context("truncated VMess IPv6 target")?;
             let octets: [u8; 16] = b.try_into().unwrap();
-            (Address::Ip(IpAddr::V6(octets.into())), 20)
+            (Address::Ip(IpAddr::V6(octets.into())), 19)
         }
         2 => {
             let len = *buf.get(3).context("truncated VMess domain length")? as usize;
@@ -243,8 +241,38 @@ pub fn parse_target_vmess(buf: &[u8]) -> Result<(Target, usize)> {
 pub async fn read_target_vmess<R: AsyncRead + Unpin>(r: &mut R) -> Result<Target> {
     let port = r.read_u16().await?;
     let atyp = r.read_u8().await?;
-    let address = read_address(r, atyp).await?;
+    let address = read_vmess_address(r, atyp).await?;
     Ok(Target::new(address, port))
+}
+
+/// Reads a VMess/VLESS address (1 = IPv4, 2 = domain, 3 = IPv6) after the
+/// address-type byte has been consumed. This is deliberately separate from
+/// [`read_address`], which uses SOCKS address types (1 = IPv4, 3 = domain,
+/// 4 = IPv6) for SOCKS/Trojan/Shadowsocks.
+async fn read_vmess_address<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -> Result<Address> {
+    match atyp {
+        1 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).await?;
+            Ok(Address::Ip(IpAddr::V4(b.into())))
+        }
+        2 => {
+            let len = r.read_u8().await? as usize;
+            if len == 0 {
+                bail!("empty VMess domain");
+            }
+            let mut b = vec![0u8; len];
+            r.read_exact(&mut b).await?;
+            let d = String::from_utf8(b).context("VMess domain is not valid UTF-8")?;
+            Ok(Address::Domain(d))
+        }
+        3 => {
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b).await?;
+            Ok(Address::Ip(IpAddr::V6(b.into())))
+        }
+        other => bail!("unsupported VMess address type {other}"),
+    }
 }
 
 /// Trojan, Shadowsocks and SOCKS use the SOCKS address layout (types 1/3/4) followed by the port.
@@ -263,4 +291,73 @@ pub async fn read_target_socks<R: AsyncRead + Unpin>(r: &mut R) -> Result<Target
 
 pub async fn send_target_socks<W: AsyncWrite + Unpin>(w: &mut W, t: &Target) -> Result<()> {
     write_target_socks(w, t).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(target: Target) {
+        let mut wire = Vec::new();
+        encode_target_vmess_into(&target, &mut wire).unwrap();
+        let (parsed, used) = parse_target_vmess(&wire).unwrap();
+        assert_eq!(parsed, target);
+        assert_eq!(used, wire.len());
+    }
+
+    #[test]
+    fn vmess_target_roundtrip_ipv4_domain_ipv6() {
+        roundtrip(Target::new(Address::Ip("1.2.3.4".parse().unwrap()), 443));
+        roundtrip(Target::from_host_port("example.com", 80));
+        roundtrip(Target::new(
+            Address::Ip("2001:db8::1".parse().unwrap()),
+            8443,
+        ));
+    }
+
+    #[test]
+    fn vmess_target_wire_bytes_use_types_1_2_3() {
+        let mut domain = Vec::new();
+        encode_target_vmess_into(&Target::from_host_port("a.io", 443), &mut domain).unwrap();
+        assert_eq!(domain, vec![0x01, 0xbb, 2, 4, b'a', b'.', b'i', b'o']);
+
+        let mut ipv6 = Vec::new();
+        encode_target_vmess_into(
+            &Target::new(Address::Ip("::1".parse().unwrap()), 443),
+            &mut ipv6,
+        )
+        .unwrap();
+        assert_eq!(ipv6.len(), 2 + 1 + 16);
+        assert_eq!(ipv6[2], 3);
+        assert_eq!(
+            &ipv6[3..],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_target_vmess_reads_domain_and_ipv6() {
+        for target in [
+            Target::from_host_port("example.com", 443),
+            Target::new(Address::Ip("2001:db8::1".parse().unwrap()), 53),
+            Target::new(Address::Ip("127.0.0.1".parse().unwrap()), 80),
+        ] {
+            let mut wire = Vec::new();
+            encode_target_vmess_into(&target, &mut wire).unwrap();
+            let mut reader: &[u8] = &wire;
+            assert_eq!(read_target_vmess(&mut reader).await.unwrap(), target);
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[test]
+    fn socks_target_keeps_socks_types() {
+        let mut wire = Vec::new();
+        let target = Target::from_host_port("example.com", 443);
+        wire.extend_from_slice(&encode_target_socks(&target).unwrap());
+        assert_eq!(wire[0], 3);
+        let (parsed, used) = parse_target_socks(&wire).unwrap();
+        assert_eq!(parsed, target);
+        assert_eq!(used, wire.len());
+    }
 }

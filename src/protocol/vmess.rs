@@ -811,6 +811,8 @@ fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
     }
     let port = u16::from_be_bytes([buf[0], buf[1]]);
     let atyp = buf[2];
+    // VMess address types: 1 = IPv4, 2 = domain, 3 = IPv6 (16 bytes, no
+    // length byte). This is not the SOCKS numbering used by Trojan/Shadowsocks.
     let (address, used) = match atyp {
         1 => {
             if buf.len() < 7 {
@@ -819,7 +821,7 @@ fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
             let ip = std::net::Ipv4Addr::new(buf[3], buf[4], buf[5], buf[6]);
             (Address::Ip(IpAddr::V4(ip)), 7)
         }
-        3 => {
+        2 => {
             if buf.len() < 4 {
                 bail!("short VMess domain target");
             }
@@ -830,7 +832,7 @@ fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
             let d = std::str::from_utf8(&buf[4..4 + n]).context("VMess domain is not UTF-8")?;
             (Address::Domain(d.to_owned()), 4 + n)
         }
-        4 => {
+        3 => {
             if buf.len() < 19 {
                 bail!("short VMess IPv6 target");
             }
@@ -1097,14 +1099,21 @@ pub struct VmessInbound {
 
 impl VmessInbound {
     pub fn new(ids: impl IntoIterator<Item = [u8; 16]>) -> Self {
-        let ids: Vec<[u8; 16]> = ids.into_iter().collect();
+        Self::new_with_users(ids.into_iter().map(|id| (id, String::new())))
+    }
+
+    /// Creates a VMess inbound with per-user emails from config, so that
+    /// `user_emails`/`remove_user` (AlterInbound) and per-user attribution can
+    /// address configured clients the same way VLESS does.
+    pub fn new_with_users(users: impl IntoIterator<Item = ([u8; 16], String)>) -> Self {
         Self {
             users: std::sync::RwLock::new(
-                ids.iter()
-                    .map(|id| VmessUser {
-                        id: *id,
-                        command_key: command_key(id),
-                        email: String::new(),
+                users
+                    .into_iter()
+                    .map(|(id, email)| VmessUser {
+                        id,
+                        command_key: command_key(&id),
+                        email,
                     })
                     .collect(),
             ),
@@ -1539,5 +1548,54 @@ mod tests {
         assert_eq!(decoded_padding, padding);
         let plain = decoder.open_body(&wire[2..], decoded_padding).unwrap();
         assert_eq!(plain, b"hello");
+    }
+
+    #[test]
+    fn request_target_decoder_uses_vmess_address_types() {
+        // 1 = IPv4 (4 bytes)
+        let (target, used) = decode_target_slice(&[0x01, 0xbb, 1, 1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            target,
+            Target::new(Address::Ip(IpAddr::V4("1.2.3.4".parse().unwrap())), 443)
+        );
+        assert_eq!(used, 7);
+
+        // 2 = domain (1-byte length + bytes)
+        let mut domain = vec![0x01, 0xbb, 2, 11];
+        domain.extend_from_slice(b"example.com");
+        let (target, used) = decode_target_slice(&domain).unwrap();
+        assert_eq!(target, Target::from_host_port("example.com", 443));
+        assert_eq!(used, 4 + 11);
+
+        // 3 = IPv6 (16 bytes, no length byte)
+        let mut ipv6 = vec![0x00, 0x35, 3];
+        ipv6.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let (target, used) = decode_target_slice(&ipv6).unwrap();
+        assert_eq!(
+            target,
+            Target::new(Address::Ip(IpAddr::V6("2001:db8::1".parse().unwrap())), 53)
+        );
+        assert_eq!(used, 19);
+
+        // SOCKS numbering (4 = IPv6) is not a valid VMess address type.
+        assert!(
+            decode_target_slice(&[0, 80, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn new_with_users_keeps_emails_for_dynamic_management() {
+        let id = [0x11u8; 16];
+        let inbound = VmessInbound::new_with_users(vec![(id, "vmess@example.com".to_string())]);
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec!["vmess@example.com".to_string()]
+        );
+        inbound.remove_user("in", "vmess@example.com").unwrap();
+        assert!(inbound.user_emails("in").is_empty());
+        // After removing the last configured user, the inbound must reject
+        // every credential rather than fall open.
+        assert!(inbound.user_emails("in").is_empty());
     }
 }

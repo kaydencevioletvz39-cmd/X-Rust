@@ -1315,3 +1315,405 @@ fn dynamic_users_vmess_trojan_and_shadowsocks() -> Result<()> {
     assert!(multi_2022.user_emails("in").is_empty());
     Ok(())
 }
+
+// --- H1/H2/H3/H9: address types, VLESS dynamic users, Vision accounting ---
+
+const BOB_UUID: &str = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+
+/// SOCKS5 CONNECT target exactly as the test client encodes it on the wire.
+enum SocksTarget {
+    /// ATYP=3: `host` is sent verbatim as a domain name.
+    Domain(String, u16),
+    /// ATYP=4: an IPv6 literal.
+    IpV6(SocketAddr),
+}
+
+/// Opens a SOCKS5 CONNECT through `proxy` to a domain (ATYP=3) or IPv6
+/// (ATYP=4) target and consumes the variable-length reply.
+async fn socks5_connect_to(proxy: SocketAddr, target: &SocksTarget) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(proxy)
+        .await
+        .context("connect local SOCKS")?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut greet = [0u8; 2];
+    stream.read_exact(&mut greet).await?;
+    anyhow::ensure!(greet == [5, 0], "SOCKS greeting rejected: {greet:?}");
+    let mut req = vec![5, 1, 0];
+    match target {
+        SocksTarget::Domain(host, port) => {
+            let bytes = host.as_bytes();
+            anyhow::ensure!(!bytes.is_empty() && bytes.len() <= 255, "bad test domain");
+            req.push(3);
+            req.push(bytes.len() as u8);
+            req.extend_from_slice(bytes);
+            req.extend_from_slice(&port.to_be_bytes());
+        }
+        SocksTarget::IpV6(addr) => {
+            let std::net::IpAddr::V6(ip) = addr.ip() else {
+                anyhow::bail!("SocksTarget::IpV6 requires an IPv6 address");
+            };
+            req.push(4);
+            req.extend_from_slice(&ip.octets());
+            req.extend_from_slice(&addr.port().to_be_bytes());
+        }
+    }
+    stream.write_all(&req).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    anyhow::ensure!(
+        head[0] == 5 && head[1] == 0,
+        "SOCKS CONNECT failed: {head:?}"
+    );
+    match head[3] {
+        1 => {
+            let mut rest = [0u8; 6];
+            stream.read_exact(&mut rest).await?;
+        }
+        4 => {
+            let mut rest = [0u8; 18];
+            stream.read_exact(&mut rest).await?;
+        }
+        3 => {
+            let len = stream.read_u8().await? as usize;
+            let mut rest = vec![0u8; len + 2];
+            stream.read_exact(&mut rest).await?;
+        }
+        other => anyhow::bail!("unexpected SOCKS reply address type {other}"),
+    }
+    Ok(stream)
+}
+
+/// Writes `payload`, half-closes, and asserts that the exact bytes come back.
+async fn echo_once(mut stream: TcpStream, payload: &[u8]) -> Result<()> {
+    stream.write_all(payload).await.context("write payload")?;
+    stream
+        .shutdown()
+        .await
+        .context("half-close after payload")?;
+    let mut received = vec![0u8; payload.len()];
+    stream
+        .read_exact(&mut received)
+        .await
+        .context("read echoed payload")?;
+    anyhow::ensure!(received == payload, "echoed payload differs");
+    Ok(())
+}
+
+/// TCP echo server bound to the IPv6 loopback `[::1]:0`.
+async fn ipv6_echo_server() -> Result<SocketAddr> {
+    let listener = TcpListener::bind("[::1]:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = socket.split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                let _ = writer.shutdown().await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+/// Like `run_case`, but the SOCKS client asks for an explicit address type
+/// (domain or IPv6) instead of an IPv4 literal.
+async fn run_target_case(
+    name: &str,
+    server_inbound: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+    target: SocksTarget,
+) -> Result<()> {
+    init_logging();
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [server_inbound],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server
+        .start()
+        .await
+        .with_context(|| format!("start server for {name}"))?;
+    let server_port = server_running.addrs[0].port();
+
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(server_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client
+        .start()
+        .await
+        .with_context(|| format!("start client for {name}"))?;
+    let proxy_addr = client_running.addrs[0];
+
+    let payload: Vec<u8> = (0..8_192u32).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stream = socks5_connect_to(proxy_addr, &target).await?;
+        echo_once(stream, &payload).await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("{name} timed out"))?
+    .with_context(|| format!("case {name}"))?;
+
+    client_running.shutdown().await;
+    server_running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_domain_and_ipv6_targets_round_trip() -> Result<()> {
+    let tcp = json!({"network": "tcp"});
+
+    // SOCKS ATYP=3: the client sends the host as a domain name. "127.0.0.1"
+    // is a valid domain string that the server's direct outbound resolves to
+    // the IPv4 echo server, so the case is independent of DNS / "localhost"
+    // ordering between ::1 and 127.0.0.1.
+    let echo = echo_server().await?.0;
+    run_target_case(
+        "vless-domain-target",
+        vless_server(tcp.clone()),
+        |p| vless_client(p, tcp.clone()),
+        SocksTarget::Domain("127.0.0.1".into(), echo.port()),
+    )
+    .await?;
+
+    let echo = echo_server().await?.0;
+    run_target_case(
+        "vmess-domain-target",
+        vmess_server_inbound(tcp.clone()),
+        |p| vmess_client_outbound(p, "aes-128-gcm", tcp.clone()),
+        SocksTarget::Domain("127.0.0.1".into(), echo.port()),
+    )
+    .await?;
+
+    // SOCKS ATYP=4: IPv6 literal. VLESS/VMess carry IPv6 as address type 3
+    // with the 16 address bytes directly following it (no length byte).
+    match ipv6_echo_server().await {
+        Ok(echo6) => {
+            run_target_case(
+                "vless-ipv6-target",
+                vless_server(tcp.clone()),
+                |p| vless_client(p, tcp.clone()),
+                SocksTarget::IpV6(echo6),
+            )
+            .await?;
+            run_target_case(
+                "vmess-ipv6-target",
+                vmess_server_inbound(tcp.clone()),
+                |p| vmess_client_outbound(p, "aes-128-gcm", tcp.clone()),
+                SocksTarget::IpV6(echo6),
+            )
+            .await?;
+        }
+        Err(e) => eprintln!("skipping IPv6 target cases: IPv6 loopback unavailable: {e:#}"),
+    }
+    Ok(())
+}
+
+/// Runs one SOCKS -> VLESS -> echo round trip through a freshly started
+/// client instance (a new TCP connection to the server) and reports whether
+/// the echo came back. `Ok(false)` means the attempt failed, which is the
+/// expected outcome for a rejected or removed user.
+async fn vless_roundtrip_succeeds(
+    server_port: u16,
+    uuid: &str,
+    mux: bool,
+    echo: SocketAddr,
+    payload: &[u8],
+) -> Result<bool> {
+    let mut outbound = json!({
+        "tag": "proxy", "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": server_port,
+            "users": [{"id": uuid, "encryption": "none"}]}]},
+        "streamSettings": {"network": "tcp"}
+    });
+    if mux {
+        outbound = with_mux(outbound);
+    }
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [outbound],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.clone().start().await?;
+    let proxy = client_running.addrs[0];
+    let attempt = async {
+        let stream = socks_connect(proxy, echo).await?;
+        echo_once(stream, payload).await
+    };
+    let succeeded = match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) | Err(_) => false,
+    };
+    client_running.shutdown().await;
+    Ok(succeeded)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vless_dynamic_users_apply_to_tcp_and_mux_paths() -> Result<()> {
+    use x_rust::protocol::users::DynamicUser;
+
+    init_logging();
+    let echo = echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID, "email": "alice@example.com"}], "decryption": "none"},
+            "streamSettings": {"network": "tcp"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.clone().start().await?;
+    let port = running.addrs[0].port();
+    let payload: Vec<u8> = (0..4_096u32).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+
+    // Static config user, on the plain VLESS path and on the mux path.
+    assert_eq!(
+        server.user_emails("in"),
+        vec!["alice@example.com".to_string()]
+    );
+    assert!(
+        vless_roundtrip_succeeds(port, UUID, false, echo, &payload).await?,
+        "static user must pass over TCP"
+    );
+    assert!(
+        vless_roundtrip_succeeds(port, UUID, true, echo, &payload).await?,
+        "static user must pass over mux"
+    );
+
+    // A user added at runtime is accepted by both the VLESS accept path and
+    // the mux request parser (which authenticates against the same table).
+    server.add_user(
+        "in",
+        &DynamicUser {
+            email: "bob@example.com".into(),
+            secret: BOB_UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert!(server
+        .user_emails("in")
+        .iter()
+        .any(|e| e == "bob@example.com"));
+    assert!(
+        vless_roundtrip_succeeds(port, BOB_UUID, false, echo, &payload).await?,
+        "dynamic user must pass over TCP"
+    );
+    assert!(
+        vless_roundtrip_succeeds(port, BOB_UUID, true, echo, &payload).await?,
+        "dynamic user must pass over mux"
+    );
+
+    // Removing the user takes effect on the next connection, on both paths;
+    // the remaining static user is unaffected.
+    server.remove_user("in", "bob@example.com")?;
+    assert!(
+        !vless_roundtrip_succeeds(port, BOB_UUID, false, echo, &payload).await?,
+        "removed user must be rejected over TCP"
+    );
+    assert!(
+        !vless_roundtrip_succeeds(port, BOB_UUID, true, echo, &payload).await?,
+        "removed user must be rejected over mux"
+    );
+    assert!(
+        vless_roundtrip_succeeds(port, UUID, false, echo, &payload).await?,
+        "static user must survive removal of another user"
+    );
+
+    // An empty table rejects every id, including the one from the config file.
+    server.remove_user("in", "alice@example.com")?;
+    assert!(server.user_emails("in").is_empty());
+    assert!(
+        !vless_roundtrip_succeeds(port, UUID, false, echo, &payload).await?,
+        "empty user table must reject TCP"
+    );
+    assert!(
+        !vless_roundtrip_succeeds(port, UUID, true, echo, &payload).await?,
+        "empty user table must reject mux"
+    );
+
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vless_vision_connection_is_counted_in_stats() -> Result<()> {
+    init_logging();
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let echo = echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID, "email": "vision@example.com",
+                "flow": "xtls-rprx-vision"}], "decryption": "none"},
+            "streamSettings": with_network(tls_server(&cert, &key), "tcp", json!({}))
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.clone().start().await?;
+    let port = running.addrs[0].port();
+
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+            "streamSettings": with_network(tls_client(), "tcp", json!({}))
+        }]
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.clone().start().await?;
+    let proxy = client_running.addrs[0];
+
+    let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stream = socks_connect(proxy, echo).await?;
+        echo_once(stream, &payload).await
+    })
+    .await
+    .context("vision echo timed out")??;
+    // Let the relay tasks finish and report their byte counters.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let stats = server.stats();
+    let expected = payload.len() as u64;
+    let up = stats
+        .get(&x_rust::stats::user_uplink("vision@example.com"))
+        .unwrap_or(0);
+    let down = stats
+        .get(&x_rust::stats::user_downlink("vision@example.com"))
+        .unwrap_or(0);
+    assert!(up >= expected, "vision user uplink {up} < {expected}");
+    assert!(down >= expected, "vision user downlink {down} < {expected}");
+    assert!(
+        stats.get(&x_rust::stats::inbound_uplink("in")).unwrap_or(0) >= expected,
+        "vision inbound uplink counter"
+    );
+    assert!(
+        stats
+            .get(&x_rust::stats::outbound_downlink("direct"))
+            .unwrap_or(0)
+            >= expected,
+        "vision outbound downlink counter"
+    );
+
+    client_running.shutdown().await;
+    running.shutdown().await;
+    Ok(())
+}

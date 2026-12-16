@@ -112,6 +112,25 @@ impl VlessInbound {
         }
     }
 
+    /// Authenticates `id` against the live user table (config users plus users
+    /// added through `UserStore`) and returns the flow configured for it.
+    ///
+    /// An empty table never authenticates anything: it means every user was
+    /// removed, not that authentication is disabled.
+    pub fn flow_for(&self, id: &[u8; 16]) -> Result<String> {
+        let guard = self
+            .users
+            .read()
+            .map_err(|_| anyhow::anyhow!("VLESS user table lock poisoned"))?;
+        if guard.is_empty() {
+            bail!("no VLESS users configured");
+        }
+        let Some(user) = guard.get(id) else {
+            bail!("unknown VLESS user");
+        };
+        Ok(user.flow.clone())
+    }
+
     pub async fn accept(&self, mut stream: BoxStream) -> Result<Accepted> {
         let version = stream.read_u8().await?;
         if version != VLESS_VERSION {
@@ -134,29 +153,12 @@ impl VlessInbound {
         }
         let target = read_target_vmess(&mut stream).await?;
 
-        let user_flow = {
-            let guard = self
-                .users
-                .read()
-                .map_err(|_| anyhow::anyhow!("VLESS user table lock poisoned"))?;
-            if guard.is_empty() {
-                None
-            } else {
-                let Some(user) = guard.get(&id) else {
-                    bail!("unknown VLESS user");
-                };
-                Some(user.flow.clone())
+        let user_flow = self.flow_for(&id)?;
+        if flow != user_flow {
+            if flow.is_empty() {
+                bail!("VLESS account requires flow \"{user_flow}\" but the client sent no flow");
             }
-        };
-        if let Some(user_flow) = user_flow {
-            if flow != user_flow {
-                if flow.is_empty() {
-                    bail!(
-                        "VLESS account requires flow \"{user_flow}\" but the client sent no flow"
-                    );
-                }
-                bail!("VLESS flow \"{flow}\" does not match the configured flow \"{user_flow}\"");
-            }
+            bail!("VLESS flow \"{flow}\" does not match the configured flow \"{user_flow}\"");
         }
         let flow = normalize_flow(&flow)?;
         if !flow.is_empty() && command == 2 {
@@ -178,7 +180,7 @@ impl VlessInbound {
     }
 }
 
-fn parse_addons_flow(addons: &[u8]) -> Result<String> {
+pub(crate) fn parse_addons_flow(addons: &[u8]) -> Result<String> {
     let mut pos = 0usize;
     let mut flow = String::new();
     while pos < addons.len() {
@@ -478,5 +480,35 @@ mod tests {
         assert!(inbound.add_user("in", &bad).is_err());
         inbound.remove_user("in", "alice@example.com").unwrap();
         assert!(inbound.user_emails("in").is_empty());
+    }
+
+    #[test]
+    fn flow_for_rejects_empty_table_and_unknown_ids() {
+        let id = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let empty = VlessInbound::new(Vec::new());
+        let err = empty.flow_for(&id).unwrap_err().to_string();
+        assert!(err.contains("no VLESS users configured"), "{err}");
+
+        let inbound = VlessInbound::new_with_users(vec![(id, "a@b".into(), String::new())]);
+        assert_eq!(inbound.flow_for(&id).unwrap(), "");
+        let other = parse_uuid("11112222-3333-4444-5555-666677778888").unwrap();
+        let err = inbound.flow_for(&other).unwrap_err().to_string();
+        assert!(err.contains("unknown VLESS user"), "{err}");
+    }
+
+    #[test]
+    fn flow_for_reflects_dynamic_users() {
+        let id = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let inbound = VlessInbound::new(Vec::new());
+        let user = DynamicUser {
+            email: "alice@example.com".into(),
+            secret: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            flow: Some(FLOW_VISION.into()),
+            method: None,
+        };
+        inbound.add_user("in", &user).unwrap();
+        assert_eq!(inbound.flow_for(&id).unwrap(), FLOW_VISION);
+        inbound.remove_user("in", "alice@example.com").unwrap();
+        assert!(inbound.flow_for(&id).is_err());
     }
 }

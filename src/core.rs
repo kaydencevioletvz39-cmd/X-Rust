@@ -98,10 +98,6 @@ struct Inbound {
     stream: Option<StreamSettings>,
     tcp_enabled: bool,
     udp_enabled: bool,
-    /// VLESS user ids, kept next to the handler so the mux request parser in
-    /// `protocol::mux` can authenticate the VLESS `mux` command without
-    /// touching `vless.rs`.
-    vless_ids: Vec<[u8; 16]>,
     /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
     /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
@@ -555,7 +551,6 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let settings = &cfg.settings;
     let mut tcp_enabled = true;
     let mut udp_enabled = false;
-    let mut vless_ids: Vec<[u8; 16]> = Vec::new();
     let mut vless_enc = None;
     let mut ss_plugin = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
@@ -585,7 +580,6 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                 .as_ref()
                 .map(|s| s.network().to_owned())
                 .unwrap_or_else(|| "tcp".to_owned());
-            let mut ids = Vec::new();
             let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let id = json_str(client, "id").context("VLESS client is missing \"id\"")?;
@@ -595,7 +589,6 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                 )?;
                 let email = json_str(client, "email").unwrap_or("").to_owned();
                 let parsed = vless::parse_uuid(id)?;
-                ids.push(parsed);
                 users.push((
                     parsed,
                     email,
@@ -605,22 +598,22 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             if users.is_empty() {
                 bail!("VLESS inbound requires at least one client");
             }
-            vless_ids = ids;
             InboundKind::Vless(Arc::new(VlessInbound::new_with_users(users)))
         }
         "vmess" => {
-            let mut ids = Vec::new();
+            let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let id = json_str(client, "id").context("VMess client is missing \"id\"")?;
-                ids.push(vless::parse_uuid(id)?);
+                let email = json_str(client, "email").unwrap_or("").to_owned();
+                users.push((vless::parse_uuid(id)?, email));
             }
-            if ids.is_empty() {
+            if users.is_empty() {
                 bail!("VMess inbound requires at least one client");
             }
-            InboundKind::Vmess(Arc::new(VmessInbound::new(ids)))
+            InboundKind::Vmess(Arc::new(VmessInbound::new_with_users(users)))
         }
         "trojan" => {
-            let mut passwords = Vec::new();
+            let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let pw = json_str(client, "password").context("Trojan client is missing \"password\"")?;
                 if let Some(flow) = json_str(client, "flow") {
@@ -628,12 +621,13 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                         "Trojan client flow \"{flow}\" is not supported by this build (Xray v26.11.9 removed Trojan flow; use VLESS with flow instead)"
                     );
                 }
-                passwords.push(pw.to_owned());
+                let email = json_str(client, "email").unwrap_or("").to_owned();
+                users.push((pw.to_owned(), email));
             }
-            if passwords.is_empty() {
+            if users.is_empty() {
                 bail!("Trojan inbound requires at least one client");
             }
-            InboundKind::Trojan(Arc::new(TrojanInbound::new(passwords)))
+            InboundKind::Trojan(Arc::new(TrojanInbound::new_with_users(users)))
         }
         "shadowsocks" | "ss" => {
             let handler = build_shadowsocks_inbound(settings)?;
@@ -684,7 +678,6 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         stream: cfg.stream_settings.clone(),
         tcp_enabled,
         udp_enabled,
-        vless_ids,
         vless_enc,
         ss_plugin,
         users,
@@ -982,7 +975,6 @@ impl Instance {
                         stream: None,
                         tcp_enabled: true,
                         udp_enabled: false,
-                        vless_ids: Vec::new(),
                         vless_enc: None,
                         ss_plugin: None,
                         users: None,
@@ -1476,6 +1468,7 @@ impl Instance {
         inbound: Arc<Inbound>,
         mut control: BoxStream,
         hint: Target,
+        peer: Option<SocketAddr>,
     ) -> Result<()> {
         let socket = UdpSocket::bind((inbound.listen.as_str(), 0))
             .await
@@ -1500,6 +1493,10 @@ impl Instance {
             Address::Ip(ip) if !ip.is_unspecified() => Some(ip),
             _ => None,
         };
+        // RFC 1928: the UDP association belongs to the TCP control connection.
+        // Only the host that opened it may use the relay port; the
+        // client-supplied hint is consulted only when the TCP peer is unknown.
+        let expected_ip = peer.map(|p| p.ip()).or(hint_ip);
         let (responses, mut outgoing) = mpsc::channel::<(Target, Vec<u8>)>(256);
         let mut flows: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
         let mut client_addr: Option<SocketAddr> = None;
@@ -1539,10 +1536,11 @@ impl Instance {
                     if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
                         continue; // malformed or fragmented datagram
                     }
-                    if let Some(ip) = hint_ip {
-                        if peer.ip() != ip {
-                            continue;
-                        }
+                    let Some(ip) = expected_ip else {
+                        continue;
+                    };
+                    if peer.ip() != ip {
+                        continue;
                     }
                     let Ok((target, used)) = parse_target_socks(&buf[3..n]) else {
                         continue;
@@ -2000,7 +1998,7 @@ impl Instance {
         let accepted = match match &inbound.kind {
             InboundKind::Socks(h) => h.accept(stream).await,
             InboundKind::Http(h) => h.accept(stream).await,
-            InboundKind::Vless(h) => mux::accept_vless(stream, &inbound.vless_ids, h).await,
+            InboundKind::Vless(h) => mux::accept_vless(stream, h).await,
             InboundKind::Vmess(h) => h.accept(stream).await,
             InboundKind::Trojan(h) => h.accept(stream).await,
             InboundKind::Shadowsocks(h) => h.accept(stream).await,
@@ -2031,7 +2029,7 @@ impl Instance {
                 unreachable!()
             };
             self.log_accept(peer, "udp", &hint, &inbound.tag, "", email.as_deref());
-            return self.handle_socks_udp(inbound, stream, hint).await;
+            return self.handle_socks_udp(inbound, stream, hint, peer).await;
         }
         if matches!(&session, InboundSession::TrojanUdp) {
             self.log_accept(peer, "udp", &target, &inbound.tag, "", email.as_deref());
@@ -2131,7 +2129,7 @@ impl Instance {
             InboundSession::VlessVision { user_id } => {
                 vless::send_response(&mut stream).await?;
                 let vision = vless::wrap_vision_server(stream, user_id);
-                relay(vision, outbound).await?
+                relay_tracked(vision, outbound, reporter, idle).await?
             }
             InboundSession::VlessUdp
             | InboundSession::Socks5Udp { .. }

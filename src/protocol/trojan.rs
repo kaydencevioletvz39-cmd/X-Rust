@@ -32,14 +32,24 @@ struct TrojanUser {
 
 impl TrojanInbound {
     pub fn new(passwords: impl IntoIterator<Item = String>) -> Self {
-        let passwords: Vec<String> = passwords.into_iter().collect();
+        Self::new_with_users(
+            passwords
+                .into_iter()
+                .map(|password| (password, String::new())),
+        )
+    }
+
+    /// Creates a Trojan inbound with per-user emails from config, so that
+    /// `user_emails`/`remove_user` (AlterInbound) and per-user attribution can
+    /// address configured clients the same way VLESS does.
+    pub fn new_with_users(users: impl IntoIterator<Item = (String, String)>) -> Self {
         Self {
             users: std::sync::RwLock::new(
-                passwords
-                    .iter()
-                    .map(|p| TrojanUser {
-                        hash: password_hash(p),
-                        email: String::new(),
+                users
+                    .into_iter()
+                    .map(|(password, email)| TrojanUser {
+                        hash: password_hash(&password),
+                        email,
                     })
                     .collect(),
             ),
@@ -89,7 +99,9 @@ impl TrojanInbound {
         stream.read_exact(&mut key).await?;
         {
             let users = self.users.read().unwrap();
-            if !users.is_empty() && !users.iter().any(|u| u.hash == key) {
+            // An empty table means every user was removed; it never disables
+            // authentication.
+            if users.is_empty() || !users.iter().any(|u| u.hash == key) {
                 bail!("invalid Trojan password");
             }
         }
@@ -284,5 +296,37 @@ mod tests {
         let bad_crlf = [1, 1, 2, 3, 4, 0, 53, 0, 1, b'\n', b'\n', b'x'];
         let err = read_udp_packet(&mut &bad_crlf[..]).await.unwrap_err();
         assert!(err.to_string().contains("CRLF"));
+    }
+
+    #[tokio::test]
+    async fn empty_user_table_rejects_every_password() {
+        let inbound = TrojanInbound::new(Vec::<String>::new());
+        let (mut client, server) = tokio::io::duplex(128);
+        let server_stream: BoxStream = Box::new(server);
+        // Any 56-byte key, including the hash of a previously configured
+        // password, must be rejected once the table is empty.
+        client
+            .write_all(&password_hash("was-configured"))
+            .await
+            .unwrap();
+        let err = match inbound.accept(server_stream).await {
+            Ok(_) => panic!("empty Trojan user table must reject every password"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("invalid Trojan password"), "{err}");
+    }
+
+    #[test]
+    fn new_with_users_keeps_emails_for_dynamic_management() {
+        let inbound = TrojanInbound::new_with_users(vec![(
+            "config-password".to_string(),
+            "trojan@example.com".to_string(),
+        )]);
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec!["trojan@example.com".to_string()]
+        );
+        inbound.remove_user("in", "trojan@example.com").unwrap();
+        assert!(inbound.user_emails("in").is_empty());
     }
 }

@@ -24,7 +24,7 @@
 //! target is `v1.mux.cool`. The client side (`MuxClient`) multiplexes
 //! sub-streams over one such connection.
 
-use crate::address::{encode_target_vmess_into, parse_target_vmess, Target};
+use crate::address::{encode_target_vmess_into, parse_target_vmess, read_target_vmess, Target};
 use crate::core::Instance;
 use crate::protocol::vless::VlessInbound;
 use crate::protocol::{Accepted, InboundSession};
@@ -872,136 +872,73 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
 // ---------------------------------------------------------------------------
 // VLESS request handling for mux
 
-/// Reads the VLESS request header on behalf of `core` so that the mux
-/// command (`3`) can be served even though `vless.rs` only parses TCP/UDP.
-///
-/// Commands 1 and 2 are replayed byte-for-byte into `VlessInbound::accept`,
-/// so the regular VLESS handshake stays the single source of truth for them.
-pub async fn accept_vless(
-    mut stream: BoxStream,
-    ids: &[[u8; 16]],
-    inbound: &VlessInbound,
-) -> Result<Accepted> {
-    let mut header = Vec::with_capacity(64);
+/// Reads the VLESS request header on behalf of `core` and authenticates the
+/// user against the inbound's live user table (config users plus users added
+/// through `UserStore`). Commands 1 and 2 get the same flow checks as
+/// `VlessInbound::accept`; command `3` (mux) is served here because `vless.rs`
+/// only produces stream sessions.
+pub async fn accept_vless(mut stream: BoxStream, inbound: &VlessInbound) -> Result<Accepted> {
     let version = stream.read_u8().await?;
-    header.push(version);
     if version != crate::protocol::vless::VLESS_VERSION {
         bail!("unsupported VLESS version {version}");
     }
     let mut id = [0u8; 16];
     stream.read_exact(&mut id).await?;
-    header.extend_from_slice(&id);
-    if !ids.is_empty() && !ids.contains(&id) {
-        bail!("unknown VLESS user");
-    }
+
     let addons_len = stream.read_u8().await? as usize;
-    header.push(addons_len as u8);
-    let mut requested_flow = String::new();
+    let mut flow = String::new();
     if addons_len > 0 {
         let mut addons = vec![0u8; addons_len];
         stream.read_exact(&mut addons).await?;
-        header.extend_from_slice(&addons);
-        if addons.first() == Some(&0x0a) && addons.len() >= 2 {
-            let n = addons[1] as usize;
-            if addons.len() >= 2 + n && n > 0 {
-                requested_flow = String::from_utf8_lossy(&addons[2..2 + n]).into_owned();
-            }
-        }
+        flow = crate::protocol::vless::parse_addons_flow(&addons)?;
     }
+
+    let configured = inbound.flow_for(&id)?;
+    if flow != configured {
+        if flow.is_empty() {
+            bail!("VLESS account requires flow \"{configured}\" but the client sent no flow");
+        }
+        bail!("VLESS flow \"{flow}\" does not match the configured flow \"{configured}\"");
+    }
+    let flow = crate::transport::vision::normalize_flow(&flow)?;
+
     let command = stream.read_u8().await?;
-    header.push(command);
-    if command == 3 {
-        if !requested_flow.is_empty() {
-            bail!("VLESS flow \"{requested_flow}\" cannot be combined with mux");
-        }
-        // Xray's VLESS `mux` command (3) carries no address at all: both
-        // ends know the target is v1.mux.cool (see `proxy/vless/encoding`).
-        let target = Target::new(crate::address::Address::Domain(MUX_ADDRESS.to_owned()), 0);
-        return Ok(Accepted {
-            target,
-            stream,
-            session: InboundSession::Vless,
-            early_data: Vec::new(),
-        });
-    }
-    if command != 1 && command != 2 {
-        bail!("unsupported VLESS command {command} (only TCP, UDP and Mux are implemented)");
-    }
-    // Read the target into `header` so the whole request can be replayed.
-    let mut port = stream.read_u16().await?.to_be_bytes().to_vec();
-    header.append(&mut port);
-    let atyp = stream.read_u8().await?;
-    header.push(atyp);
-    match atyp {
+    let (target, session) = match command {
         1 => {
-            let mut b = [0u8; 4];
-            stream.read_exact(&mut b).await?;
-            header.extend_from_slice(&b);
+            let target = read_target_vmess(&mut stream).await?;
+            let session = if flow.is_empty() {
+                InboundSession::Vless
+            } else {
+                InboundSession::VlessVision { user_id: id }
+            };
+            (target, session)
         }
-        4 => {
-            let mut b = [0u8; 16];
-            stream.read_exact(&mut b).await?;
-            header.extend_from_slice(&b);
+        2 => {
+            if !flow.is_empty() {
+                bail!("VLESS flow \"{flow}\" does not support UDP");
+            }
+            let target = read_target_vmess(&mut stream).await?;
+            (target, InboundSession::VlessUdp)
         }
         3 => {
-            let len = stream.read_u8().await?;
-            header.push(len);
-            let mut b = vec![0u8; len as usize];
-            stream.read_exact(&mut b).await?;
-            header.extend_from_slice(&b);
+            if !flow.is_empty() {
+                bail!("VLESS flow \"{flow}\" cannot be combined with mux");
+            }
+            // Xray's VLESS `mux` command (3) carries no address at all: both
+            // ends know the target is v1.mux.cool (see `proxy/vless/encoding`).
+            let target = Target::new(crate::address::Address::Domain(MUX_ADDRESS.to_owned()), 0);
+            (target, InboundSession::Vless)
         }
-        other => bail!("unsupported VLESS address type {other}"),
-    }
-    let replay: BoxStream = Box::new(PrefixedStream {
-        prefix: header,
-        pos: 0,
-        inner: stream,
-    });
-    inbound.accept(replay).await
-}
-
-/// Replays a consumed prefix before reading from the inner stream.
-struct PrefixedStream {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: BoxStream,
-}
-
-impl AsyncRead for PrefixedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let n = std::cmp::min(buf.remaining(), self.prefix.len() - self.pos);
-            buf.put_slice(&self.prefix[self.pos..self.pos + n]);
-            self.pos += n;
-            return Poll::Ready(Ok(()));
+        other => {
+            bail!("unsupported VLESS command {other} (only TCP, UDP and Mux are implemented)")
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for PrefixedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
+    };
+    Ok(Accepted {
+        target,
+        stream,
+        session,
+        early_data: Vec::new(),
+    })
 }
 
 /// Writes a VLESS `mux` request (command 3, no target address) and returns a
