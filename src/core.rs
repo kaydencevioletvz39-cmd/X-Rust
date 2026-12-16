@@ -937,20 +937,46 @@ fn session_is_udp(session: &InboundSession) -> bool {
 /// `request.URL.Path` without the query string. The head sniffed from
 /// `early_data` is the rewritten request Xray's sniffer sees too, so only
 /// those two request-line fields need the inbound's normalisation.
-fn plain_http_attrs(mut result: crate::sniff::SniffResult) -> crate::sniff::SniffResult {
-    if let Some(method) = result.attrs.get_mut(":method") {
+///
+/// Applied to both the attributes of a successful sniff result and to the
+/// extra attributes [`crate::sniff::sniff_http_attrs`] returns when the
+/// rewritten head has no usable `Host` (a client `Host:` line with an empty
+/// value survives the rewrite, so the sniffer gets no domain).
+fn normalise_plain_http_attrs(attrs: &mut BTreeMap<String, String>) {
+    if let Some(method) = attrs.get_mut(":method") {
         *method = method.to_ascii_uppercase();
     }
-    if let Some(path) = result.attrs.get_mut(":path") {
+    if let Some(path) = attrs.get_mut(":path") {
         if let Some(query) = path.find('?') {
             path.truncate(query);
         }
     }
+}
+
+fn plain_http_attrs(mut result: crate::sniff::SniffResult) -> crate::sniff::SniffResult {
+    normalise_plain_http_attrs(&mut result.attrs);
     result
 }
 
+/// The outcome of sniffing the first application bytes of one connection.
+struct SniffedConnection {
+    /// `sniff()`'s verdict. `None` means Xray's sniffer resolves no protocol:
+    /// `RouteContext.protocol` stays unset and no destination override happens.
+    result: Option<crate::sniff::SniffResult>,
+    /// Xray-style routing attributes for the sniffed prefix when `result` is
+    /// `None`: Xray's `SniffHTTP` fills `:method`, `:path` and the header
+    /// lines before it reports `ErrNoClue`, so a Host-less or partial HTTP
+    /// head and a malformed `Host` port still reach routing `attrs` rules.
+    /// Empty when `result` is `Some` (its `attrs` carry them) or when the
+    /// prefix is not HTTP.
+    extra_attrs: BTreeMap<String, String>,
+    /// Replays every byte inspected, exactly once.
+    stream: BoxStream,
+}
+
 /// Sniffs the first application bytes of one connection and returns the sniff
-/// result together with a stream that replays every byte inspected.
+/// result, the extra HTTP attributes recorded when no protocol was resolved,
+/// and a stream that replays every byte inspected.
 ///
 /// `early_data` is payload the inbound protocol handler already consumed and
 /// that Xray's sniffer would see as part of the first application data:
@@ -970,12 +996,20 @@ async fn sniff_connection(
     early_data: &mut Vec<u8>,
     stream: BoxStream,
     plain_http: bool,
-) -> (Option<crate::sniff::SniffResult>, BoxStream) {
+) -> SniffedConnection {
     if plain_http {
-        return (
-            crate::sniff::sniff(early_data).map(plain_http_attrs),
+        let result = crate::sniff::sniff(early_data).map(plain_http_attrs);
+        let mut extra_attrs = if result.is_some() {
+            BTreeMap::new()
+        } else {
+            crate::sniff::sniff_http_attrs(early_data)
+        };
+        normalise_plain_http_attrs(&mut extra_attrs);
+        return SniffedConnection {
+            result,
+            extra_attrs,
             stream,
-        );
+        };
     }
     let (prefix, stream): (Vec<u8>, BoxStream) = if early_data.is_empty() {
         let (prefix, replay) = crate::sniff::sniff_stream(
@@ -997,7 +1031,21 @@ async fn sniff_connection(
         let replay: BoxStream = Box::new(replay);
         (prefix, replay)
     };
-    (crate::sniff::sniff(&prefix), stream)
+    let result = crate::sniff::sniff(&prefix);
+    // Xray records the HTTP attributes even when no valid `Host` makes the
+    // sniff succeed: a Host-less or partial head, or a malformed `Host` port,
+    // leaves `sniff()` with `None` while `:method`/`:path` and the header
+    // lines stay available to routing `attrs` rules.
+    let extra_attrs = if result.is_some() {
+        BTreeMap::new()
+    } else {
+        crate::sniff::sniff_http_attrs(&prefix)
+    };
+    SniffedConnection {
+        result,
+        extra_attrs,
+        stream,
+    }
 }
 
 fn parse_fallback_dest(dest: &Value) -> Result<Target> {
@@ -3528,43 +3576,57 @@ impl Instance {
         // sent so far), so it is what gets sniffed - never the body behind it.
         let plain_http = matches!(&session, InboundSession::Http { reply: false });
         let mut early_data = early_data;
-        let (route_target, target, stream, sniff_result) = match inbound.sniffing.as_ref() {
-            Some(cfg) if cfg.enabled && !cfg.metadata_only && !is_udp_session => {
-                let protocols: std::collections::HashSet<_> = cfg
-                    .dest_override
-                    .iter()
-                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
-                        "http" => Some(crate::sniff::SniffProtocol::Http),
-                        "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
-                        _ => None,
-                    })
-                    .collect();
-                let (result, stream) = sniff_connection(&mut early_data, stream, plain_http).await;
-                let excluded = |r: &crate::sniff::SniffResult| -> bool {
-                    match inbound.sniff_exclusions.as_ref() {
-                        Some(ex) => ex.is_excluded(r, &target),
-                        None => false,
-                    }
-                };
-                let overrides = |r: &crate::sniff::SniffResult| -> bool {
-                    protocols.contains(&r.protocol) && !excluded(r)
-                };
-                let route_target = match &result {
-                    Some(r) if overrides(r) => crate::sniff::route_target(&target, r, true),
-                    _ => target.clone(),
-                };
-                let dial_target = match &result {
-                    Some(r) if overrides(r) => {
-                        crate::sniff::route_target(&target, r, !cfg.route_only)
-                    }
-                    _ => target.clone(),
-                };
-                (route_target, dial_target, stream, result)
-            }
-            _ => (target.clone(), target, stream, None),
-        };
+        let (route_target, target, stream, sniff_result, sniff_extra_attrs) =
+            match inbound.sniffing.as_ref() {
+                Some(cfg) if cfg.enabled && !cfg.metadata_only && !is_udp_session => {
+                    let protocols: std::collections::HashSet<_> = cfg
+                        .dest_override
+                        .iter()
+                        .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                            "http" => Some(crate::sniff::SniffProtocol::Http),
+                            "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
+                            _ => None,
+                        })
+                        .collect();
+                    let SniffedConnection {
+                        result,
+                        extra_attrs,
+                        stream,
+                    } = sniff_connection(&mut early_data, stream, plain_http).await;
+                    let excluded = |r: &crate::sniff::SniffResult| -> bool {
+                        match inbound.sniff_exclusions.as_ref() {
+                            Some(ex) => ex.is_excluded(r, &target),
+                            None => false,
+                        }
+                    };
+                    let overrides = |r: &crate::sniff::SniffResult| -> bool {
+                        protocols.contains(&r.protocol) && !excluded(r)
+                    };
+                    let route_target = match &result {
+                        Some(r) if overrides(r) => crate::sniff::route_target(&target, r, true),
+                        _ => target.clone(),
+                    };
+                    let dial_target = match &result {
+                        Some(r) if overrides(r) => {
+                            crate::sniff::route_target(&target, r, !cfg.route_only)
+                        }
+                        _ => target.clone(),
+                    };
+                    (route_target, dial_target, stream, result, extra_attrs)
+                }
+                _ => (target.clone(), target, stream, None, BTreeMap::new()),
+            };
         let sniff_protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
-        let sniff_attrs = sniff_result.map(|r| r.attrs);
+        // Xray records the HTTP routing attributes even when the sniffer
+        // resolves no protocol (Host-less or partial head, malformed `Host`
+        // port): they reach routing `attrs` rules while `protocol` stays unset
+        // and the destination is not overridden. A resolved sniff carries its
+        // attributes on the result itself.
+        let sniff_attrs = match sniff_result {
+            Some(result) => Some(result.attrs),
+            None if sniff_extra_attrs.is_empty() => None,
+            None => Some(sniff_extra_attrs),
+        };
         let out_tag = self
             .router
             .select_async_with(
@@ -5339,7 +5401,9 @@ mod tests {
         server.write_all(b"BODY").await.unwrap();
         let mut early_data = head.to_vec();
         let stream: BoxStream = Box::new(client);
-        let (result, mut stream) = sniff_connection(&mut early_data, stream, false).await;
+        let SniffedConnection {
+            result, mut stream, ..
+        } = sniff_connection(&mut early_data, stream, false).await;
         let result = result.expect("HTTP head in early_data must be sniffed");
         assert_eq!(result.domain, "first.example");
         assert!(
@@ -5361,7 +5425,9 @@ mod tests {
         server.write_all(tail).await.unwrap();
         let mut early_data = first.to_vec();
         let stream: BoxStream = Box::new(client);
-        let (result, mut stream) = sniff_connection(&mut early_data, stream, false).await;
+        let SniffedConnection {
+            result, mut stream, ..
+        } = sniff_connection(&mut early_data, stream, false).await;
         let result = result.expect("split head must be sniffed");
         assert_eq!(result.domain, "split.example");
         assert!(early_data.is_empty());
@@ -5379,7 +5445,9 @@ mod tests {
         server.write_all(b"BODY").await.unwrap();
         let mut early_data = head.clone();
         let stream: BoxStream = Box::new(client);
-        let (result, mut stream) = sniff_connection(&mut early_data, stream, true).await;
+        let SniffedConnection {
+            result, mut stream, ..
+        } = sniff_connection(&mut early_data, stream, true).await;
         let result = result.expect("plain HTTP head must be sniffed");
         assert_eq!(result.domain, "plain.example");
         assert_eq!(result.attrs.get(":method").map(String::as_str), Some("GET"));
@@ -5511,5 +5579,364 @@ mod tests {
         );
         running.shutdown().await;
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn sniff_connection_reports_http_attrs_without_a_host() {
+        // A Host-less HTTP head: Xray's `SniffHTTP` records `:method`/`:path`
+        // before it reports ErrNoClue, so `sniff()` returns None (no protocol,
+        // no override) while the attributes stay available to routing.
+        let head = b"GET /x HTTP/1.1\r\n\r\n";
+        let (client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"BODY").await.unwrap();
+        let mut early_data = head.to_vec();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            mut stream,
+        } = sniff_connection(&mut early_data, Box::new(client), false).await;
+        assert!(
+            result.is_none(),
+            "a Host-less head must not produce a sniff result"
+        );
+        assert_eq!(
+            extra_attrs,
+            BTreeMap::from([
+                (":method".to_owned(), "GET".to_owned()),
+                (":path".to_owned(), "/x".to_owned()),
+            ])
+        );
+        assert!(
+            early_data.is_empty(),
+            "the head is replayed through the stream, not kept beside it"
+        );
+        let mut got = vec![0u8; head.len() + 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..head.len()], &head[..]);
+        assert_eq!(&got[head.len()..], b"BODY");
+
+        // The same head arriving on the stream (empty early_data): the sniffer
+        // stops at the head terminator and the replay serves every byte once.
+        let (client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"GET /x HTTP/1.1\r\n\r\nBODY")
+            .await
+            .unwrap();
+        let mut early_data = Vec::new();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            mut stream,
+        } = sniff_connection(&mut early_data, Box::new(client), false).await;
+        assert!(result.is_none());
+        assert_eq!(extra_attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(extra_attrs.get(":path").map(String::as_str), Some("/x"));
+        let mut got = vec![0u8; head.len() + 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..head.len()], &head[..]);
+        assert_eq!(&got[head.len()..], b"BODY");
+
+        // Plain HTTP inbound head: the head stays in `early_data` for the
+        // upstream (the body behind it is never sniffed), and the extra
+        // attributes receive the inbound's normalisation: uppercased `:method`
+        // and `:path` without the query string.
+        let head = b"get /x?q=1 HTTP/1.1\r\n\r\n".to_vec();
+        let (client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"BODY").await.unwrap();
+        let mut early_data = head.clone();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            mut stream,
+        } = sniff_connection(&mut early_data, Box::new(client), true).await;
+        assert!(
+            result.is_none(),
+            "a Host-less plain HTTP head must not produce a sniff result"
+        );
+        assert_eq!(
+            extra_attrs,
+            BTreeMap::from([
+                (":method".to_owned(), "GET".to_owned()),
+                (":path".to_owned(), "/x".to_owned()),
+            ])
+        );
+        assert_eq!(early_data, head, "the head stays in early_data");
+        let mut got = vec![0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"BODY");
+
+        // Once `sniff()` succeeds the attributes travel on the result and the
+        // extra map is empty: it is only the fallback for a `None` result.
+        let head = b"get /x?q=1 HTTP/1.1\r\nHost: plain.example\r\n\r\n".to_vec();
+        let (client, _server) = tokio::io::duplex(4096);
+        let mut early_data = head.clone();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            ..
+        } = sniff_connection(&mut early_data, Box::new(client), true).await;
+        let result = result.expect("a valid Host must sniff");
+        assert_eq!(result.domain, "plain.example");
+        assert_eq!(result.attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(result.attrs.get(":path").map(String::as_str), Some("/x"));
+        assert!(extra_attrs.is_empty(), "extra_attrs: {extra_attrs:?}");
+        assert_eq!(early_data, head);
+    }
+
+    #[tokio::test]
+    async fn sniff_connection_malformed_host_port_yields_attrs_without_a_result() {
+        // `Host: example.com:abc`: Xray's ParseHost fails, so SniffHTTP returns
+        // the error — no protocol and no override — while the attributes
+        // recorded up to that line (`host`) stay visible to routing rules.
+        let head = b"GET /x HTTP/1.1\r\nHost: example.com:abc\r\n\r\n";
+        let (client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"BODY").await.unwrap();
+        let mut early_data = head.to_vec();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            mut stream,
+        } = sniff_connection(&mut early_data, Box::new(client), false).await;
+        assert!(
+            result.is_none(),
+            "a malformed Host port must not produce a sniff result"
+        );
+        assert_eq!(
+            extra_attrs,
+            BTreeMap::from([("host".to_owned(), "example.com:abc".to_owned())]),
+            "the host line survives in the attributes"
+        );
+        assert!(early_data.is_empty());
+        let mut got = vec![0u8; head.len() + 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..head.len()], &head[..]);
+        assert_eq!(&got[head.len()..], b"BODY");
+
+        // The same head arriving on the stream is replayed exactly once too.
+        let (client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"GET /x HTTP/1.1\r\nHost: example.com:abc\r\n\r\nBODY")
+            .await
+            .unwrap();
+        let mut early_data = Vec::new();
+        let SniffedConnection {
+            result,
+            extra_attrs,
+            mut stream,
+        } = sniff_connection(&mut early_data, Box::new(client), false).await;
+        assert!(result.is_none());
+        assert_eq!(
+            extra_attrs.get("host").map(String::as_str),
+            Some("example.com:abc")
+        );
+        let mut got = vec![0u8; head.len() + 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..head.len()], &head[..]);
+        assert_eq!(&got[head.len()..], b"BODY");
+    }
+
+    #[tokio::test]
+    async fn plain_http_inbound_routes_hostless_attrs() {
+        // Upstream for the one request that is allowed through. It answers 200
+        // and records every byte it received so a duplicated `early_data` copy
+        // would show up.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            // The proxy drops the upstream after the response; anything else
+            // read here would be a duplicated copy of the early data.
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = head_tx.send(received);
+        });
+        let instance = instance_from_json(json!({
+            "log": {"loglevel": "error"},
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http",
+                "settings": {},
+                "sniffing": {"enabled": true, "destOverride": ["http"], "routeOnly": true}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "blocked", "protocol": "blackhole", "settings": {}}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "attrs": {":method": "POST"}, "outboundTag": "blocked"},
+                {"type": "field", "attrs": {"host": "^example\\.com:abc$"}, "outboundTag": "blocked"}
+            ]}
+        }))
+        .unwrap();
+        let running = instance.start().await.unwrap();
+        let proxy = running.addrs[0];
+
+        // A lowercase method with a query string, in absolute form with an
+        // empty `Host:` line: the rewrite keeps the empty Host, so the sniffed
+        // head has no domain and `sniff()` returns None (no protocol, no
+        // override). The extra attributes still reach routing, and the
+        // plain-HTTP normalisation turns `post` into `POST` and drops the
+        // query, so `attrs: {":method": "POST"}` blocks the request.
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let blocked = format!(
+            "post http://127.0.0.1:{}/submit?x=1 HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(blocked.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 502"),
+            "a Host-less POST must be blocked by its attrs: {text:?}"
+        );
+        drop(client);
+
+        // A malformed Host port is not a sniff result either, but the `host`
+        // attribute recorded before ParseHost failed still selects an attrs
+        // rule (no domain rule is involved).
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let malformed = format!(
+            "GET http://127.0.0.1:{}/third HTTP/1.1\r\nHost: example.com:abc\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(malformed.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 502"),
+            "the malformed-Host attributes must match the host rule: {text:?}"
+        );
+        drop(client);
+
+        // A request with no Host header at all (absolute form is the only
+        // Host-less request the HTTP inbound accepts) is rewritten with a Host
+        // taken from the request target: the sniff succeeds, `:method` is GET
+        // so the attrs rule does not match, and the upstream receives the
+        // rewritten head exactly once.
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let allowed = format!(
+            "GET http://127.0.0.1:{}/second HTTP/1.1\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(allowed.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected allowed response: {text:?}"
+        );
+        drop(client);
+        let received = tokio::time::timeout(Duration::from_secs(5), head_rx)
+            .await
+            .expect("upstream did not finish")
+            .unwrap();
+        let expected = format!(
+            "GET /second HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        assert_eq!(
+            received,
+            expected.into_bytes(),
+            "upstream received {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        running.shutdown().await;
+        upstream.abort();
+    }
+
+    /// SOCKS5 CONNECT to `target` through `proxy`, pipelining `payload` right
+    /// after the request so the proxy's sniffer sees it without waiting for the
+    /// SOCKS reply. Returns the client stream and the reply code.
+    async fn socks5_connect_with_payload(
+        proxy: SocketAddr,
+        target: SocketAddr,
+        payload: &[u8],
+    ) -> (TcpStream, u8) {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0], "SOCKS5 negotiation failed");
+        let IpAddr::V4(ip) = target.ip() else {
+            panic!("this test uses an IPv4 target");
+        };
+        let mut request = vec![5, 1, 0, 1];
+        request.extend_from_slice(&ip.octets());
+        request.extend_from_slice(&target.port().to_be_bytes());
+        request.extend_from_slice(payload);
+        client.write_all(&request).await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], 5, "malformed SOCKS5 reply");
+        (client, reply[1])
+    }
+
+    #[tokio::test]
+    async fn stream_inbound_routes_hostless_http_head_by_attrs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let instance = instance_from_json(json!({
+            "log": {"loglevel": "error"},
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "socks",
+                "settings": {},
+                "sniffing": {"enabled": true, "destOverride": ["http"], "routeOnly": true}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "blocked", "protocol": "blackhole", "settings": {}}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "attrs": {":method": "POST"}, "outboundTag": "blocked"}
+            ]}
+        }))
+        .unwrap();
+        let running = instance.start().await.unwrap();
+        let proxy = running.addrs[0];
+
+        // A Host-less GET head on a normal (non-HTTP) stream: `sniff()` returns
+        // None, so the CONNECT target is dialled unchanged and the head is
+        // replayed once to the upstream.
+        let get = b"GET /x HTTP/1.1\r\n\r\n";
+        let (_client, code) = socks5_connect_with_payload(proxy, upstream_addr, get).await;
+        assert_eq!(code, 0, "the GET must reach the dial target");
+        let (mut delivered, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the GET was not forwarded")
+            .unwrap();
+        let mut got = vec![0u8; get.len()];
+        delivered.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, get);
+
+        // The same Host-less head with POST matches `attrs: {":method": "POST"}`
+        // in the routing rules, so the blackhole outbound is selected and the
+        // CONNECT target is never dialled (the SOCKS reply reports the reject).
+        let (_client, code) =
+            socks5_connect_with_payload(proxy, upstream_addr, b"POST /y HTTP/1.1\r\n\r\n").await;
+        assert_eq!(code, 1, "the POST must be rejected by the attrs rule");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the POST must not reach the dial target"
+        );
+        running.shutdown().await;
     }
 }
