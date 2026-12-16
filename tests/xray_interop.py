@@ -92,12 +92,68 @@ def register(name, protocol, server_settings, client_settings, transport):
 # Loopback helpers
 # ---------------------------------------------------------------------------
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+def _port_free_tcp_udp(port):
+    """True when `port` can be bound for both TCP and UDP on 127.0.0.1.
+
+    Interop inbounds listen on the same port for TCP and UDP, and on Linux the
+    ephemeral range is shared between the two protocols: a port the OS hands
+    out as "free" for TCP may already be held by an unrelated UDP socket.
+    """
+    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        tcp.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        tcp.close()
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        udp.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        udp.close()
+    return True
+
+
+_LAST_FREE_PORT = None
+
+
+def free_port(attempts=64):
+    """Returns a loopback port that is currently free for both TCP and UDP.
+
+    The port returned by the previous call is never handed out again, so a
+    pair of consecutive calls (server port, client port) cannot collide.
+    """
+    global _LAST_FREE_PORT
+    for _ in range(attempts):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        finally:
+            probe.close()
+        if port != _LAST_FREE_PORT and _port_free_tcp_udp(port):
+            _LAST_FREE_PORT = port
+            return port
+    raise RuntimeError(f"no loopback port free for both TCP and UDP after {attempts} attempts")
+
+
+# A bind race between `free_port()` and the processes under test shows up as a
+# startup error from either kernel. The port was free when probed, so retrying
+# the case with fresh ports is the right recovery.
+_PORT_BUSY_MARKERS = (
+    "Address already in use",
+    "os error 98",  # Linux EADDRINUSE
+    "os error 48",  # macOS EADDRINUSE
+    "os error 10048",  # Windows WSAEADDRINUSE
+    "Only one usage of each socket address",
+)
+
+
+def _is_port_conflict(error):
+    text = str(error)
+    return any(marker in text for marker in _PORT_BUSY_MARKERS)
 
 
 class Echo:
@@ -427,22 +483,30 @@ def run_case(kernel, xrust, case, quiet=False):
         }
         if not quiet:
             print(f"[{kernel.label()}] [{name}] {direction['label']} ... ", end="", flush=True)
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                td = Path(td)
-                srv_port, cli_port = free_port(), free_port()
-                server_kind, server_cfg, client_kind, client_cfg, client_port, udp = build_direction_configs(
-                    protocol, server_settings, client_settings, transport, srv_port, cli_port, direction
-                )
-                run_pair(kernel, xrust, name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp)
-            result["ok"] = True
-            if not quiet:
-                print("OK")
-        except Exception as e:  # noqa: BLE001 - every failure is reported
-            result["error"] = str(e)
-            if not quiet:
-                print("FAIL")
-                print(e)
+        max_attempts = 3  # first try + up to 2 retries with fresh ports
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    td = Path(td)
+                    srv_port, cli_port = free_port(), free_port()
+                    server_kind, server_cfg, client_kind, client_cfg, client_port, udp = build_direction_configs(
+                        protocol, server_settings, client_settings, transport, srv_port, cli_port, direction
+                    )
+                    run_pair(kernel, xrust, name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp)
+                result["ok"] = True
+                if not quiet:
+                    print("OK" if attempt == 1 else f"OK (attempt {attempt})")
+                break
+            except Exception as e:  # noqa: BLE001 - every failure is reported
+                if _is_port_conflict(e) and attempt < max_attempts:
+                    if not quiet:
+                        print(f"RETRY {attempt}/{max_attempts - 1} (port race)")
+                    continue
+                result["error"] = str(e)
+                if not quiet:
+                    print("FAIL")
+                    print(e)
+                break
         result["duration_ms"] = int((time.time() - started) * 1000)
         results.append(result)
     return results
