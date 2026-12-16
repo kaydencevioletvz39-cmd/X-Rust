@@ -318,6 +318,7 @@ pub trait UserStore: Send + Sync {
 ```
 
 - 已实现 `UserStore` 的入站：VLESS（含 flow/email 表）、VMess、Trojan、Shadowsocks。`x-rust api adduser` / `removeuser` 对它们**立即生效**，无需重启进程。
+- 动态用户的 `flow` 与静态配置同样按入站的 `security` / `network` 校验：在不兼容的入站（例如明文 TCP 或 WS）上通过 `AddUser` 添加 `xtls-rprx-vision` 用户会被拒绝（gRPC `INVALID_ARGUMENT`）。
 - VLESS / VMess / Trojan 入站允许空的 `clients`（与 Xray 一致）：启动后所有连接被拒，用户通过 `AlterInbound` 的 `AddUser` 在运行时加入（XrayR-rs 风格）。
 - `AddUser` 账户按 Xray 的 protobuf 解码：VLESS `Account{id,flow}`、VMess `Account{id}`、Trojan `Account{password}`、Shadowsocks `Account{password, cipher_type 枚举}`（枚举映射到 AEAD-2017 方法；单方法经典入站可在没有 method 时回落到入站方法）、Shadowsocks 2022 `User{key, email}`。
 - VLESS 的 TCP、UDP 与 mux（命令 3）共用同一份实时用户表；`removeuser` 后新连接（含新 mux 会话）会被拒绝，已建立的连接不受影响（与 Xray 语义一致）。
@@ -368,7 +369,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **140 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段与 SS 动态用户单测） |
+| `cargo test --lib` | **141 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户与动态 flow 校验单测） |
 | `cargo test --test integration` | **29 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **4 passed**（含 TLS 兼容字段接受/不支持项报错校验） |
