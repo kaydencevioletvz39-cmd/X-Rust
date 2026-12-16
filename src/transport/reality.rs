@@ -11,9 +11,11 @@
 //! Authentication failures are transparently mirrored to `dest` byte for
 //! byte, so a probe sees the real target's TLS server. Successful connections
 //! are handed to rustls as a TLS 1.3 server using a replayed ClientHello.
-//! The fallback path uses bounded buffers and per-I/O timeouts: it opens
-//! `dest`, writes the bytes already read from the probe, then streams dest's
-//! real server flight back while forwarding any further client bytes.
+//! The fallback path opens `dest` (bounded by a connect timeout), writes the
+//! bytes already read from the probe, then relays both directions with
+//! `copy_bidirectional`: TCP half-closes are propagated, so a probe that shuts
+//! down its write side still receives the complete dest response, and an
+//! established relay has no idle timeout (like a raw TCP forwarder).
 
 #![allow(deprecated)] // rustls 0.23 marks the infallible builder helpers deprecated.
 
@@ -53,8 +55,9 @@ const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
 const REALITY_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REALITY_DEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REALITY_RELAY_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const REALITY_RELAY_BUFFER: usize = 16 * 1024;
+/// Bound for the first flight write (the bytes already consumed from the
+/// probe); only connection setup is bounded, never an established session.
+const REALITY_INITIAL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn dest_string(settings: &RealitySettings) -> Result<Option<String>> {
     let value = settings.dest.as_ref().or(settings.target.as_ref());
@@ -64,6 +67,9 @@ fn dest_string(settings: &RealitySettings) -> Result<Option<String>> {
     let text = if let Some(s) = value.as_str() {
         s.trim().to_owned()
     } else if let Some(n) = value.as_u64() {
+        if n == 0 || n > u16::MAX as u64 {
+            bail!("realitySettings.dest port must be 1..65535 (got {n})");
+        }
         format!("localhost:{n}")
     } else {
         bail!("realitySettings.dest/target must be a string or port number");
@@ -74,13 +80,49 @@ fn dest_string(settings: &RealitySettings) -> Result<Option<String>> {
     if text.starts_with('/') || text.starts_with('@') {
         bail!("realitySettings.dest unix sockets are not supported by this build");
     }
-    if text.parse::<u16>().is_ok() {
-        return Ok(Some(format!("localhost:{text}")));
+    if let Ok(port) = text.parse::<u16>() {
+        if port == 0 {
+            bail!("realitySettings.dest port must be 1..65535 (got 0)");
+        }
+        return Ok(Some(format!("localhost:{port}")));
     }
-    if text.rsplit_once(':').is_none() {
-        bail!("realitySettings.dest must be host:port (got {text:?})");
+    // `host:port` or `[IPv6]:port`; Xray validates dest with `net.SplitHostPort`,
+    // which rejects unbracketed IPv6 literals, non-numeric ports and port 0.
+    let (host, port_text) = if let Some(rest) = text.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            bail!("realitySettings.dest has an unterminated IPv6 bracket (got {text:?})");
+        };
+        let Some(port_text) = tail.strip_prefix(':') else {
+            bail!("realitySettings.dest must be \"[IPv6]:port\" (got {text:?})");
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("realitySettings.dest has an invalid bracketed IPv6 address (got {text:?})");
+        }
+        (format!("[{addr}]"), port_text)
+    } else {
+        let Some((host, port_text)) = text.rsplit_once(':') else {
+            bail!("realitySettings.dest must be host:port or a port number (got {text:?})");
+        };
+        if host.contains(':') {
+            bail!(
+                "realitySettings.dest IPv6 literal must be bracketed as \"[addr]:port\" (got {text:?})"
+            );
+        }
+        if host.is_empty() {
+            bail!("realitySettings.dest is missing a host (got {text:?})");
+        }
+        if host.contains('[') || host.contains(']') {
+            bail!("realitySettings.dest has a malformed host (got {text:?})");
+        }
+        (host.to_owned(), port_text)
+    };
+    let port: u16 = port_text.parse().map_err(|_| {
+        anyhow!("realitySettings.dest port must be numeric 1..65535 (got {port_text:?})")
+    })?;
+    if port == 0 {
+        bail!("realitySettings.dest port must be 1..65535 (got 0)");
     }
-    Ok(Some(text))
+    Ok(Some(format!("{host}:{port}")))
 }
 
 fn parse_version(raw: &str) -> Result<Option<[u8; 3]>> {
@@ -543,9 +585,12 @@ async fn read_exact_or_partial<S: AsyncRead + Unpin>(
 }
 
 /// Opens the REALITY `dest` for an unauthenticated connection and relays both
-/// directions with fixed-size buffers. The first bytes already consumed from
-/// the probe are written before selecting on the two directions; every relay
-/// read/write has a timeout and EOF closes the tunnel by dropping both sides.
+/// directions. The first bytes already consumed from the probe are written
+/// before relaying; `copy_bidirectional` then propagates each direction's EOF
+/// by shutting down the peer's write side and keeps the other direction alive,
+/// so a client that half-closes receives the complete dest response. Only the
+/// connect and the first write are bounded by timeouts: an established relay
+/// session has no idle timeout, matching a raw TCP forwarder.
 async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> Result<()> {
     let tcp = timeout(REALITY_DEST_CONNECT_TIMEOUT, TcpStream::connect(dest))
         .await
@@ -554,46 +599,15 @@ async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> 
     let _ = tcp.set_nodelay(true);
     let mut target: BoxStream = boxed(tcp);
     if !initial.is_empty() {
-        timeout(REALITY_RELAY_IO_TIMEOUT, target.write_all(&initial))
+        timeout(REALITY_INITIAL_WRITE_TIMEOUT, target.write_all(&initial))
             .await
             .context("REALITY fallback write to dest timed out")?
             .context("REALITY fallback write to dest")?;
     }
-
-    let mut client_buf = vec![0u8; REALITY_RELAY_BUFFER];
-    let mut dest_buf = vec![0u8; REALITY_RELAY_BUFFER];
-    loop {
-        tokio::select! {
-            result = timeout(REALITY_RELAY_IO_TIMEOUT, client.read(&mut client_buf)) => {
-                let n = match result {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(e).context("REALITY fallback read from client"),
-                    Err(_) => bail!("REALITY fallback read from client timed out"),
-                };
-                if n == 0 {
-                    return Ok(());
-                }
-                timeout(REALITY_RELAY_IO_TIMEOUT, target.write_all(&client_buf[..n]))
-                    .await
-                    .context("REALITY fallback write to dest timed out")?
-                    .context("REALITY fallback write to dest")?;
-            }
-            result = timeout(REALITY_RELAY_IO_TIMEOUT, target.read(&mut dest_buf)) => {
-                let n = match result {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(e).context("REALITY fallback read from dest"),
-                    Err(_) => bail!("REALITY fallback read from dest timed out"),
-                };
-                if n == 0 {
-                    return Ok(());
-                }
-                timeout(REALITY_RELAY_IO_TIMEOUT, client.write_all(&dest_buf[..n]))
-                    .await
-                    .context("REALITY fallback write to client timed out")?
-                    .context("REALITY fallback write to client")?;
-            }
-        }
-    }
+    tokio::io::copy_bidirectional(&mut client, &mut target)
+        .await
+        .context("REALITY fallback relay")?;
+    Ok(())
 }
 
 async fn build_server_tls(
@@ -882,6 +896,11 @@ pub async fn accept(raw: BoxStream, settings: &RealitySettings) -> Result<BoxStr
         return Ok(empty_stream());
     }
     if header.len() < 5 {
+        if header.is_empty() {
+            // The client connected and closed without sending a byte: there is
+            // nothing to hand to dest, so do not open a fallback connection.
+            return Ok(empty_stream());
+        }
         mirror_to_dest(header, stream, &dest).await?;
         return Ok(empty_stream());
     }
@@ -962,8 +981,64 @@ mod tests {
         );
         s.dest = Some(serde_json::json!("443"));
         assert_eq!(dest_string(&s).unwrap().as_deref(), Some("localhost:443"));
+        s.dest = Some(serde_json::json!("[2001:db8::1]:443"));
+        assert_eq!(
+            dest_string(&s).unwrap().as_deref(),
+            Some("[2001:db8::1]:443")
+        );
         assert!(parse_version("26.11.9").unwrap().is_some());
         assert!(parse_version("26.11.9.1").is_err());
+    }
+
+    #[test]
+    fn dest_rejects_port_zero_unbracketed_ipv6_and_bad_ports() {
+        let mut s = RealitySettings::default();
+        // Port 0, whether numeric or inside a host:port string.
+        for dest in [
+            serde_json::json!(0),
+            serde_json::json!("0"),
+            serde_json::json!("host:0"),
+            serde_json::json!("[::1]:0"),
+        ] {
+            s.dest = Some(dest.clone());
+            let err = dest_string(&s).unwrap_err().to_string();
+            assert!(err.contains("1..65535"), "dest {dest}: {err}");
+        }
+        // Unbracketed IPv6 literals are rejected at config load, like Xray's
+        // `net.SplitHostPort`, instead of failing on every probe at connect time.
+        for dest in [
+            serde_json::json!("2001:db8::1:443"),
+            serde_json::json!("::1"),
+            serde_json::json!("[::1]"),
+            serde_json::json!("[not-an-ip]:443"),
+            serde_json::json!("[::1]:notaport"),
+            serde_json::json!("host:notaport"),
+            serde_json::json!("host:99999"),
+            serde_json::json!(":443"),
+            serde_json::json!("no-port"),
+        ] {
+            s.dest = Some(dest.clone());
+            assert!(
+                dest_string(&s).is_err(),
+                "dest {dest} must be rejected as a config error"
+            );
+        }
+        // Valid forms still parse.
+        for (dest, expected) in [
+            ("host:443", "host:443"),
+            ("host:65535", "host:65535"),
+            ("[::1]:8443", "[::1]:8443"),
+            ("443", "localhost:443"),
+        ] {
+            s.dest = Some(serde_json::json!(dest));
+            assert_eq!(dest_string(&s).unwrap().as_deref(), Some(expected));
+        }
+        // Size limits on hostnames / bracket handling stay clear errors.
+        s.dest = Some(serde_json::json!("host:443:extra"));
+        assert!(dest_string(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("bracketed"));
     }
 
     #[test]
@@ -981,6 +1056,13 @@ mod tests {
         s.xver = 0;
         s.short_ids = vec!["not-hex".to_owned()];
         assert!(validate_server(&s).is_err());
+        s.short_ids = vec!["0123456789abcdef".to_owned()];
+        s.dest = Some(serde_json::json!("host:0"));
+        let err = validate_server(&s).unwrap_err();
+        assert!(err.to_string().contains("1..65535"));
+        s.dest = Some(serde_json::json!("2001:db8::1:443"));
+        let err = validate_server(&s).unwrap_err();
+        assert!(err.to_string().contains("bracketed"));
     }
 
     #[test]
@@ -1031,6 +1113,10 @@ mod tests {
             socket.read_exact(&mut initial).await.unwrap();
             socket.write_all(b"REAL-SERVER-FLIGHT").await.unwrap();
             socket.shutdown().await.unwrap();
+            // Wait for the relay to propagate the client's close before dropping
+            // the socket, like a real dest that finishes its flight and closes.
+            let mut rest = Vec::new();
+            let _ = socket.read_to_end(&mut rest).await;
             initial
         });
         let settings = RealitySettings {
@@ -1042,14 +1128,87 @@ mod tests {
         };
         let (mut client_peer, client_half) = tokio::io::duplex(4096);
         client_peer.write_all(b"PROBE").await.unwrap();
-
-        let returned = accept(boxed(client_half), &settings).await.unwrap();
-        drop(returned);
+        let relay = tokio::spawn(async move {
+            let returned = accept(boxed(client_half), &settings).await.unwrap();
+            drop(returned);
+        });
 
         let mut flight = [0u8; b"REAL-SERVER-FLIGHT".len()];
         client_peer.read_exact(&mut flight).await.unwrap();
         assert_eq!(&flight, b"REAL-SERVER-FLIGHT");
+        // Half-close the client: the relay keeps the dest->client direction
+        // alive until the dest closes, then finishes and shuts the client down.
+        client_peer.shutdown().await.unwrap();
+        relay.await.unwrap();
+        let mut tail = Vec::new();
+        client_peer.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
         let initial = dest_task.await.unwrap();
         assert_eq!(&initial, b"PROBE");
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_propagates_half_close_and_delivers_full_dest_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let response: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let dest_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // A dest that only answers after the request is complete (EOF from
+            // the client), which is exactly the half-close case that used to
+            // truncate the response.
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+            request
+        });
+        let settings = RealitySettings {
+            dest: Some(serde_json::json!(dest_addr.to_string())),
+            server_names: vec!["localhost".to_owned()],
+            private_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+            short_ids: vec!["0123456789abcdef".to_owned()],
+            ..Default::default()
+        };
+        let request: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        client_peer.write_all(request).await.unwrap();
+        // Half-close the write side right after the request, before reading the
+        // response (the `printf ... | nc` / TLS close_notify pattern).
+        client_peer.shutdown().await.unwrap();
+        let relay = tokio::spawn(async move {
+            let returned = accept(boxed(client_half), &settings).await.unwrap();
+            drop(returned);
+        });
+        let mut got = Vec::new();
+        client_peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, response);
+        relay.await.unwrap();
+        let forwarded = dest_task.await.unwrap();
+        assert_eq!(forwarded, request);
+    }
+
+    #[tokio::test]
+    async fn empty_probe_does_not_open_dest_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let settings = RealitySettings {
+            dest: Some(serde_json::json!(dest_addr.to_string())),
+            server_names: vec!["localhost".to_owned()],
+            private_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+            short_ids: vec!["0123456789abcdef".to_owned()],
+            ..Default::default()
+        };
+        let (client_peer, client_half) = tokio::io::duplex(4096);
+        drop(client_peer); // immediate EOF with zero bytes
+        let returned = accept(boxed(client_half), &settings).await.unwrap();
+        drop(returned);
+        // No connection may have been attempted against dest.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "an empty probe must not open a fallback connection to dest"
+        );
     }
 }
