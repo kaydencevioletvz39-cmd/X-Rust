@@ -153,16 +153,19 @@ def free_port(attempts=64):
 # startup error from either kernel. The port was free when probed, so retrying
 # the case with fresh ports is the right recovery.
 _PORT_BUSY_MARKERS = (
-    "Address already in use",
+    "address already in use",
     "os error 98",  # Linux EADDRINUSE
     "os error 48",  # macOS EADDRINUSE
     "os error 10048",  # Windows WSAEADDRINUSE
-    "Only one usage of each socket address",
+    "only one usage of each socket address",
 )
 
 
 def _is_port_conflict(error):
-    text = str(error)
+    # Go (Xray) says "bind: address already in use" (lowercase), Rust says
+    # "Address already in use (os error 98)", Windows says "Only one usage...".
+    # Match case-insensitively so a bind race in either kernel is retried.
+    text = str(error).lower()
     return any(marker in text for marker in _PORT_BUSY_MARKERS)
 
 
