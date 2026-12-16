@@ -21,7 +21,7 @@ use crate::transport;
 use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -101,8 +101,9 @@ struct Inbound {
     /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
     /// VLESS `settings.fallbacks` entries, matched in `handle_protocol_stream`
-    /// when the first bytes are not a valid VLESS request.
-    fallbacks: Vec<FallbackEntry>,
+    /// when the first bytes are not a valid VLESS request. The Xray bucket
+    /// inheritance is applied once when the table is built.
+    fallbacks: FallbackTable,
     /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
     ss_plugin: Option<(String, String)>,
     /// Dynamic credential table when the protocol handler implements
@@ -755,6 +756,136 @@ struct FallbackEntry {
     xver: u64,
 }
 
+/// Xray's `name -> alpn -> path` fallback table (`proxy/vless/inbound` and
+/// `proxy/trojan/server` share the same structure). A later entry for the same
+/// bucket wins, and the three inheritance passes are applied once here, when
+/// the inbound is built, so a connection only does a few map lookups.
+#[derive(Clone, Debug, Default)]
+struct FallbackTable {
+    entries: Vec<FallbackEntry>,
+    /// `name -> alpn -> path -> index into entries`.
+    map: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
+}
+
+impl FallbackTable {
+    fn new(entries: Vec<FallbackEntry>) -> Self {
+        let mut map: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            map.entry(entry.name.clone())
+                .or_default()
+                .entry(entry.alpn.clone())
+                .or_default()
+                .insert(entry.path.clone(), index);
+        }
+        // Pass 1: every named bucket gets every ALPN bucket of the default
+        // name bucket (possibly an empty path map).
+        if let Some(default_name) = map.get("") {
+            let alpns: Vec<String> = default_name.keys().cloned().collect();
+            for (name, apfb) in map.iter_mut() {
+                if name.is_empty() {
+                    continue;
+                }
+                for alpn in &alpns {
+                    apfb.entry(alpn.clone()).or_default();
+                }
+            }
+        }
+        // Pass 2: within every name bucket, the default-ALPN paths are copied
+        // into every named ALPN bucket (existing paths win).
+        for apfb in map.values_mut() {
+            let paths: Vec<(String, usize)> = match apfb.get("") {
+                Some(default_alpn) => default_alpn
+                    .iter()
+                    .map(|(path, index)| (path.clone(), *index))
+                    .collect(),
+                None => continue,
+            };
+            for (alpn, pfb) in apfb.iter_mut() {
+                if alpn.is_empty() {
+                    continue;
+                }
+                for (path, index) in &paths {
+                    pfb.entry(path.clone()).or_insert(*index);
+                }
+            }
+        }
+        // Pass 3: the default-name bucket's paths are copied into every named
+        // bucket (existing paths win). Cloning the small default bucket first
+        // keeps the mutable walk over `map` simple.
+        if let Some(default_name) = map.get("").cloned() {
+            for (name, apfb) in map.iter_mut() {
+                if name.is_empty() {
+                    continue;
+                }
+                for (alpn, pfb) in &default_name {
+                    let target = apfb.entry(alpn.clone()).or_default();
+                    for (path, index) in pfb {
+                        target.entry(path.clone()).or_insert(*index);
+                    }
+                }
+            }
+        }
+        Self { entries, map }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Selects the fallback the way Xray's `Process` does:
+    ///
+    /// 1. name: exact (lowercased) bucket, else the longest configured name
+    ///    that is a substring of the SNI, only when the table has more than
+    ///    one name bucket (the default `""` bucket counts) or no default
+    ///    bucket at all (`len(napfb) > 1 || napfb[""] == nil`), else `""`;
+    /// 2. alpn: exact bucket, else `""`;
+    /// 3. path: the request path when that ALPN bucket has more than one path
+    ///    entry or no default (existing paths win), else `""`.
+    ///
+    /// A missing bucket at any level means "close the connection", the same
+    /// as Xray's `failed to find the default "name"/"alpn"/"path" config`.
+    fn pick(&self, prefix: &[u8], sni: Option<&str>, alpn: Option<&str>) -> Option<&FallbackEntry> {
+        if self.map.is_empty() {
+            return None;
+        }
+        let mut name = sni.map(str::to_ascii_lowercase).unwrap_or_default();
+        let mut alpn = alpn.map(str::to_ascii_lowercase).unwrap_or_default();
+        let substring = self.map.len() > 1 || !self.map.contains_key("");
+        if substring && !name.is_empty() && !self.map.contains_key(&name) {
+            let mut best: &str = "";
+            for candidate in self.map.keys() {
+                if !candidate.is_empty()
+                    && name.contains(candidate.as_str())
+                    && candidate.len() > best.len()
+                {
+                    best = candidate;
+                }
+            }
+            name = best.to_owned();
+        }
+        if !self.map.contains_key(&name) {
+            name.clear();
+        }
+        let apfb = self.map.get(&name)?;
+        if !apfb.contains_key(&alpn) {
+            alpn.clear();
+        }
+        let pfb = apfb.get(&alpn)?;
+        let path = if pfb.len() > 1 || !pfb.contains_key("") {
+            let path = http_request_path(prefix);
+            if pfb.contains_key(&path) {
+                path
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let index = *pfb.get(&path)?;
+        self.entries.get(index)
+    }
+}
+
 fn decryption_is_none(settings: &Value) -> bool {
     json_str(settings, "decryption")
         .map(|d| d.eq_ignore_ascii_case("none"))
@@ -785,6 +916,88 @@ fn validate_sniffing(
         }
     }
     Ok(Some(crate::sniff::compile_exclusions(s)?))
+}
+
+/// True for datagram sessions: VLESS `command = 2` (UDP), Trojan UDP
+/// associate, SOCKS5 UDP associate and VMess UDP requests. Xray's HTTP/TLS
+/// sniffers only run on TCP connections (`common/sniff/sniffer.go` carries
+/// `net.Network_TCP`); UDP sessions get no sniffing here, so a datagram payload
+/// can never override the route target. (The Trojan and SOCKS5 UDP sessions
+/// are dispatched before the sniff point anyway; the predicate states the rule
+/// for every datagram session.)
+fn session_is_udp(session: &InboundSession) -> bool {
+    matches!(
+        session,
+        InboundSession::VlessUdp | InboundSession::TrojanUdp | InboundSession::Socks5Udp { .. }
+    ) || matches!(session, InboundSession::Vmess(s) if s.is_udp())
+}
+
+/// Xray's plain-HTTP inbound records its routing attributes from the parsed
+/// request (`proxy/http/server.go`): `:method` is uppercased and `:path` is
+/// `request.URL.Path` without the query string. The head sniffed from
+/// `early_data` is the rewritten request Xray's sniffer sees too, so only
+/// those two request-line fields need the inbound's normalisation.
+fn plain_http_attrs(mut result: crate::sniff::SniffResult) -> crate::sniff::SniffResult {
+    if let Some(method) = result.attrs.get_mut(":method") {
+        *method = method.to_ascii_uppercase();
+    }
+    if let Some(path) = result.attrs.get_mut(":path") {
+        if let Some(query) = path.find('?') {
+            path.truncate(query);
+        }
+    }
+    result
+}
+
+/// Sniffs the first application bytes of one connection and returns the sniff
+/// result together with a stream that replays every byte inspected.
+///
+/// `early_data` is payload the inbound protocol handler already consumed and
+/// that Xray's sniffer would see as part of the first application data:
+///
+/// * plain HTTP: the rewritten request head. It is complete on its own, so it
+///   is sniffed directly and `early_data` is left intact for
+///   `serve_http_plain` (which writes it upstream). The stream behind it is
+///   only the body and is deliberately *not* sniffed.
+/// * Shadowsocks 2022 and any other session: the first payload chunk. The
+///   stream is wrapped in a [`crate::sniff::Replay`] that serves those bytes
+///   first, and `early_data` is cleared so they are relayed exactly once
+///   through the returned stream instead of being written twice.
+///
+/// The returned stream replays the complete sniffed prefix before the
+/// remainder of the connection, so no byte is lost.
+async fn sniff_connection(
+    early_data: &mut Vec<u8>,
+    stream: BoxStream,
+    plain_http: bool,
+) -> (Option<crate::sniff::SniffResult>, BoxStream) {
+    if plain_http {
+        return (
+            crate::sniff::sniff(early_data).map(plain_http_attrs),
+            stream,
+        );
+    }
+    let (prefix, stream): (Vec<u8>, BoxStream) = if early_data.is_empty() {
+        let (prefix, replay) = crate::sniff::sniff_stream(
+            stream,
+            crate::sniff::SNIFF_TIMEOUT,
+            crate::sniff::SNIFF_MAX_BYTES,
+        )
+        .await;
+        let replay: BoxStream = Box::new(replay);
+        (prefix, replay)
+    } else {
+        let prefix = std::mem::take(early_data);
+        let (prefix, replay) = crate::sniff::sniff_stream(
+            crate::sniff::Replay::new(prefix, stream),
+            crate::sniff::SNIFF_TIMEOUT,
+            crate::sniff::SNIFF_MAX_BYTES,
+        )
+        .await;
+        let replay: BoxStream = Box::new(replay);
+        (prefix, replay)
+    };
+    (crate::sniff::sniff(&prefix), stream)
 }
 
 fn parse_fallback_dest(dest: &Value) -> Result<Target> {
@@ -832,6 +1045,19 @@ fn parse_fallback_dest(dest: &Value) -> Result<Target> {
     Ok(target)
 }
 
+/// Reads an optional string field of a `fallbacks` entry. Absent or `null` is
+/// the empty string (Go's JSON decoder zero value); any other type is a
+/// configuration error instead of silently widening the entry into a catch-all
+/// (a numeric `name` must not become the default bucket, a numeric `path` must
+/// not match every path).
+fn fallback_string_field(entry: &Value, idx: usize, key: &str) -> Result<String> {
+    match entry.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(other) => bail!("fallbacks[{idx}].{key} must be a string, got {other}"),
+    }
+}
+
 fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
     let mut out = Vec::new();
     for (idx, entry) in json_array(settings, "fallbacks").iter().enumerate() {
@@ -847,8 +1073,8 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
             }
         }
         // Xray's Fallback proto carries a `type` (dialer network), normally
-        // "tcp". Accept an absent/empty value as the default; reject other
-        // networks explicitly instead of silently ignoring them.
+        // "tcp". Accept an absent/null/empty value as the default; reject
+        // other networks explicitly instead of silently ignoring them.
         match entry.get("type") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if s.is_empty() || s.eq_ignore_ascii_case("tcp") => {}
@@ -857,9 +1083,26 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
             }
             Some(_) => bail!("fallbacks[{idx}].type must be a string"),
         }
-        let name = json_str(entry, "name").unwrap_or("").to_ascii_lowercase();
-        let alpn = json_str(entry, "alpn").unwrap_or("").to_ascii_lowercase();
-        let xver = entry.get("xver").and_then(Value::as_u64).unwrap_or(0);
+        let name = fallback_string_field(entry, idx, "name")?.to_ascii_lowercase();
+        let alpn = fallback_string_field(entry, idx, "alpn")?.to_ascii_lowercase();
+        let path = fallback_string_field(entry, idx, "path")?;
+        // Xray: `if fb.Path != "" && fb.Path[0] != '/' { return error }`. A
+        // path without the leading slash can never match a request target, so
+        // accept it as a configuration error like Xray instead of leaving a
+        // dead entry that silently routes to the default destination.
+        if !path.is_empty() && !path.starts_with('/') {
+            bail!("fallbacks[{idx}].path \"{path}\" must start with \"/\"");
+        }
+        // Xray unmarshals `xver` as a uint32: a string, float, negative number
+        // or out-of-range value is a config error, never a silent 0 (which
+        // would drop the PROXY header to the fallback destination).
+        let xver = match entry.get("xver") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .with_context(|| format!("fallbacks[{idx}].xver must be a non-negative integer"))?,
+            Some(other) => bail!("fallbacks[{idx}].xver must be a number, got {other}"),
+        };
         if xver > 2 {
             bail!("fallbacks[{idx}].xver {xver} is not supported (valid: 0, 1, 2)");
         }
@@ -868,7 +1111,6 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
             .context(format!("fallbacks[{idx}] is missing \"dest\""))?;
         let dest =
             parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
-        let path = json_str(entry, "path").unwrap_or("").to_owned();
         out.push(FallbackEntry {
             name,
             alpn,
@@ -888,7 +1130,8 @@ fn fallback_dest_is_loopback(dest: &Target) -> bool {
 }
 
 /// Extracts the request path from the first line of an HTTP request; returns
-/// an empty string when the bytes are not an HTTP request line.
+/// an empty string when the bytes are not an HTTP request line. Xray keeps the
+/// path up to `?` (a query string is not part of the bucket key).
 fn http_request_path(prefix: &[u8]) -> String {
     let line_end = prefix
         .iter()
@@ -903,99 +1146,6 @@ fn http_request_path(prefix: &[u8]) -> String {
         return String::new();
     }
     target.split('?').next().unwrap_or("").to_owned()
-}
-
-fn pick_fallback<'a>(
-    fallbacks: &'a [FallbackEntry],
-    prefix: &[u8],
-    sni: Option<&str>,
-    alpn: Option<&str>,
-) -> Option<&'a FallbackEntry> {
-    let path = http_request_path(prefix);
-    let sni = sni.map(|s| s.to_ascii_lowercase());
-    let alpn = alpn.map(|s| s.to_ascii_lowercase());
-    // Xray first resolves the SNI/name bucket: an exact (lowercased) name
-    // wins; longest substring matching is only used when there is no exact
-    // name entry and the fallback table has more than one name or no default
-    // (empty-name) entry. Within that bucket, path/alpn specificity decides.
-    let name_entries: Vec<&str> = fallbacks
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .filter(|name| !name.is_empty())
-        .collect();
-    let allow_substring =
-        || name_entries.len() > 1 || !fallbacks.iter().any(|entry| entry.name.is_empty());
-    let matches_name = |entry: &FallbackEntry| -> bool {
-        if entry.name.is_empty() {
-            return true;
-        }
-        match sni.as_deref() {
-            Some(s) if s == entry.name => true,
-            Some(s) if allow_substring() && s.contains(&entry.name) => true,
-            _ => false,
-        }
-    };
-    // Pick the most specific matching entry: name and alpn must match exactly
-    // when configured (empty matches anything), and a non-empty path must
-    // equal the HTTP request path. The default entry has all three empty.
-    let mut best: Option<(&FallbackEntry, u8)> = None;
-    for entry in fallbacks {
-        if !matches_name(entry) {
-            continue;
-        }
-        let alpn_ok = entry.alpn.is_empty() || alpn.as_deref() == Some(entry.alpn.as_str());
-        if !alpn_ok {
-            continue;
-        }
-        let path_ok = if entry.path.is_empty() {
-            true
-        } else {
-            !path.is_empty() && entry.path == path
-        };
-        if !path_ok {
-            continue;
-        }
-        let score = (if entry.name.is_empty() { 0 } else { 4 })
-            + (if entry.alpn.is_empty() { 0 } else { 2 })
-            + (if entry.path.is_empty() { 0 } else { 1 });
-        let take = match best {
-            None => true,
-            Some((_, s)) => score > s,
-        };
-        if take {
-            best = Some((entry, score));
-        }
-    }
-    if let Some(sni) = sni.as_deref() {
-        if name_entries.contains(&sni) {
-            // Re-run restricted to the exact-name bucket: a lower-scoring
-            // exact entry must beat a higher-scoring substring/default entry.
-            let mut exact_best: Option<(&FallbackEntry, u8)> = None;
-            for entry in fallbacks {
-                if entry.name != sni
-                    || !(entry.alpn.is_empty() || alpn.as_deref() == Some(entry.alpn.as_str()))
-                {
-                    continue;
-                }
-                let path_ok = if entry.path.is_empty() {
-                    true
-                } else {
-                    !path.is_empty() && entry.path == path
-                };
-                if !path_ok {
-                    continue;
-                }
-                let score = 4
-                    + (if entry.alpn.is_empty() { 0 } else { 2 })
-                    + (if entry.path.is_empty() { 0 } else { 1 });
-                if exact_best.map_or(true, |(_, s)| score > s) {
-                    exact_best = Some((entry, score));
-                }
-            }
-            best = exact_best;
-        }
-    }
-    best.map(|(entry, _)| entry)
 }
 
 /// Peeks the VLESS request prefix (version + 16-byte user id) of a VLESS
@@ -1176,7 +1326,7 @@ async fn relay_fallback(
 ) -> Result<()> {
     let sni = tls_meta.and_then(|m| m.sni.as_deref());
     let alpn = tls_meta.and_then(|m| m.alpn.as_deref());
-    let Some(entry) = pick_fallback(&inbound.fallbacks, &prefix, sni, alpn) else {
+    let Some(entry) = inbound.fallbacks.pick(&prefix, sni, alpn) else {
         tracing::debug!(
             inbound = %inbound.tag,
             "non-proxy bytes with no matching fallback entry; closing"
@@ -1318,9 +1468,15 @@ fn delegate_outbound_tags(
     Ok((outbounds, default))
 }
 
-/// Picks one delegate tag for selector / fallback / load-balance outbounds.
-/// Delegation is bounded by the number of configured outbounds; the selected
-/// sibling outbound owns its own mux pool and its own fallback chain.
+/// Follows selector / fallback / load-balance delegation until a concrete
+/// outbound is reached. A `fallback` outbound is followed to its first
+/// candidate (`select_delegate`); this is the UDP path, where a datagram tunnel
+/// has no ordered failover (see `dial_udp`). TCP dials use
+/// [`resolve_tcp_delegation`] so the ordered failover can run.
+///
+/// Delegation is bounded by the number of configured outbounds (cycles are
+/// rejected at configuration load); the selected sibling outbound owns its own
+/// mux pool and its own fallback chain.
 fn resolve_outbound_delegation<'a>(
     outbounds: &'a [Outbound],
     tag: &'a str,
@@ -1341,6 +1497,88 @@ fn resolve_outbound_delegation<'a>(
             .with_context(|| format!("outbound \"{current_tag}\" not found"))?;
     }
     bail!("outbound delegation cycle detected at \"{current_tag}\"")
+}
+
+/// Follows selector / load-balance delegation until a concrete outbound or a
+/// `fallback` outbound is reached. Stopping *at* the `fallback` outbound is
+/// what lets `dial_inner_step` try its candidates in order: resolving through
+/// it here would return its first candidate and the failover loop would never
+/// see a `Fallback` kind.
+///
+/// Cycles are rejected when the configuration is loaded
+/// ([`validate_delegation_cycles`]); the loop bound keeps a malformed runtime
+/// graph from spinning.
+fn resolve_tcp_delegation<'a>(
+    outbounds: &'a [Outbound],
+    tag: &'a str,
+) -> Result<(&'a Outbound, &'a str)> {
+    let mut outbound = outbounds
+        .iter()
+        .find(|o| o.tag == tag)
+        .with_context(|| format!("outbound \"{tag}\" not found"))?;
+    let mut current_tag = tag;
+    for _ in 0..outbounds.len() {
+        if matches!(outbound.kind, OutboundKind::Fallback { .. }) {
+            return Ok((outbound, current_tag));
+        }
+        let Some(next_tag) = outbound.kind.select_delegate() else {
+            return Ok((outbound, current_tag));
+        };
+        current_tag = next_tag;
+        outbound = outbounds
+            .iter()
+            .find(|o| o.tag == current_tag)
+            .with_context(|| format!("outbound \"{current_tag}\" not found"))?;
+    }
+    bail!("outbound delegation cycle detected at \"{current_tag}\"")
+}
+
+/// Rejects delegation cycles (selector / fallback / load-balance chains) at
+/// configuration load, so `x-rust check` fails instead of the first dial
+/// reporting "outbound delegation cycle detected".
+fn validate_delegation_cycles(outbounds: &[Outbound]) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        Active,
+        Done,
+    }
+    fn visit<'a>(
+        outbounds: &'a [Outbound],
+        tag: &'a str,
+        marks: &mut HashMap<&'a str, Mark>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        match marks.get(tag).copied() {
+            Some(Mark::Done) => return Ok(()),
+            Some(Mark::Active) => {
+                let start = stack.iter().position(|seen| *seen == tag).unwrap_or(0);
+                let mut chain: Vec<&str> = stack[start..].to_vec();
+                chain.push(tag);
+                bail!("outbound delegation cycle detected: {}", chain.join(" -> "));
+            }
+            None => {}
+        }
+        marks.insert(tag, Mark::Active);
+        stack.push(tag);
+        let outbound = outbounds
+            .iter()
+            .find(|o| o.tag == tag)
+            .with_context(|| format!("outbound \"{tag}\" not found"))?;
+        if let Some((candidates, _)) = outbound.kind.delegate_candidates() {
+            for candidate in candidates {
+                visit(outbounds, candidate, marks, stack)?;
+            }
+        }
+        stack.pop();
+        marks.insert(tag, Mark::Done);
+        Ok(())
+    }
+    let mut marks: HashMap<&str, Mark> = HashMap::new();
+    for outbound in outbounds {
+        let mut stack = Vec::new();
+        visit(outbounds, &outbound.tag, &mut marks, &mut stack)?;
+    }
+    Ok(())
 }
 
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
@@ -1501,6 +1739,9 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             "inbound fallbacks include a non-loopback destination: this port exposes an unauthenticated TCP relay to that destination for clients that fail protocol authentication"
         );
     }
+    // Build Xray's `name -> alpn -> path` lookup table (with the bucket
+    // inheritance applied) once per inbound instead of per connection.
+    let fallbacks = FallbackTable::new(fallbacks);
     let users = user_store_for(&kind);
     Ok(Inbound {
         tag,
@@ -1789,6 +2030,9 @@ impl Instance {
                 }
             }
         }
+        // Reject cycles across selector / fallback / load-balance chains at
+        // load time rather than at the first dial.
+        validate_delegation_cycles(&outbounds)?;
         let default_outbound = outbounds[0].tag.clone();
         // Xray serves the API through an outbound named after `api.tag` and a
         // routing rule `inboundTag: ["api"] -> outboundTag: "api"`. This build
@@ -1797,12 +2041,50 @@ impl Instance {
         let api_route_tag = config.api.as_ref().map(|api| api.tag().to_owned());
         for rule in &config.routing.rules {
             if let Some(tag) = &rule.outbound_tag {
-                if !tags.contains(tag) && api_route_tag.as_deref() != Some(tag.as_str()) {
+                // Xray treats an empty `outboundTag` as absent (it then needs
+                // a `balancerTag`, which the router validates).
+                if !tag.is_empty()
+                    && !tags.contains(tag)
+                    && api_route_tag.as_deref() != Some(tag.as_str())
+                {
                     bail!("routing rule references unknown outbound tag \"{tag}\"");
                 }
             }
         }
-        let router = Router::new(&config.routing, default_outbound)?;
+        // Xray's ReloadRules rejects a rule whose `balancerTag` names no
+        // balancer ("balancer <tag> not found"). Every non-empty `balancerTag`
+        // must resolve here; the router repeats the check when it compiles the
+        // rules, and also validates the balancers themselves (empty tag, empty
+        // selector list, unknown strategy, duplicate tag, unknown fallbackTag).
+        let balancer_tags: HashSet<&str> = config
+            .routing
+            .balancers
+            .iter()
+            .map(|balancer| balancer.tag.as_str())
+            .collect();
+        for rule in &config.routing.rules {
+            let Some(value) = rule.extra.get("balancerTag") else {
+                continue;
+            };
+            // `null` unmarshals into an empty string in Xray, i.e. "absent".
+            if value.is_null() {
+                continue;
+            }
+            let Some(tag) = value.as_str() else {
+                bail!("routing rule \"balancerTag\" must be a string");
+            };
+            if !tag.is_empty() && !balancer_tags.contains(tag) {
+                bail!("routing rule references unknown balancer tag \"{tag}\"");
+            }
+        }
+        // Balancer selectors are matched against the configured outbound tags
+        // (Xray's outbound manager `Select`). The API pseudo-tag is not an
+        // outbound in this build: the API is served on its inbound rather than
+        // through a registered outbound handler, so it is not offered as a
+        // balancer candidate or as a `fallbackTag`.
+        let outbound_tags: Vec<String> = outbounds.iter().map(|o| o.tag.clone()).collect();
+        let router =
+            Router::new_with_outbound_tags(&config.routing, default_outbound, &outbound_tags)?;
         let mut inbounds = Vec::new();
         let mut in_tags = HashSet::new();
         for (i, cfg) in config.inbounds.iter().enumerate() {
@@ -1861,7 +2143,7 @@ impl Instance {
                         tcp_enabled: true,
                         udp_enabled: false,
                         vless_enc: None,
-                        fallbacks: Vec::new(),
+                        fallbacks: FallbackTable::default(),
                         ss_plugin: None,
                         users: None,
                         single_user_email: None,
@@ -2218,7 +2500,14 @@ impl Instance {
     }
 
     async fn dial_inner_step(&self, tag: &str, target: &Target) -> Result<BoxStream> {
-        let (outbound, tag) = resolve_outbound_delegation(&self.outbounds, tag)?;
+        // Stops at a `fallback` outbound (selectors and load-balancers are
+        // still followed to their selected tag) so the ordered failover below
+        // is actually reached and can try its candidates in configuration
+        // order. Each candidate is dialed through `dial_inner`, so nested
+        // delegation (selector -> fallback, fallback -> selector) resolves
+        // recursively; cycles are impossible because `from_config` rejects
+        // them.
+        let (outbound, tag) = resolve_tcp_delegation(&self.outbounds, tag)?;
         if let Some(candidates) = fallback_candidates(&outbound.kind) {
             let mut last_error: Option<anyhow::Error> = None;
             for candidate in candidates {
@@ -2335,6 +2624,15 @@ impl Instance {
         }
     }
 
+    /// Opens a datagram tunnel to `target` through outbound `tag`.
+    ///
+    /// Delegation follows selector / load-balance / fallback outbounds to the
+    /// tag they currently select. A `fallback` outbound only fails over on TCP
+    /// dials (`dial_inner_step` tries its candidates in order); a UDP tunnel is
+    /// opened through the *first* candidate only, and any dial failure is
+    /// returned. Ordered UDP failover is not implemented because a tunnel is
+    /// established once and carries datagrams both ways — a later candidate
+    /// cannot rescue a flow that has already started.
     pub(crate) async fn dial_udp(&self, tag: &str, target: &Target) -> Result<UdpTunnel> {
         let (outbound, tag) = resolve_outbound_delegation(&self.outbounds, tag)?;
         if let Some(settings) = &outbound.mux {
@@ -3220,55 +3518,51 @@ impl Instance {
         // destination override / route-only semantics. Runs after the
         // transport + inbound protocol handshakes (plaintext) and before
         // dial/UDP special cases. The replay wrapper preserves all bytes.
-        let (route_target, target, stream, sniff_result) =
-            if let Some(cfg) = inbound.sniffing.as_ref() {
-                if cfg.enabled && !cfg.metadata_only {
-                    let protocols: std::collections::HashSet<_> = cfg
-                        .dest_override
-                        .iter()
-                        .filter_map(|s| match s.to_ascii_lowercase().as_str() {
-                            "http" => Some(crate::sniff::SniffProtocol::Http),
-                            "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
-                            _ => None,
-                        })
-                        .collect();
-                    let (prefix, replay) = crate::sniff::sniff_stream(
-                        stream,
-                        crate::sniff::SNIFF_TIMEOUT,
-                        crate::sniff::SNIFF_MAX_BYTES,
-                    )
-                    .await;
-                    let result = crate::sniff::sniff(&prefix);
-                    let excluded = |r: &crate::sniff::SniffResult| -> bool {
-                        match inbound.sniff_exclusions.as_ref() {
-                            Some(ex) => ex.is_excluded(r, &target),
-                            None => false,
-                        }
-                    };
-                    let route_target = match &result {
-                        Some(r) if protocols.contains(&r.protocol) && !excluded(r) => {
-                            crate::sniff::route_target(&target, r, true)
-                        }
-                        _ => target.clone(),
-                    };
-                    let dial_target = match &result {
-                        Some(r) if protocols.contains(&r.protocol) && !excluded(r) => {
-                            crate::sniff::route_target(&target, r, !cfg.route_only)
-                        }
-                        _ => target.clone(),
-                    };
-                    (
-                        route_target,
-                        dial_target,
-                        Box::new(replay) as BoxStream,
-                        result,
-                    )
-                } else {
-                    (target.clone(), target, stream, None)
-                }
-            } else {
-                (target.clone(), target, stream, None)
-            };
+        //
+        // Xray's HTTP/TLS sniffers are TCP-only (`common/sniff/sniffer.go`),
+        // so datagram sessions are never sniffed: an arbitrary UDP payload
+        // must not override the route/dial target of a UDP flow.
+        let is_udp_session = session_is_udp(&session);
+        // Plain HTTP inbounds consume the request head into `early_data`; it is
+        // the first application data (and the only request bytes the client has
+        // sent so far), so it is what gets sniffed - never the body behind it.
+        let plain_http = matches!(&session, InboundSession::Http { reply: false });
+        let mut early_data = early_data;
+        let (route_target, target, stream, sniff_result) = match inbound.sniffing.as_ref() {
+            Some(cfg) if cfg.enabled && !cfg.metadata_only && !is_udp_session => {
+                let protocols: std::collections::HashSet<_> = cfg
+                    .dest_override
+                    .iter()
+                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                        "http" => Some(crate::sniff::SniffProtocol::Http),
+                        "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
+                        _ => None,
+                    })
+                    .collect();
+                let (result, stream) = sniff_connection(&mut early_data, stream, plain_http).await;
+                let excluded = |r: &crate::sniff::SniffResult| -> bool {
+                    match inbound.sniff_exclusions.as_ref() {
+                        Some(ex) => ex.is_excluded(r, &target),
+                        None => false,
+                    }
+                };
+                let overrides = |r: &crate::sniff::SniffResult| -> bool {
+                    protocols.contains(&r.protocol) && !excluded(r)
+                };
+                let route_target = match &result {
+                    Some(r) if overrides(r) => crate::sniff::route_target(&target, r, true),
+                    _ => target.clone(),
+                };
+                let dial_target = match &result {
+                    Some(r) if overrides(r) => {
+                        crate::sniff::route_target(&target, r, !cfg.route_only)
+                    }
+                    _ => target.clone(),
+                };
+                (route_target, dial_target, stream, result)
+            }
+            _ => (target.clone(), target, stream, None),
+        };
         let sniff_protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
         let sniff_attrs = sniff_result.map(|r| r.attrs);
         let out_tag = self
@@ -4090,20 +4384,18 @@ mod tests {
             fb("example.com", "h2", "", 3),
             fb("example.com", "h2", "/api", 4),
         ];
+        let table = FallbackTable::new(entries);
         let prefix = b"GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let pick = |sni: Option<&str>, alpn: Option<&str>| {
-            pick_fallback(&entries, prefix, sni, alpn)
-                .unwrap()
-                .dest
-                .port
+            table.pick(prefix, sni, alpn).unwrap().dest.port
         };
         assert_eq!(pick(Some("example.com"), Some("h2")), 4);
         assert_eq!(pick(Some("EXAMPLE.com"), Some("h2")), 4);
         assert_eq!(pick(Some("example.com"), Some("http/1.1")), 2);
         assert_eq!(pick(Some("other.com"), Some("h2")), 1);
         assert_eq!(pick(None, None), 1);
-        let only_named = vec![fb("example.com", "", "", 2)];
-        assert!(pick_fallback(&only_named, prefix, Some("other.com"), None).is_none());
+        let only_named = FallbackTable::new(vec![fb("example.com", "", "", 2)]);
+        assert!(only_named.pick(prefix, Some("other.com"), None).is_none());
     }
 
     #[test]
@@ -4162,56 +4454,238 @@ mod tests {
             ),
             xver: 0,
         };
-        // A lone named entry uses longest-substring matching when there is no
-        // default (empty-name) bucket (Xray: napfb[""] == nil).
-        let single = vec![fb("evil.com", 1)];
-        assert_eq!(
-            pick_fallback(&single, b"GET / HTTP/1.1\r\n", Some("not-evil.com"), None)
-                .unwrap()
-                .dest
-                .port,
-            1
-        );
-        assert_eq!(
-            pick_fallback(&single, b"GET / HTTP/1.1\r\n", Some("evil.com"), None)
-                .unwrap()
-                .dest
-                .port,
-            1
-        );
-        // With a default entry and only one named entry, substring matching is
-        // disabled and non-SNI traffic goes to the default bucket.
+        let pick = |entries: Vec<FallbackEntry>, sni: Option<&str>| {
+            FallbackTable::new(entries)
+                .pick(b"GET / HTTP/1.1\r\n", sni, None)
+                .map(|entry| entry.dest.port)
+        };
+        // Xray: `len(napfb) > 1 || napfb[""] == nil`. A lone named entry has no
+        // default bucket, so longest-substring matching is enabled.
+        assert_eq!(pick(vec![fb("evil.com", 1)], Some("not-evil.com")), Some(1));
+        assert_eq!(pick(vec![fb("evil.com", 1)], Some("evil.com")), Some(1));
+        assert_eq!(pick(vec![fb("evil.com", 1)], Some("other.com")), None);
+        // A default entry plus one named entry is two name buckets, so
+        // substring matching is enabled: "not-evil.com" contains "evil.com"
+        // and Xray picks the named bucket, not the default.
         let with_default = vec![fb("", 9), fb("evil.com", 1)];
-        assert_eq!(
-            pick_fallback(
-                &with_default,
-                b"GET / HTTP/1.1\r\n",
-                Some("not-evil.com"),
-                None
-            )
-            .unwrap()
-            .dest
-            .port,
-            9
-        );
-        // Two named entries enable longest substring matching.
+        assert_eq!(pick(with_default.clone(), Some("not-evil.com")), Some(1));
+        assert_eq!(pick(with_default.clone(), Some("evil.com")), Some(1));
+        assert_eq!(pick(with_default, Some("other.com")), Some(9));
+        assert_eq!(pick(vec![fb("", 9), fb("evil.com", 1)], None), Some(9));
+        // Longest substring wins, independent of configuration order.
         let multiple = vec![fb("evil.com", 1), fb("com", 2)];
+        assert_eq!(pick(multiple, Some("not-evil.com")), Some(1));
+        let reversed = vec![fb("com", 2), fb("evil.com", 1)];
+        assert_eq!(pick(reversed, Some("not-evil.com")), Some(1));
+        // An exact SNI entry always wins over a substring or default entry.
+        let exact = vec![fb("example.com", 3), fb("com", 2), fb("", 9)];
+        assert_eq!(pick(exact, Some("example.com")), Some(3));
+        // A single default-only bucket serves every SNI.
+        assert_eq!(pick(vec![fb("", 9)], Some("anything.example")), Some(9));
+    }
+
+    #[test]
+    fn fallback_bucket_inheritance_matches_xray() {
+        let fb = |name: &str, alpn: &str, path: &str, port: u16| FallbackEntry {
+            name: name.into(),
+            alpn: alpn.into(),
+            path: path.into(),
+            dest: Target::new(
+                crate::address::Address::Ip("127.0.0.1".parse().unwrap()),
+                port,
+            ),
+            xver: 0,
+        };
+        // Xray copies the default-name bucket's path/alpn entries into every
+        // named bucket and the default-alpn paths into every named alpn, so
+        // `{name:"", path:"/special", dest:A}` + `{name:"x.com", dest:B}`
+        // resolves SNI `x.com` + path `/special` to A.
+        let inherited = FallbackTable::new(vec![fb("", "", "/special", 1), fb("x.com", "", "", 2)]);
         assert_eq!(
-            pick_fallback(&multiple, b"GET / HTTP/1.1\r\n", Some("not-evil.com"), None)
+            inherited
+                .pick(b"GET /special HTTP/1.1\r\n", Some("x.com"), None)
                 .unwrap()
                 .dest
                 .port,
             1
         );
-        // An exact SNI entry always wins over a substring/default entry.
-        let exact = vec![fb("example.com", 3), fb("com", 2), fb("", 9)];
         assert_eq!(
-            pick_fallback(&exact, b"GET / HTTP/1.1\r\n", Some("example.com"), None)
+            inherited
+                .pick(b"GET /other HTTP/1.1\r\n", Some("x.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            2
+        );
+        assert_eq!(
+            inherited
+                .pick(b"GET /special HTTP/1.1\r\n", Some("y.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        // Xray's pass 2 copies the default-name bucket's ALPN entries into the
+        // named buckets (Xray: `len(napfb) > 1 || napfb[""] == nil`); a named
+        // bucket's own default-alpn fallback is copied into its named ALPNs
+        // first, so it wins over the default-name bucket's ALPN entry.
+        let alpn_keeps_own = FallbackTable::new(vec![
+            fb("", "h2", "", 1),
+            fb("", "", "", 2),
+            fb("x.com", "", "", 3),
+        ]);
+        assert_eq!(
+            alpn_keeps_own
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("h2"))
                 .unwrap()
                 .dest
                 .port,
             3
         );
+        assert_eq!(
+            alpn_keeps_own
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("http/1.1"))
+                .unwrap()
+                .dest
+                .port,
+            3
+        );
+        // A named bucket that has no default-alpn entry of its own inherits the
+        // default-name bucket's ALPN bucket (pass 3).
+        let alpn_inherited = FallbackTable::new(vec![
+            fb("", "h2", "", 1),
+            fb("", "", "", 2),
+            fb("x.com", "h3", "", 3),
+        ]);
+        assert_eq!(
+            alpn_inherited
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("h2"))
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        assert_eq!(
+            alpn_inherited
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("h3"))
+                .unwrap()
+                .dest
+                .port,
+            3
+        );
+        assert_eq!(
+            alpn_inherited
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("http/1.1"))
+                .unwrap()
+                .dest
+                .port,
+            2
+        );
+        // Within a bucket, an explicit ALPN/path entry beats the inherited
+        // default, and the default-alpn paths are copied into named ALPNs.
+        let overrides = FallbackTable::new(vec![
+            fb("", "", "/api", 1),
+            fb("x.com", "", "", 2),
+            fb("x.com", "h2", "", 3),
+            fb("x.com", "h2", "/api", 4),
+        ]);
+        assert_eq!(
+            overrides
+                .pick(b"GET /api HTTP/1.1\r\n", Some("x.com"), Some("h2"))
+                .unwrap()
+                .dest
+                .port,
+            4
+        );
+        assert_eq!(
+            overrides
+                .pick(b"GET / HTTP/1.1\r\n", Some("x.com"), Some("h2"))
+                .unwrap()
+                .dest
+                .port,
+            3
+        );
+        // With a different ALPN the default-name bucket's `/api` entry is
+        // inherited into `x.com`'s default-alpn bucket; other paths fall back
+        // to that bucket's default entry.
+        assert_eq!(
+            overrides
+                .pick(b"GET /api HTTP/1.1\r\n", Some("x.com"), Some("http/1.1"))
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        assert_eq!(
+            overrides
+                .pick(b"GET /other HTTP/1.1\r\n", Some("x.com"), Some("http/1.1"))
+                .unwrap()
+                .dest
+                .port,
+            2
+        );
+        // Path is ignored when the ALPN bucket is a single default entry, and
+        // a path-only bucket with no default closes the connection for an
+        // unknown path (Xray: `failed to find the default "path" config`).
+        let path_only = FallbackTable::new(vec![fb("", "", "/api", 1)]);
+        assert_eq!(
+            path_only
+                .pick(b"GET /api HTTP/1.1\r\n", None, None)
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        assert!(path_only
+            .pick(b"GET /other HTTP/1.1\r\n", None, None)
+            .is_none());
+        assert!(path_only
+            .pick(b"GET /api?x=1 HTTP/1.1\r\n", None, None)
+            .is_some());
+    }
+
+    #[test]
+    fn fallback_path_and_field_types_are_validated() {
+        // `path` must be empty or start with "/" (Xray: `fb.Path[0] != '/'`).
+        let err = parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "path": "api"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must start with"), "{err}");
+        assert!(parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "path": "/api"}]})).is_ok());
+        assert!(parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "path": ""}]})).is_ok());
+
+        // `xver` must be an unsigned JSON integer in 0..=2; a string, float,
+        // negative number or boolean is a configuration error, not a silent 0.
+        for bad in [json!("1"), json!("2"), json!(1.5), json!(-1), json!(true)] {
+            let err = parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "xver": bad}]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("xver"), "xver {bad} error: {err}");
+        }
+        for good in [json!(0), json!(1), json!(2)] {
+            assert!(parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "xver": good}]})).is_ok());
+        }
+        let err = parse_fallbacks(&json!({"fallbacks": [{"dest": 8080, "xver": 3}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("xver"), "{err}");
+
+        // Non-string name/alpn/path are errors: a numeric `name` must not be
+        // widened into the default (catch-all) bucket.
+        for (key, value) in [("name", json!(123)), ("alpn", json!(2)), ("path", json!(1))] {
+            let mut entry = serde_json::Map::new();
+            entry.insert("dest".into(), json!(8080));
+            entry.insert(key.into(), value);
+            let err = parse_fallbacks(&json!({"fallbacks": [entry]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(key), "{key} error: {err}");
+        }
+        // Absent or null fields are the empty string, as in Go's decoder.
+        assert!(parse_fallbacks(&json!({"fallbacks": [
+            {"dest": 8080, "name": null, "alpn": null, "path": null, "xver": null}
+        ]}))
+        .is_ok());
     }
 
     #[test]
@@ -4398,5 +4872,644 @@ mod tests {
         assert!(instance.dial("lb", &target).await.is_err());
         assert!(instance.dial_udp("lb", &target).await.is_ok());
         assert!(instance.dial_udp("fb", &target).await.is_err());
+    }
+
+    fn instance_from_json(config: Value) -> Result<Arc<Instance>> {
+        let config: Config = serde_json::from_value(config)?;
+        Ok(Arc::new(Instance::from_config(config)?))
+    }
+
+    fn balancer_outbounds() -> Value {
+        json!([
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "proxy-a", "protocol": "blackhole", "settings": {}},
+            {"tag": "proxy-b", "protocol": "blackhole", "settings": {}},
+            {"tag": "proxy-c", "protocol": "blackhole", "settings": {}},
+        ])
+    }
+
+    async fn routed(instance: &Instance, host: &str, ctx: &crate::router::RouteContext) -> String {
+        let target = Target::from_host_port(host, 443);
+        instance.select_outbound_async(&target, "in", ctx).await
+    }
+
+    #[tokio::test]
+    async fn routing_balancers_are_wired_into_the_router() {
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                // Xray's StringList form: `selector` may be a single string.
+                // A missing strategy means `random` (Xray's default).
+                "balancers": [
+                    {"tag": "lb", "selector": "proxy-", "strategy": {"type": "roundRobin"}},
+                    {"tag": "rand", "selector": ["proxy-a", "proxy-c"], "strategy": {"type": "random"}},
+                    // Xray's Go JSON decoder treats null as the zero value:
+                    // a missing/null strategy and a null `type` are `random`.
+                    {"tag": "single", "selector": ["proxy-b"]},
+                    {"tag": "null-strategy", "selector": ["proxy-b"], "strategy": null},
+                    {"tag": "null-type", "selector": ["proxy-c"], "strategy": {"type": null}}
+                ],
+                "rules": [
+                    {"type": "field", "domain": ["domain:example.com"], "balancerTag": "lb"},
+                    {"domain": ["domain:rand.example"], "balancerTag": "rand"},
+                    {"domain": ["domain:single.example"], "balancerTag": "single"},
+                    {"domain": ["domain:null-strategy.example"], "balancerTag": "null-strategy"},
+                    {"domain": ["domain:null-type.example"], "balancerTag": "null-type"}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            instance.outbound_tags(),
+            ["direct", "proxy-a", "proxy-b", "proxy-c"]
+        );
+        let none = crate::router::RouteContext::default();
+
+        // Round-robin walks the selector's candidates in sorted tag order,
+        // independent of the outbound order in the configuration.
+        let mut picked = Vec::new();
+        for _ in 0..5 {
+            picked.push(routed(&instance, "a.example.com", &none).await);
+        }
+        assert_eq!(
+            picked,
+            ["proxy-a", "proxy-b", "proxy-c", "proxy-a", "proxy-b"]
+        );
+        // Traffic matching no rule uses the first outbound as the default.
+        assert_eq!(routed(&instance, "other.org", &none).await, "direct");
+
+        // The random balancer only ever selects from its own candidates and
+        // does not disturb the round-robin cursor of `lb`.
+        for _ in 0..100 {
+            let tag = routed(&instance, "x.rand.example", &none).await;
+            assert!(tag == "proxy-a" || tag == "proxy-c", "{tag}");
+        }
+        assert_eq!(routed(&instance, "b.example.com", &none).await, "proxy-c");
+
+        // Missing strategy: single candidate is selected every time.
+        for _ in 0..2 {
+            assert_eq!(
+                routed(&instance, "s.single.example", &none).await,
+                "proxy-b"
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                routed(&instance, "s.null-strategy.example", &none).await,
+                "proxy-b"
+            );
+            assert_eq!(
+                routed(&instance, "s.null-type.example", &none).await,
+                "proxy-c"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_balancer_fallback_tag_and_outbound_precedence() {
+        let none = crate::router::RouteContext::default();
+
+        // Selector matches nothing and there is no fallbackTag: Xray's
+        // balancer error makes the route lookup fail, so the default outbound
+        // is used.
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["nowhere-"], "strategy": {"type": "roundRobin"}}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(routed(&instance, "example.com", &none).await, "direct");
+
+        // fallbackTag is used whenever no outbound matches the selector.
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["nowhere-"], "fallbackTag": "proxy-c"}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(routed(&instance, "example.com", &none).await, "proxy-c");
+        }
+
+        // outboundTag wins over balancerTag when both are present (Xray's
+        // parseFieldRule) and the balancer cursor is untouched.
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": "roundRobin"}}],
+                "rules": [
+                    {
+                        "domain": ["domain:pinned.example"],
+                        "outboundTag": "direct",
+                        "balancerTag": "lb"
+                    },
+                    {"domain": ["domain:balanced.example"], "balancerTag": "lb"}
+                ]
+            }
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(routed(&instance, "pinned.example", &none).await, "direct");
+        }
+        assert_eq!(
+            routed(&instance, "balanced.example", &none).await,
+            "proxy-a"
+        );
+
+        // The API pseudo-tag is not an outbound in this build, so it is not a
+        // balancer candidate: selector "api" only matches the real outbound
+        // "api-backend" (Xray registers an API handler in its outbound
+        // manager; this build serves the API on its inbound instead).
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "api": {"tag": "api", "listen": "127.0.0.1", "port": 1, "services": []},
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "api-backend", "protocol": "blackhole", "settings": {}}
+            ],
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["api"], "strategy": {"type": "roundRobin"}}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(routed(&instance, "example.com", &none).await, "api-backend");
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_balancer_rules_honour_matchers_and_context() {
+        let instance = instance_from_json(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": "roundRobin"}}],
+                "rules": [
+                    {
+                        "domain": ["domain:example.com"],
+                        "attrs": {":method": "POST"},
+                        "balancerTag": "lb"
+                    },
+                    {"ip": ["10.0.0.0/8"], "balancerTag": "lb"}
+                ]
+            }
+        }))
+        .unwrap();
+        let method = |verb: &str| crate::router::RouteContext {
+            attrs: Some(std::collections::BTreeMap::from([(
+                ":method".to_owned(),
+                verb.to_owned(),
+            )])),
+            ..Default::default()
+        };
+        let none = crate::router::RouteContext::default();
+        // Every matcher must hold: the method must be POST, and the domain
+        // must match "example.com".
+        assert_eq!(
+            routed(&instance, "example.com", &method("GET")).await,
+            "direct"
+        );
+        assert_eq!(
+            routed(&instance, "example.com", &method("POST")).await,
+            "proxy-a"
+        );
+        assert_eq!(
+            routed(&instance, "example.org", &method("POST")).await,
+            "direct"
+        );
+        // The IP rule with a balancerTag shares the same round-robin cursor.
+        assert_eq!(routed(&instance, "10.1.2.3", &none).await, "proxy-b");
+        assert_eq!(
+            routed(&instance, "example.com", &method("POST")).await,
+            "proxy-c"
+        );
+    }
+
+    #[test]
+    fn routing_balancer_configuration_errors_are_rejected() {
+        let build = |routing: Value| -> String {
+            let err = instance_from_json(json!({
+                "inbounds": [],
+                "outbounds": balancer_outbounds(),
+                "routing": routing,
+            }))
+            .err()
+            .expect("expected a configuration error");
+            format!("{err:#}")
+        };
+
+        // A rule whose balancerTag names no balancer.
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": "roundRobin"}}],
+            "rules": [{"domain": ["domain:example.com"], "balancerTag": "missing"}]
+        }));
+        assert!(
+            err.contains("unknown balancer tag") && err.contains("missing"),
+            "{err}"
+        );
+
+        // Empty/missing balancer tag and duplicate balancer tags.
+        let err = build(json!({
+            "balancers": [{"selector": ["proxy-"], "strategy": {"type": "random"}}],
+            "rules": []
+        }));
+        assert!(err.contains("empty balancer tag"), "{err}");
+        // A null tag is the zero value, i.e. an empty tag.
+        let err = build(json!({
+            "balancers": [{"tag": null, "selector": ["proxy-"], "strategy": {"type": "random"}}],
+            "rules": []
+        }));
+        assert!(err.contains("empty balancer tag"), "{err}");
+        let err = build(json!({
+            "balancers": [
+                {"tag": "lb", "selector": ["proxy-"]},
+                {"tag": "lb", "selector": ["proxy-a"]}
+            ],
+            "rules": []
+        }));
+        assert!(err.contains("duplicate balancer tag"), "{err}");
+
+        // Empty selector list (explicit and missing).
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": [], "strategy": {"type": "random"}}]
+        }));
+        assert!(err.contains("empty selector list"), "{err}");
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "strategy": {"type": "random"}}]
+        }));
+        assert!(err.contains("empty selector list"), "{err}");
+
+        // Unknown strategy; a non-string strategy type fails at parse time.
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": "expected"}}]
+        }));
+        assert!(err.contains("unknown balancing strategy"), "{err}");
+        let parse_err = serde_json::from_value::<Config>(json!({
+            "inbounds": [],
+            "outbounds": balancer_outbounds(),
+            "routing": {
+                "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": 7}}]
+            }
+        }));
+        assert!(parse_err.is_err());
+
+        // Unknown fallbackTag.
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": ["proxy-"], "fallbackTag": "nowhere"}]
+        }));
+        assert!(
+            err.contains("fallbackTag") && err.contains("nowhere"),
+            "{err}"
+        );
+
+        // Unknown balancer fields (e.g. a mis-cased fallbackTag) are rejected.
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": ["proxy-"], "fallbacktag": "direct"}]
+        }));
+        assert!(
+            err.contains("unsupported field") && err.contains("fallbacktag"),
+            "{err}"
+        );
+
+        // A rule needs an outboundTag or a balancerTag, and balancerTag must
+        // be a string.
+        let err = build(json!({
+            "rules": [{"domain": ["domain:example.com"]}]
+        }));
+        assert!(err.contains("neither outboundTag nor balancerTag"), "{err}");
+        let err = build(json!({
+            "balancers": [{"tag": "lb", "selector": ["proxy-"]}],
+            "rules": [{"domain": ["domain:example.com"], "balancerTag": 42}]
+        }));
+        assert!(
+            err.contains("balancerTag") && err.contains("must be a string"),
+            "{err}"
+        );
+
+        // `null` behaves like an absent balancerTag (Xray unmarshals JSON
+        // null into an empty string), so the rule has neither target tag.
+        let err = build(json!({
+            "rules": [{"domain": ["domain:example.com"], "balancerTag": null}]
+        }));
+        assert!(err.contains("neither outboundTag nor balancerTag"), "{err}");
+
+        // Existing outboundTag validation is unchanged.
+        let err = build(json!({
+            "rules": [{"domain": ["domain:example.com"], "outboundTag": "nope"}]
+        }));
+        assert!(err.contains("unknown outbound tag"), "{err}");
+    }
+
+    fn config_error(outbounds: Value) -> String {
+        let config: Config =
+            serde_json::from_value(json!({"inbounds": [], "outbounds": outbounds})).unwrap();
+        match Instance::from_config(config) {
+            Ok(_) => panic!("configuration unexpectedly accepted"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[test]
+    fn delegation_cycles_are_rejected_at_config_load() {
+        // selector -> selector cycle (previously only reported at the first dial).
+        let err = config_error(json!([
+            {"tag": "a", "protocol": "selector", "settings": {"outbounds": ["b"]}},
+            {"tag": "b", "protocol": "selector", "settings": {"outbounds": ["a"]}}
+        ]));
+        assert!(err.contains("delegation cycle"), "{err}");
+        assert!(err.contains("a -> b -> a"), "{err}");
+
+        // fallback -> selector -> fallback.
+        let err = config_error(json!([
+            {"tag": "fb", "protocol": "fallback", "settings": {"outbounds": ["sel"]}},
+            {"tag": "sel", "protocol": "selector", "settings": {"outbounds": ["fb"]}}
+        ]));
+        assert!(err.contains("delegation cycle"), "{err}");
+
+        // load-balance -> fallback -> load-balance.
+        let err = config_error(json!([
+            {"tag": "lb", "protocol": "loadbalance", "settings": {"outbounds": ["fb"]}},
+            {"tag": "fb", "protocol": "fallback", "settings": {"outbounds": ["lb"]}}
+        ]));
+        assert!(err.contains("delegation cycle"), "{err}");
+
+        // A self-reference still reports the dedicated "itself" error.
+        let err = config_error(json!([
+            {"tag": "sel", "protocol": "selector", "settings": {"outbounds": ["sel"]}}
+        ]));
+        assert!(err.contains("itself"), "{err}");
+
+        // A shared delegate is a diamond, not a cycle.
+        let config: Config = serde_json::from_value(json!({
+            "inbounds": [],
+            "outbounds": [
+                {"tag": "a", "protocol": "selector", "settings": {"outbounds": ["fb"]}},
+                {"tag": "b", "protocol": "selector", "settings": {"outbounds": ["fb"]}},
+                {"tag": "fb", "protocol": "fallback", "settings": {"outbounds": ["direct", "blocked"]}},
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "blocked", "protocol": "blackhole", "settings": {}}
+            ],
+        }))
+        .unwrap();
+        assert!(Instance::from_config(config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fallback_outbound_fails_over_to_the_next_candidate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::from_host_port("127.0.0.1", listener.local_addr().unwrap().port());
+        let accept = tokio::spawn(async move {
+            for _ in 0..3 {
+                let _ = listener.accept().await;
+            }
+        });
+        let instance = instance_with_outbounds(json!([
+            {"tag": "fb", "protocol": "fallback", "settings": {"outbounds": ["blocked", "direct"]}},
+            {"tag": "sel", "protocol": "selector", "settings": {"outbounds": ["fb"]}},
+            {
+                "tag": "nested", "protocol": "fallback",
+                "settings": {"outbounds": ["all-blocked", "direct"]}
+            },
+            {
+                "tag": "all-blocked", "protocol": "fallback",
+                "settings": {"outbounds": ["blocked", "blocked-b"]}
+            },
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "blocked", "protocol": "blackhole", "settings": {}},
+            {"tag": "blocked-b", "protocol": "blackhole", "settings": {}}
+        ]));
+        // The first candidate is a blackhole; the second one dials. Before the
+        // fix `resolve_outbound_delegation` resolved the fallback to its first
+        // candidate before `dial_inner_step` could see the candidate list, so
+        // this failed with "connection blocked by blackhole outbound".
+        let stream = instance.dial("fb", &target).await.unwrap();
+        drop(stream);
+        // selector -> fallback -> next candidate fails over the same way.
+        let stream = instance.dial("sel", &target).await.unwrap();
+        drop(stream);
+        // A nested chain (fallback candidate that is itself a fallback whose
+        // own candidates all fail) resolves recursively and then falls over.
+        let stream = instance.dial("nested", &target).await.unwrap();
+        drop(stream);
+        let _ = accept.await;
+        // When every candidate fails, the last candidate's error is returned.
+        let err = match instance.dial("all-blocked", &target).await {
+            Ok(_) => panic!("all-blocked fallback unexpectedly dialed"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(err.contains("blocked-b"), "{err}");
+    }
+
+    #[test]
+    fn udp_sessions_are_not_sniffed() {
+        assert!(session_is_udp(&InboundSession::VlessUdp));
+        assert!(session_is_udp(&InboundSession::TrojanUdp));
+        assert!(session_is_udp(&InboundSession::Socks5Udp {
+            hint: Target::from_host_port("127.0.0.1", 1)
+        }));
+        assert!(!session_is_udp(&InboundSession::Plain));
+        assert!(!session_is_udp(&InboundSession::Vless));
+        assert!(!session_is_udp(&InboundSession::VlessVision {
+            user_id: [0u8; 16]
+        }));
+        assert!(!session_is_udp(&InboundSession::Http { reply: false }));
+        assert!(!session_is_udp(&InboundSession::Http { reply: true }));
+        assert!(!session_is_udp(&InboundSession::Socks5 {
+            reply: true,
+            version: 5
+        }));
+    }
+
+    #[tokio::test]
+    async fn sniff_connection_includes_early_data_exactly_once() {
+        // Shadowsocks-2022 style: the complete request head is in `early_data`
+        // (the first payload chunk) and the body follows on the stream. The
+        // head must be sniffed and replayed exactly once before the body.
+        let head = b"GET / HTTP/1.1\r\nHost: first.example\r\n\r\n";
+        let (client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"BODY").await.unwrap();
+        let mut early_data = head.to_vec();
+        let stream: BoxStream = Box::new(client);
+        let (result, mut stream) = sniff_connection(&mut early_data, stream, false).await;
+        let result = result.expect("HTTP head in early_data must be sniffed");
+        assert_eq!(result.domain, "first.example");
+        assert!(
+            early_data.is_empty(),
+            "early_data must be cleared once replayed through the stream"
+        );
+        let mut got = vec![0u8; head.len() + 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..head.len()], &head[..]);
+        assert_eq!(&got[head.len()..], b"BODY");
+
+        // Head split between early_data and the stream, with the terminator
+        // and body behind it: every byte is still sniffed/replayed exactly once
+        // (sniffing may stop as soon as the buffered prefix is recognisable,
+        // which is what Xray's sniffer does with a partial head).
+        let (client, mut server) = tokio::io::duplex(4096);
+        let first = b"GET / HTTP/1.1\r\nHost: split.example\r\n";
+        let tail = b"\r\nBODY";
+        server.write_all(tail).await.unwrap();
+        let mut early_data = first.to_vec();
+        let stream: BoxStream = Box::new(client);
+        let (result, mut stream) = sniff_connection(&mut early_data, stream, false).await;
+        let result = result.expect("split head must be sniffed");
+        assert_eq!(result.domain, "split.example");
+        assert!(early_data.is_empty());
+        let mut got = vec![0u8; first.len() + tail.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..first.len()], &first[..]);
+        assert_eq!(&got[first.len()..], &tail[..]);
+
+        // Plain HTTP: the head stays in `early_data` (it is written upstream by
+        // `serve_http_plain`) and the stream behind it - the body - is not
+        // consumed or sniffed. The attributes follow the plain-HTTP inbound:
+        // uppercased `:method` and `:path` without the query string.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let head = b"get /special?x=1 HTTP/1.1\r\nHost: plain.example\r\n\r\n".to_vec();
+        server.write_all(b"BODY").await.unwrap();
+        let mut early_data = head.clone();
+        let stream: BoxStream = Box::new(client);
+        let (result, mut stream) = sniff_connection(&mut early_data, stream, true).await;
+        let result = result.expect("plain HTTP head must be sniffed");
+        assert_eq!(result.domain, "plain.example");
+        assert_eq!(result.attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(
+            result.attrs.get(":path").map(String::as_str),
+            Some("/special")
+        );
+        assert_eq!(early_data, head);
+        let mut got = vec![0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"BODY");
+    }
+
+    async fn read_response_head(stream: &mut TcpStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .expect("response timed out")
+                .expect("response read failed");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn plain_http_inbound_sniffs_the_request_head_from_early_data() {
+        // Upstream: reads one rewritten request head, answers 200 and records
+        // every byte it received so a duplicated early_data copy would show up.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            // The proxy drops the upstream after the response; anything else
+            // read here would be a duplicated copy of the early data.
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = head_tx.send(received);
+        });
+        let instance = instance_from_json(json!({
+            "log": {"loglevel": "error"},
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http",
+                "settings": {},
+                "sniffing": {"enabled": true, "destOverride": ["http"], "routeOnly": true}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "blocked", "protocol": "blackhole", "settings": {}}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["full:blocked.example"], "outboundTag": "blocked"}
+            ]}
+        }))
+        .unwrap();
+        let running = instance.start().await.unwrap();
+        let proxy = running.addrs[0];
+
+        // The request head (held in early_data) names the blocked host while
+        // the absolute-form target is the live upstream; with routeOnly the
+        // dial target stays the IP, so only the sniffed Host can reach the
+        // domain rule. Before the fix the sniffer read the body behind the head
+        // (nothing) and this went to the default "direct" outbound.
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let blocked = format!(
+            "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(blocked.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 502"),
+            "unexpected blocked response: {text:?}"
+        );
+        drop(client);
+
+        // A non-matching Host reaches the upstream, which receives the
+        // rewritten request head exactly once (early_data is not written twice)
+        // and the client gets the upstream response.
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let allowed = format!(
+            "GET http://127.0.0.1:{}/second HTTP/1.1\r\nHost: direct.example\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(allowed.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected allowed response: {text:?}"
+        );
+        drop(client);
+        let received = tokio::time::timeout(Duration::from_secs(5), head_rx)
+            .await
+            .expect("upstream did not finish")
+            .unwrap();
+        let expected = b"GET /second HTTP/1.1\r\nHost: direct.example\r\nConnection: close\r\n\r\n";
+        assert_eq!(
+            received,
+            expected.to_vec(),
+            "upstream received {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        running.shutdown().await;
+        upstream.abort();
     }
 }

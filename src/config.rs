@@ -127,6 +127,68 @@ pub struct RoutingConfig {
     pub domain_strategy: String,
     #[serde(default)]
     pub rules: Vec<RoutingRule>,
+    /// Xray `routing.balancers`: named outbound groups selected by a routing
+    /// rule's `balancerTag`.
+    #[serde(default)]
+    pub balancers: Vec<BalancerConfig>,
+}
+
+/// One entry of `routing.balancers` (Xray's `conf.BalancingRule`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BalancerConfig {
+    /// Balancer tag referenced by routing rules (`balancerTag`).
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
+    pub tag: String,
+    /// Outbound tag prefixes; every outbound whose tag starts with one of
+    /// them is a candidate (Xray's `StringList` form: a string or an array).
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub selector: Vec<String>,
+    /// Balancing strategy (`random`, `roundRobin`, `leastLoad`, `leastPing`);
+    /// an empty or missing `type` means `random` in Xray.
+    #[serde(default, deserialize_with = "deserialize_balancer_strategy")]
+    pub strategy: StrategyConfig,
+    /// Outbound used when no selector matches any outbound.
+    #[serde(default)]
+    pub fallback_tag: Option<String>,
+    /// Unknown balancer fields are captured so validation can reject them
+    /// explicitly instead of silently ignoring a typo such as `fallbacktag`.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `routing.balancers[].strategy`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyConfig {
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_string_or_null"
+    )]
+    pub kind: String,
+    /// Strategy settings (Xray's `strategy.settings`). Only `leastLoad` uses
+    /// them upstream; this build validates the shape and ignores the contents.
+    #[serde(default)]
+    pub settings: Option<Value>,
+}
+
+/// Xray's Go JSON decoder leaves a string field at its zero value when the
+/// JSON value is `null`; accept `null` as `""` for the same reason.
+pub fn deserialize_string_or_null<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+/// `strategy` may be omitted or `null` (both mean the default strategy); a
+/// present value must be an object with `type` / `settings`.
+fn deserialize_balancer_strategy<'de, D>(d: D) -> Result<StrategyConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<StrategyConfig>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -145,10 +207,11 @@ pub struct RoutingRule {
     #[serde(default)]
     pub outbound_tag: Option<String>,
     /// Any other fields from the rule object (`source`, `protocol`, `user`,
-    /// `attrs`, `balancerTag`, ...). `type` is accepted and ignored; the rest
-    /// are rejected by the router at build time instead of being silently
-    /// dropped (a rule with only unsupported conditions would otherwise match
-    /// all traffic).
+    /// `attrs`, ...), plus `balancerTag` which names a balancer from
+    /// `routing.balancers` for rules without `outboundTag`. `type` is
+    /// accepted and ignored; the rest are rejected by the router at build
+    /// time instead of being silently dropped (a rule with only unsupported
+    /// conditions would otherwise match all traffic).
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

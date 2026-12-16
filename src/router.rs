@@ -1,12 +1,14 @@
 use crate::address::Target;
-use crate::config::{RoutingConfig, RoutingRule};
+use crate::config::{BalancerConfig, RoutingConfig, RoutingRule};
 use crate::geodata::{GeoData, GeoIpEntry, GeoSite, SiteDomain, SiteType};
 use anyhow::{bail, Context, Result};
+use rand::Rng;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -67,8 +69,17 @@ impl DomainMatcher {
     /// Parses one inline domain rule (`domain:`, `full:`, `keyword:`,
     /// `regexp:`, `dotless:` or a bare domain). `geosite:` entries are expanded
     /// against `geosite.dat` by [`RuleCompiler`] before this is called.
+    ///
+    /// The default (bare) type is Xray's `Domain_Substr`: a substring match on
+    /// the lowercased value. Both `geodata.ParseDomainRules(..., Domain_Substr)`
+    /// callers — sniffing `domainsExcluded` (`infra/conf/xray.go`) and routing
+    /// `domain` rules (`infra/conf/router.go`) — use that default, so a bare
+    /// `example.com` matches `notexample.com` and `example.com.evil.net`, while
+    /// `domain:example.com` is the label-suffix rule. The value is used
+    /// verbatim (no trimming), so an empty entry is `Substr("")` and matches
+    /// every domain, as in Xray.
     pub(crate) fn parse(raw: &str) -> Result<Self> {
-        let s = raw.trim();
+        let s = raw;
         let lower = s.to_ascii_lowercase();
         if lower.starts_with("geosite:") {
             bail!("geosite rule \"{s}\" must be expanded against geosite.dat");
@@ -112,7 +123,8 @@ impl DomainMatcher {
                 format!("invalid dotless rule \"{s}\": {pattern}")
             })?));
         }
-        Ok(Self::Suffix(lower.trim_end_matches('.').to_owned()))
+        // Xray's default domain type is `Domain_Substr`.
+        Ok(Self::Keyword(lower))
     }
 
     pub(crate) fn matches(&self, domain: &str) -> bool {
@@ -141,23 +153,16 @@ fn compile_regex(pattern: &str, rule: &str) -> Result<Regex> {
         .with_context(|| format!("invalid regexp in domain rule \"{rule}\": {pattern}"))
 }
 
-/// Xray compiles every `attrs` value as a regular expression (anchoring is up
-/// to the user), keys are lowercased when matched against the context.
+/// Xray compiles every `attrs` value verbatim as a regular expression
+/// (`regexp.MustCompile(value)` in `app/router/config.go`; anchoring is up to
+/// the user). Unlike `domain` rules there is no `regexp:` prefix syntax: a
+/// value such as `regexp:/download$` is a regex that requires the literal
+/// `regexp:`. Rule keys are lowercased when matched against the context.
 fn compile_attr_regex(pattern: &str, key: &str) -> Result<Regex> {
     RegexBuilder::new(pattern)
         .unicode(false)
         .build()
         .with_context(|| format!("invalid regexp in attrs rule for \"{key}\": {pattern}"))
-}
-
-/// Compiles an `attrs` expression: a bare value or `regexp:PATTERN`, matching
-/// Xray's common inline matcher syntax used elsewhere in this router.
-fn compile_attr_matcher(raw: &str, key: &str) -> Result<Regex> {
-    let pattern = match raw.strip_prefix("regexp:") {
-        Some(pattern) => pattern,
-        None => raw,
-    };
-    compile_attr_regex(pattern, key)
 }
 
 /// Compiles one `geosite.dat` domain entry. Invalid regexes (and entries with
@@ -226,10 +231,10 @@ impl RuleCompiler<'_> {
     }
 
     pub(crate) fn domain_matchers(&mut self, raw: &str) -> Result<Vec<DomainMatcher>> {
-        let s = raw.trim();
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
+        // Entries are used verbatim, like Xray's `ParseDomainRules` (which does
+        // not trim): `"   "` is a substring of three spaces and `""` is
+        // `Substr("")`, matching every domain.
+        let s = raw;
         if let Some(prefix) = s.get(.."geosite:".len()) {
             if prefix.eq_ignore_ascii_case("geosite:") {
                 return self.geosite_matchers(&s["geosite:".len()..], s);
@@ -276,9 +281,6 @@ impl RuleCompiler<'_> {
 
     pub(crate) fn ip_matchers(&mut self, raw: &str) -> Result<Vec<IpMatcher>> {
         let mut s = raw.trim();
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
         // Xray's cutReversePrefix: every leading '!' toggles reverse matching.
         let mut reverse = false;
         while let Some(rest) = s.strip_prefix('!') {
@@ -346,6 +348,8 @@ struct CompiledRule {
     network: String,
     inbound_tags: Vec<String>,
     outbound: Option<String>,
+    /// `balancerTag`: consulted only when `outbound` is `None`.
+    balancer: Option<String>,
 }
 
 /// Contextual information used by routing rules that are not properties of
@@ -356,7 +360,11 @@ pub struct RouteContext {
     pub source: Option<SocketAddr>,
     /// Local address of the accepted inbound socket, when known.
     pub local: Option<SocketAddr>,
-    /// Sniffed content protocol (`http` / `tls`), when sniffing is enabled.
+    /// Sniffed content protocol as Xray reports it: `http1` for an HTTP/1
+    /// request, `tls` for a TLS ClientHello. `protocol` rules match it with a
+    /// prefix test (`protocol: ["http"]` matches `http1`, `protocol: ["tls"]`
+    /// matches `tls`), so `protocol: ["https"]` / `["ssl"]` match nothing in
+    /// Xray or here.
     pub protocol: Option<&'static str>,
     /// Authenticated user's email, when the inbound reported one.
     pub user: Option<String>,
@@ -424,6 +432,7 @@ impl CompiledRule {
         let source_port_raw = extra.remove("sourcePort");
         let local_ip_raw = extra.remove("localIP");
         let local_port_raw = extra.remove("localPort");
+        let balancer_raw = extra.remove("balancerTag");
         let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
@@ -431,9 +440,22 @@ impl CompiledRule {
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network, inboundTag, outboundTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network, inboundTag, outboundTag, balancerTag)",
                 unsupported.join(", ")
             );
+        }
+        // Xray's `parseFieldRule`: a non-empty `outboundTag` wins, otherwise
+        // `balancerTag` is used, otherwise the rule is rejected. An empty
+        // string is the same as an absent field on both sides.
+        let outbound = rule.outbound_tag.filter(|tag| !tag.is_empty());
+        let balancer = match balancer_raw {
+            None | Some(Value::Null) => None,
+            Some(Value::String(tag)) if tag.is_empty() => None,
+            Some(Value::String(tag)) => Some(tag),
+            Some(other) => bail!("routing rule \"balancerTag\" must be a string, found {other}"),
+        };
+        if outbound.is_none() && balancer.is_none() {
+            bail!("neither outboundTag nor balancerTag is specified in routing rule");
         }
         let source_field = source_raw.is_some();
         let mut sources = Vec::new();
@@ -510,7 +532,7 @@ impl CompiledRule {
                 }
                 attrs.insert(
                     normalized.clone(),
-                    compile_attr_matcher(expression, &normalized)?,
+                    compile_attr_regex(expression, &normalized)?,
                 );
             }
         }
@@ -597,7 +619,8 @@ impl CompiledRule {
             port_field,
             network: rule.network.to_ascii_lowercase(),
             inbound_tags: rule.inbound_tag,
-            outbound: rule.outbound_tag,
+            outbound,
+            balancer,
         })
     }
 
@@ -682,14 +705,17 @@ impl CompiledRule {
             }
         }
         if self.attrs_field {
-            // Xray lowercases context keys before matching, so header names
-            // are case-insensitive here. Without attributes no match.
+            // Xray lowercases context keys before matching (`strings.ToLower`,
+            // no trimming), so header names are case-insensitive here but a
+            // key the sniffer recorded with whitespace in it (`"host "` from
+            // `Host : x`) stays distinct from `"host"`. Without attributes no
+            // match.
             let Some(attributes) = ctx.attrs.as_ref() else {
                 return false;
             };
             let lowered: BTreeMap<String, &str> = attributes
                 .iter()
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.as_str()))
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
                 .collect();
             for (key, regex) in &self.attrs {
                 match lowered.get(key) {
@@ -752,9 +778,151 @@ impl Strategy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BalancingStrategy {
+    Random,
+    RoundRobin,
+    /// Accepted for Xray compatibility. This build has no observatory, so
+    /// `leastLoad` walks the candidates in round-robin order and `leastPing`
+    /// picks one at random (Xray's strategies both need health-check data;
+    /// see [`Balancer::select`]).
+    LeastLoad,
+    LeastPing,
+}
+
+impl BalancingStrategy {
+    /// Xray lowercases the strategy name, treats an empty name as `random`,
+    /// and rejects anything else (`infra/conf/router.go: BalancingRule.Build`).
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "" | "random" => Ok(Self::Random),
+            "roundrobin" => Ok(Self::RoundRobin),
+            "leastload" => Ok(Self::LeastLoad),
+            "leastping" => Ok(Self::LeastPing),
+            other => bail!(
+                "unknown balancing strategy: {other} (supported: random, roundRobin, leastLoad, leastPing)"
+            ),
+        }
+    }
+}
+
+/// A compiled `routing.balancers[]` entry.
+#[derive(Debug)]
+struct Balancer {
+    strategy: BalancingStrategy,
+    fallback_tag: Option<String>,
+    /// Outbound tags that matched the selectors, sorted. Xray's outbound
+    /// manager (`app/proxyman/outbound/outbound.go: Manager.Select`) matches
+    /// each selector as a tag prefix and sorts the matching tags
+    /// lexicographically, so candidate order does not depend on the order of
+    /// `outbounds` in the configuration.
+    candidates: Vec<String>,
+    /// Round-robin cursor. `Router` selection methods take `&self`, so the
+    /// per-balancer state lives behind an atomic.
+    cursor: AtomicUsize,
+}
+
+impl Balancer {
+    fn compile(cfg: &BalancerConfig, outbound_tags: Option<&[String]>) -> Result<Self> {
+        // Xray's BalancingRule.Build: empty tag, empty selector list and
+        // unknown strategies are configuration errors.
+        if cfg.tag.is_empty() {
+            bail!("empty balancer tag");
+        }
+        if !cfg.extra.is_empty() {
+            let fields: Vec<&str> = cfg.extra.keys().map(String::as_str).collect();
+            bail!(
+                "balancer \"{}\" uses unsupported field(s): {} (supported: tag, selector, strategy, fallbackTag)",
+                cfg.tag,
+                fields.join(", ")
+            );
+        }
+        if cfg.selector.is_empty() {
+            bail!("empty selector list for balancer \"{}\"", cfg.tag);
+        }
+        if cfg.selector.iter().any(|selector| selector.is_empty()) {
+            bail!(
+                "balancer \"{}\" has an empty selector entry; an empty prefix would match every outbound",
+                cfg.tag
+            );
+        }
+        let strategy = BalancingStrategy::parse(&cfg.strategy.kind)?;
+        if let Some(settings) = &cfg.strategy.settings {
+            if !(settings.is_null() || settings.is_object()) {
+                bail!(
+                    "balancer \"{}\" strategy settings must be a JSON object, found {settings}",
+                    cfg.tag
+                );
+            }
+        }
+        // Xray compares `fallbackTag != ""`, so an empty string means "none".
+        let fallback_tag = cfg.fallback_tag.clone().filter(|tag| !tag.is_empty());
+        let candidates = match outbound_tags {
+            Some(tags) => {
+                if let Some(fallback) = &fallback_tag {
+                    if !tags.iter().any(|tag| tag == fallback) {
+                        bail!(
+                            "balancer \"{}\" fallbackTag references unknown outbound tag \"{fallback}\"",
+                            cfg.tag
+                        );
+                    }
+                }
+                let mut matched: Vec<String> = tags
+                    .iter()
+                    .filter(|tag| cfg.selector.iter().any(|sel| tag.starts_with(sel.as_str())))
+                    .cloned()
+                    .collect();
+                matched.sort();
+                matched.dedup();
+                matched
+            }
+            // The caller did not provide the outbound list (the legacy
+            // `Router::new` / `new_with_asset_dir` constructors): selectors
+            // cannot be resolved, so no outbound is a candidate and
+            // `fallbackTag` is not validated.
+            None => Vec::new(),
+        };
+        Ok(Self {
+            strategy,
+            fallback_tag,
+            candidates,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    /// Selects an outbound tag for a matched rule.
+    ///
+    /// Mirrors Xray's `Balancer.PickOutbound` + strategies: a strategy with
+    /// no candidates returns an empty tag, which falls back to `fallbackTag`;
+    /// without a `fallbackTag` the route lookup fails and the dispatcher
+    /// uses the default outbound.
+    fn select(&self) -> Option<&str> {
+        if self.candidates.is_empty() {
+            return self.fallback_tag.as_deref();
+        }
+        Some(match self.strategy {
+            BalancingStrategy::RoundRobin | BalancingStrategy::LeastLoad => self.next_round_robin(),
+            // `random` and the observatory-less `leastPing` stand-in.
+            BalancingStrategy::Random | BalancingStrategy::LeastPing => self.pick_random(),
+        })
+    }
+
+    fn next_round_robin(&self) -> &str {
+        let n = self.candidates.len();
+        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        &self.candidates[index]
+    }
+
+    fn pick_random(&self) -> &str {
+        let index = rand::thread_rng().gen_range(0..self.candidates.len());
+        &self.candidates[index]
+    }
+}
+
 #[derive(Debug)]
 pub struct Router {
     rules: Vec<CompiledRule>,
+    balancers: BTreeMap<String, Balancer>,
     default_outbound: String,
     pub domain_strategy: String,
     strategy: Strategy,
@@ -764,8 +932,26 @@ impl Router {
     /// Builds a router that looks `geosite.dat` / `geoip.dat` up in
     /// `XRAY_LOCATION_ASSET`, next to the executable, and in the working
     /// directory (in that order).
+    ///
+    /// No outbound tag list is supplied, so balancer selectors match nothing
+    /// and a rule that uses a balancer falls back to the balancer's
+    /// `fallbackTag` (or to `default_outbound`). Use
+    /// [`Router::new_with_outbound_tags`] to resolve selectors against the
+    /// configured outbounds.
     pub fn new(routing: &RoutingConfig, default_outbound: String) -> Result<Self> {
-        Self::build(routing, default_outbound, None)
+        Self::build(routing, default_outbound, None, None)
+    }
+
+    /// Like [`Router::new`], with the ordered list of configured outbound
+    /// tags. Balancer `selector` entries are matched as tag prefixes against
+    /// this list (the candidates are then sorted, as Xray does) and a
+    /// balancer's `fallbackTag` must name one of the tags.
+    pub fn new_with_outbound_tags(
+        routing: &RoutingConfig,
+        default_outbound: String,
+        outbound_tags: &[String],
+    ) -> Result<Self> {
+        Self::build(routing, default_outbound, Some(outbound_tags), None)
     }
 
     /// Builds a router whose asset files are loaded from `asset_dir` only.
@@ -776,15 +962,23 @@ impl Router {
         default_outbound: String,
         asset_dir: Option<&Path>,
     ) -> Result<Self> {
-        Self::build(routing, default_outbound, asset_dir)
+        Self::build(routing, default_outbound, None, asset_dir)
     }
 
     fn build(
         routing: &RoutingConfig,
         default_outbound: String,
+        outbound_tags: Option<&[String]>,
         asset_dir: Option<&Path>,
     ) -> Result<Self> {
         let strategy = Strategy::parse(&routing.domain_strategy)?;
+        let mut balancers: BTreeMap<String, Balancer> = BTreeMap::new();
+        for cfg in &routing.balancers {
+            if balancers.contains_key(&cfg.tag) {
+                bail!("duplicate balancer tag \"{}\"", cfg.tag);
+            }
+            balancers.insert(cfg.tag.clone(), Balancer::compile(cfg, outbound_tags)?);
+        }
         let mut geo = GeoData::new(asset_dir);
         let mut compiler = RuleCompiler { geo: &mut geo };
         let rules = routing
@@ -793,8 +987,17 @@ impl Router {
             .cloned()
             .map(|rule| CompiledRule::compile(rule, &mut compiler))
             .collect::<Result<Vec<_>>>()?;
+        // Xray's ReloadRules: "balancer <tag> not found".
+        for rule in &rules {
+            if let Some(tag) = &rule.balancer {
+                if !balancers.contains_key(tag) {
+                    bail!("routing rule references unknown balancer tag \"{tag}\"");
+                }
+            }
+        }
         Ok(Self {
             rules,
+            balancers,
             default_outbound,
             domain_strategy: if routing.domain_strategy.trim().is_empty() {
                 "AsIs".to_owned()
@@ -812,6 +1015,20 @@ impl Router {
             .unwrap_or(&self.default_outbound)
     }
 
+    /// Outbound tag of a matched rule. `outboundTag` wins over `balancerTag`
+    /// (Xray's `parseFieldRule`); otherwise the rule's balancer selects a
+    /// candidate. `None` means the balancer produced no tag and there is no
+    /// `fallbackTag`, which is Xray's "balancing strategy returns empty tag"
+    /// error: the caller falls back to `default_outbound` and later rules are
+    /// not tried.
+    fn rule_tag<'a>(&'a self, rule: &'a CompiledRule) -> Option<&'a str> {
+        if let Some(tag) = &rule.outbound {
+            return Some(tag);
+        }
+        let balancer_tag = rule.balancer.as_deref()?;
+        self.balancers.get(balancer_tag).and_then(Balancer::select)
+    }
+
     fn pick<'a>(
         &'a self,
         target: &Target,
@@ -819,14 +1036,22 @@ impl Router {
         resolved: &[IpAddr],
         ctx: &RouteContext,
     ) -> Option<&'a str> {
-        for rule in &self.rules {
-            if rule.matches(target, inbound_tag, resolved, ctx) {
-                if let Some(tag) = &rule.outbound {
-                    return Some(tag);
-                }
-            }
-        }
-        None
+        let rule = self.first_match(target, inbound_tag, resolved, ctx)?;
+        self.rule_tag(rule)
+    }
+
+    /// First rule matching the target. A matched rule always decides the
+    /// route: later rules are only consulted when nothing matched.
+    fn first_match<'a>(
+        &'a self,
+        target: &Target,
+        inbound_tag: &str,
+        resolved: &[IpAddr],
+        ctx: &RouteContext,
+    ) -> Option<&'a CompiledRule> {
+        self.rules
+            .iter()
+            .find(|rule| rule.matches(target, inbound_tag, resolved, ctx))
     }
 
     /// Selects an outbound, honouring the configured `domainStrategy`.
@@ -857,14 +1082,14 @@ impl Router {
                 .pick(target, inbound_tag, &[], ctx)
                 .unwrap_or(&self.default_outbound),
             Strategy::IpIfNonMatch => {
-                if let Some(tag) = self.pick(target, inbound_tag, &[], ctx) {
-                    return tag;
+                if let Some(rule) = self.first_match(target, inbound_tag, &[], ctx) {
+                    return self.rule_tag(rule).unwrap_or(&self.default_outbound);
                 }
                 if target.address.domain().is_some() {
                     let ips = resolve_ips(target).await;
                     if !ips.is_empty() {
-                        if let Some(tag) = self.pick(target, inbound_tag, &ips, ctx) {
-                            return tag;
+                        if let Some(rule) = self.first_match(target, inbound_tag, &ips, ctx) {
+                            return self.rule_tag(rule).unwrap_or(&self.default_outbound);
                         }
                     }
                 }
@@ -883,9 +1108,7 @@ impl Router {
                         &[]
                     };
                     if rule.matches(target, inbound_tag, ips, ctx) {
-                        if let Some(tag) = &rule.outbound {
-                            return tag;
-                        }
+                        return self.rule_tag(rule).unwrap_or(&self.default_outbound);
                     }
                 }
                 &self.default_outbound
@@ -922,6 +1145,7 @@ mod tests {
         RoutingConfig {
             domain_strategy: strategy.into(),
             rules,
+            balancers: Vec::new(),
         }
     }
 
@@ -962,6 +1186,60 @@ mod tests {
         assert!(!DomainMatcher::parse("full:example.com")
             .unwrap()
             .matches("a.example.com"));
+
+        // Xray's default (bare) domain type is Domain_Substr: a substring
+        // match, so `example.com` matches `notexample.com` and
+        // `example.com.evil.net` too. `domain:` stays the label suffix.
+        let bare = DomainMatcher::parse("Example.com").unwrap();
+        assert!(bare.matches("example.com"));
+        assert!(bare.matches("sub.example.com"));
+        assert!(bare.matches("notexample.com"));
+        assert!(bare.matches("example.com.evil.net"));
+        assert!(!bare.matches("example.org"));
+        assert!(!DomainMatcher::parse("domain:example.com")
+            .unwrap()
+            .matches("notexample.com"));
+        // An empty entry is Xray's Substr("") and matches every domain.
+        assert!(DomainMatcher::parse("").unwrap().matches("anything.test"));
+    }
+
+    #[test]
+    fn bare_domain_rule_uses_xray_domain_substr_semantics() {
+        let r = empty_router(vec![
+            domain_rule(&["example.com"], "bare"),
+            domain_rule(&["domain:suffix.test"], "suffix"),
+            domain_rule(&["full:exact.test"], "full"),
+            domain_rule(&["keyword:tracker"], "keyword"),
+        ]);
+        // Bare entry: substring match (geodata.Domain_Substr).
+        for host in [
+            "example.com",
+            "sub.example.com",
+            "notexample.com",
+            "example.com.evil.net",
+            "my-example.com.org",
+        ] {
+            assert_eq!(r.select(&target(host, 80), "in"), "bare", "{host}");
+        }
+        assert_eq!(r.select(&target("example.org", 80), "in"), "proxy");
+        // `domain:` is a label suffix: the match must start after a dot.
+        assert_eq!(r.select(&target("suffix.test", 80), "in"), "suffix");
+        assert_eq!(r.select(&target("a.suffix.test", 80), "in"), "suffix");
+        assert_eq!(r.select(&target("notsuffix.test", 80), "in"), "proxy");
+        // `full:` is exact, `keyword:` is a substring.
+        assert_eq!(r.select(&target("exact.test", 80), "in"), "full");
+        assert_eq!(r.select(&target("a.exact.test", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("x-tracker-y.test", 80), "in"), "keyword");
+        // IP targets never satisfy a domain-only rule.
+        assert_eq!(r.select(&target("10.0.0.1", 80), "in"), "proxy");
+
+        // An empty entry is Xray's Substr("") and matches every domain target;
+        // a whitespace-only entry is used verbatim and matches nothing.
+        let r = empty_router(vec![domain_rule(&[""], "all")]);
+        assert_eq!(r.select(&target("anything.test", 80), "in"), "all");
+        assert_eq!(r.select(&target("10.0.0.1", 80), "in"), "proxy");
+        let r = empty_router(vec![domain_rule(&["   "], "none")]);
+        assert_eq!(r.select(&target("anything.test", 80), "in"), "proxy");
     }
 
     #[test]
@@ -981,6 +1259,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            balancers: Vec::new(),
         };
         let r = Router::new(&routing, "proxy".into()).unwrap();
         assert_eq!(r.select(&target("a.example.com", 443), "in"), "direct");
@@ -1153,15 +1432,17 @@ mod tests {
             .to_string();
         assert!(err.contains("domainStrategy"), "{err}");
 
-        // Empty entries are skipped rather than rejected; a rule left with no
-        // usable matcher never matches.
+        // An empty domain entry is Xray's Domain_Substr("") and matches every
+        // domain target (it is not skipped). An empty IP entry is a
+        // configuration error, as in Xray's ParseIPRules.
         let r = empty_router(vec![RoutingRule {
-            domain: vec!["".into(), "   ".into()],
-            ip: vec!["".into()],
+            domain: vec!["".into()],
             outbound_tag: Some("x".into()),
             ..Default::default()
         }]);
-        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("example.com", 80), "in"), "x");
+        let err = bad(vec![ip_rule(&[""], "x")]);
+        assert!(err.contains("invalid ip rule"), "{err}");
     }
 
     fn write_geosite(dir: &Path) {
@@ -1497,15 +1778,18 @@ mod tests {
             "proxy"
         );
 
-        // `regexp:` is accepted as an explicit inline prefix.
-        let mut explicit = RoutingRule {
-            outbound_tag: Some("explicit".into()),
+        // `attrs` values are compiled verbatim as regexes (Xray's
+        // `regexp.MustCompile(value)`); unlike `domain` entries there is no
+        // `regexp:` prefix syntax, so `regexp:/download$` requires the literal
+        // `regexp:` in the attribute value and does not match `/download`.
+        let mut verbatim = RoutingRule {
+            outbound_tag: Some("verbatim".into()),
             ..Default::default()
         };
-        explicit
+        verbatim
             .extra
             .insert("attrs".into(), json!({":path": "regexp:/download$"}));
-        let r = Router::new(&routing("AsIs", vec![explicit]), "proxy".into()).unwrap();
+        let r = Router::new(&routing("AsIs", vec![verbatim]), "proxy".into()).unwrap();
         assert_eq!(
             r.select_async_with(
                 &target("example.com", 80),
@@ -1513,7 +1797,49 @@ mod tests {
                 &ctx("GET", "/download", "none")
             )
             .await,
-            "explicit"
+            "proxy",
+            "`regexp:` must be treated as part of the regex, like Xray"
+        );
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx("GET", "/xregexp:/download", "none")
+            )
+            .await,
+            "verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn attrs_context_keys_are_lowercased_without_trimming() {
+        // Xray's AttributeMatcher does `strings.ToLower(key)` on the context
+        // keys without trimming them.
+        let mut rule = RoutingRule {
+            outbound_tag: Some("block".into()),
+            ..Default::default()
+        };
+        rule.extra
+            .insert("attrs".into(), json!({"host": "^example\\.com$"}));
+        let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
+        let with_key = |key: &str| RouteContext {
+            attrs: Some(BTreeMap::from([(key.to_owned(), "example.com".to_owned())])),
+            ..Default::default()
+        };
+        for key in ["host", "HOST", "Host"] {
+            assert_eq!(
+                r.select_async_with(&target("example.com", 80), "in", &with_key(key))
+                    .await,
+                "block",
+                "{key}"
+            );
+        }
+        // The sniffer records `Host : x` as the key `"host "` (no trimming, as
+        // in Xray), which must not satisfy a `host` rule.
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &with_key("host "))
+                .await,
+            "proxy"
         );
     }
 
@@ -1617,5 +1943,478 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    fn balancer_cfg(tag: &str, selectors: &[&str], strategy: &str) -> BalancerConfig {
+        BalancerConfig {
+            tag: tag.into(),
+            selector: selectors.iter().map(|s| s.to_string()).collect(),
+            strategy: crate::config::StrategyConfig {
+                kind: strategy.into(),
+                settings: None,
+            },
+            fallback_tag: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// A domain rule that routes through a balancer instead of an outbound.
+    fn balancer_rule(matcher: &str, balancer_tag: &str) -> RoutingRule {
+        let mut rule = RoutingRule {
+            domain: vec![matcher.to_string()],
+            ..Default::default()
+        };
+        rule.extra.insert("balancerTag".into(), json!(balancer_tag));
+        rule
+    }
+
+    fn balanced_router(
+        rules: Vec<RoutingRule>,
+        balancers: Vec<BalancerConfig>,
+        outbounds: &[&str],
+    ) -> Result<Router> {
+        let tags: Vec<String> = outbounds.iter().map(|s| s.to_string()).collect();
+        Router::new_with_outbound_tags(
+            &RoutingConfig {
+                domain_strategy: "AsIs".into(),
+                rules,
+                balancers,
+            },
+            "default".into(),
+            &tags,
+        )
+    }
+
+    #[test]
+    fn round_robin_balancer_cycles_candidates_in_sorted_order() {
+        // Config order differs from lexical order; Xray's outbound manager
+        // (`Manager.Select`) sorts the candidate tags.
+        let r = balanced_router(
+            vec![balancer_rule("domain:example.com", "lb")],
+            vec![balancer_cfg("lb", &["proxy-"], "roundRobin")],
+            &["proxy-c", "direct", "proxy-b", "proxy-a"],
+        )
+        .unwrap();
+        let picks: Vec<&str> = (0..5)
+            .map(|_| r.select(&target("example.com", 443), "in"))
+            .collect();
+        assert_eq!(
+            picks,
+            ["proxy-a", "proxy-b", "proxy-c", "proxy-a", "proxy-b"]
+        );
+
+        // Traffic that matches no rule (or a rule with an outboundTag) does
+        // not advance the balancer's cursor.
+        assert_eq!(r.select(&target("other.org", 443), "in"), "default");
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy-c");
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy-a");
+
+        // Two rules referencing the same balancer share one cursor.
+        let r = balanced_router(
+            vec![
+                balancer_rule("domain:one.example", "lb"),
+                balancer_rule("domain:two.example", "lb"),
+            ],
+            vec![balancer_cfg("lb", &["proxy-"], "RoundRobin")],
+            &["proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("one.example", 80), "in"), "proxy-a");
+        assert_eq!(r.select(&target("two.example", 80), "in"), "proxy-b");
+    }
+
+    #[tokio::test]
+    async fn random_balancer_picks_among_matching_candidates() {
+        // `random`, `Random` and an empty type (Xray's default) all mean the
+        // random strategy.
+        for strategy in ["random", "Random", ""] {
+            let r = balanced_router(
+                vec![balancer_rule("domain:example.com", "lb")],
+                vec![balancer_cfg("lb", &["proxy-"], strategy)],
+                &["proxy-a", "proxy-b", "direct"],
+            )
+            .unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..200 {
+                let picked = r.select_async(&target("example.com", 443), "in").await;
+                assert!(matches!(picked, "proxy-a" | "proxy-b"), "{picked}");
+                seen.insert(picked.to_owned());
+            }
+            // With 200 draws over two candidates both must appear.
+            assert_eq!(seen.len(), 2, "strategy {strategy:?} never varied");
+            // Non-matching traffic still uses the default outbound.
+            assert_eq!(r.select(&target("other.org", 443), "in"), "default");
+        }
+    }
+
+    #[test]
+    fn balancer_selector_prefixes_filter_and_sort_candidates() {
+        let outbounds = ["direct", "proxy-a", "proxyman", "proxy-nested", "proxy-b"];
+        let rules = || vec![balancer_rule("domain:example.com", "lb")];
+        let picks = |r: &Router, n: usize| -> Vec<String> {
+            (0..n)
+                .map(|_| r.select(&target("example.com", 443), "in").to_owned())
+                .collect()
+        };
+
+        // Overlapping selectors yield each matching outbound exactly once, in
+        // lexicographic order.
+        let r = balanced_router(
+            rules(),
+            vec![balancer_cfg("lb", &["proxy", "proxy-a"], "roundRobin")],
+            &outbounds,
+        )
+        .unwrap();
+        assert_eq!(
+            picks(&r, 4),
+            ["proxy-a", "proxy-b", "proxy-nested", "proxyman"]
+        );
+
+        // Narrow selectors: only outbounds with a matching prefix are
+        // candidates ("proxyman" and "proxy-b" do not start with proxy-a or
+        // proxy-n; "direct" never matches).
+        let r = balanced_router(
+            rules(),
+            vec![balancer_cfg("lb", &["proxy-a", "proxy-n"], "roundRobin")],
+            &outbounds,
+        )
+        .unwrap();
+        assert_eq!(
+            picks(&r, 4),
+            ["proxy-a", "proxy-nested", "proxy-a", "proxy-nested"]
+        );
+
+        // A selector matching no outbound leaves no candidates, so the
+        // default outbound is used instead of "direct".
+        let r = balanced_router(
+            rules(),
+            vec![balancer_cfg("lb", &["nowhere-"], "roundRobin")],
+            &outbounds,
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "default");
+    }
+
+    #[test]
+    fn balancer_fallback_tag_and_default_route() {
+        // No candidate matches -> fallbackTag, for every strategy and on every
+        // call.
+        for strategy in ["random", "roundRobin", "leastLoad", "leastPing"] {
+            let mut cfg = balancer_cfg("lb", &["nowhere-"], strategy);
+            cfg.fallback_tag = Some("direct".into());
+            let r = balanced_router(
+                vec![balancer_rule("domain:example.com", "lb")],
+                vec![cfg],
+                &["direct", "proxy-a"],
+            )
+            .unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    r.select(&target("example.com", 443), "in"),
+                    "direct",
+                    "{strategy}"
+                );
+            }
+        }
+
+        // Without a fallbackTag a matched balancer rule with no candidates
+        // yields the default outbound: Xray's "balancing strategy returns
+        // empty tag" error makes PickRoute fail, so later rules are not tried.
+        let r = balanced_router(
+            vec![
+                balancer_rule("domain:example.com", "lb"),
+                domain_rule(&["domain:example.com"], "later"),
+            ],
+            vec![balancer_cfg("lb", &["nowhere-"], "roundRobin")],
+            &["direct", "proxy-a"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "default");
+
+        // When candidates exist the fallbackTag is not consulted.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "roundRobin");
+        cfg.fallback_tag = Some("direct".into());
+        let r = balanced_router(
+            vec![balancer_rule("domain:example.com", "lb")],
+            vec![cfg],
+            &["direct", "proxy-a"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy-a");
+
+        // Legacy `Router::new` has no outbound list: selectors resolve to
+        // nothing, so the balancer falls back to `fallbackTag`.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "roundRobin");
+        cfg.fallback_tag = Some("elsewhere".into());
+        let r = Router::new(
+            &RoutingConfig {
+                domain_strategy: "AsIs".into(),
+                rules: vec![balancer_rule("domain:example.com", "lb")],
+                balancers: vec![cfg],
+            },
+            "default".into(),
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "elsewhere");
+    }
+
+    #[tokio::test]
+    async fn least_load_and_least_ping_strategies_are_accepted() {
+        // `leastLoad`: accepted with Xray's settings object; without an
+        // observatory it walks candidates in deterministic round-robin order.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "leastLoad");
+        cfg.strategy.settings = Some(json!({
+            "costs": [{"match": "proxy-a", "value": 2.0}],
+            "baselines": ["100ms"],
+            "expected": 1,
+            "maxRTT": "500ms",
+            "tolerance": 0.2
+        }));
+        let r = balanced_router(
+            vec![balancer_rule("domain:example.com", "lb")],
+            vec![cfg],
+            &["proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        let picks: Vec<&str> = (0..3)
+            .map(|_| r.select(&target("example.com", 443), "in"))
+            .collect();
+        assert_eq!(picks, ["proxy-a", "proxy-b", "proxy-a"]);
+
+        // `leastPing`: without an observatory it chooses at random among the
+        // candidates (never outside them).
+        let r = balanced_router(
+            vec![balancer_rule("domain:example.com", "lb")],
+            vec![balancer_cfg("lb", &["proxy-"], "leastPing")],
+            &["proxy-a", "proxy-b", "direct"],
+        )
+        .unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let picked = r.select_async(&target("example.com", 443), "in").await;
+            assert!(matches!(picked, "proxy-a" | "proxy-b"), "{picked}");
+            seen.insert(picked.to_owned());
+        }
+        assert_eq!(seen.len(), 2);
+
+        // Strategy names are case-insensitive (Xray lowercases them).
+        for strategy in [
+            "RoundRobin",
+            "ROUNDROBIN",
+            "RANDOM",
+            "LeastLoad",
+            "LeastPing",
+        ] {
+            assert!(
+                balanced_router(
+                    vec![balancer_rule("domain:example.com", "lb")],
+                    vec![balancer_cfg("lb", &["proxy-"], strategy)],
+                    &["direct", "proxy-a"],
+                )
+                .is_ok(),
+                "{strategy}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn balancer_rules_require_their_matchers_to_match() {
+        // A rule with a domain matcher, an attrs condition and a balancerTag
+        // only routes requests that satisfy every condition; the cursor only
+        // advances on hits.
+        let mut rule = balancer_rule("domain:example.com", "lb");
+        rule.extra
+            .insert("attrs".into(), json!({":method": "POST"}));
+        let r = balanced_router(
+            vec![rule],
+            vec![balancer_cfg("lb", &["proxy-"], "roundRobin")],
+            &["proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        let ctx = |method: &str| RouteContext {
+            attrs: Some(BTreeMap::from([(":method".to_owned(), method.to_owned())])),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.select_async_with(&target("example.com", 443), "in", &ctx("GET"))
+                .await,
+            "default"
+        );
+        assert_eq!(
+            r.select_async_with(&target("example.com", 443), "in", &ctx("POST"))
+                .await,
+            "proxy-a"
+        );
+        assert_eq!(
+            r.select_async_with(&target("example.org", 443), "in", &ctx("POST"))
+                .await,
+            "default"
+        );
+        assert_eq!(
+            r.select_async_with(&target("example.com", 443), "in", &ctx("POST"))
+                .await,
+            "proxy-b"
+        );
+
+        // A port condition combines with the balancer the same way.
+        let mut rule = balancer_rule("domain:example.com", "lb");
+        rule.port = Some(json!("8443,9443"));
+        let r = balanced_router(
+            vec![rule],
+            vec![balancer_cfg("lb", &["proxy-"], "roundRobin")],
+            &["proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "default");
+        assert_eq!(r.select(&target("example.com", 8443), "in"), "proxy-a");
+        assert_eq!(r.select(&target("example.com", 9443), "in"), "proxy-b");
+    }
+
+    #[test]
+    fn outbound_tag_takes_precedence_over_balancer_tag() {
+        // Xray's parseFieldRule: a non-empty outboundTag wins and the balancer
+        // is never consulted.
+        let mut rule = domain_rule(&["domain:example.com"], "direct");
+        rule.extra.insert("balancerTag".into(), json!("lb"));
+        let r = balanced_router(
+            vec![rule],
+            vec![balancer_cfg("lb", &["proxy-"], "roundRobin")],
+            &["direct", "proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(r.select(&target("example.com", 443), "in"), "direct");
+        }
+
+        // An empty outboundTag counts as absent and defers to the balancer.
+        let mut rule = domain_rule(&["domain:example.com"], "");
+        rule.extra.insert("balancerTag".into(), json!("lb"));
+        let r = balanced_router(
+            vec![rule],
+            vec![balancer_cfg("lb", &["proxy-"], "roundRobin")],
+            &["direct", "proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy-a");
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy-b");
+    }
+
+    #[test]
+    fn balancer_configuration_errors_are_rejected() {
+        let build = |rules: Vec<RoutingRule>, balancers: Vec<BalancerConfig>| {
+            let err = balanced_router(rules, balancers, &["direct", "proxy-a"]).unwrap_err();
+            format!("{err:#}")
+        };
+        let rule = || vec![balancer_rule("domain:example.com", "lb")];
+        let simple = || vec![balancer_cfg("lb", &["proxy-"], "random")];
+
+        // A rule referencing an unknown balancer.
+        let err = build(rule(), vec![]);
+        assert!(
+            err.contains("unknown balancer tag") && err.contains("\"lb\""),
+            "{err}"
+        );
+
+        // Duplicate balancer tags.
+        let err = build(
+            rule(),
+            vec![
+                balancer_cfg("lb", &["proxy-"], "random"),
+                balancer_cfg("lb", &["proxy-a"], "roundRobin"),
+            ],
+        );
+        assert!(err.contains("duplicate balancer tag"), "{err}");
+
+        // Empty (or missing) balancer tag.
+        let err = build(rule(), vec![balancer_cfg("", &["proxy-"], "random")]);
+        assert!(err.contains("empty balancer tag"), "{err}");
+        let mut no_tag = balancer_cfg("lb", &["proxy-"], "random");
+        no_tag.tag.clear();
+        let err = build(rule(), vec![no_tag]);
+        assert!(err.contains("empty balancer tag"), "{err}");
+
+        // Empty selector list, and an empty selector entry (which would be a
+        // prefix matching every outbound).
+        let err = build(rule(), vec![balancer_cfg("lb", &[], "random")]);
+        assert!(err.contains("empty selector list"), "{err}");
+        let err = build(rule(), vec![balancer_cfg("lb", &["proxy-", ""], "random")]);
+        assert!(err.contains("empty selector entry"), "{err}");
+
+        // Unknown strategy.
+        let err = build(rule(), vec![balancer_cfg("lb", &["proxy-"], "fastest")]);
+        assert!(
+            err.contains("unknown balancing strategy") && err.contains("fastest"),
+            "{err}"
+        );
+
+        // Unknown fallbackTag.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "random");
+        cfg.fallback_tag = Some("missing".into());
+        let err = build(rule(), vec![cfg]);
+        assert!(
+            err.contains("fallbackTag") && err.contains("missing"),
+            "{err}"
+        );
+        // An empty fallbackTag means "no fallback" in Xray and is accepted.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "random");
+        cfg.fallback_tag = Some(String::new());
+        assert!(balanced_router(rule(), vec![cfg], &["direct", "proxy-a"]).is_ok());
+
+        // Strategy settings must be an object (or null).
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "leastLoad");
+        cfg.strategy.settings = Some(json!("not-an-object"));
+        let err = build(rule(), vec![cfg]);
+        assert!(err.contains("settings must be a JSON object"), "{err}");
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "leastLoad");
+        cfg.strategy.settings = Some(Value::Null);
+        assert!(balanced_router(rule(), vec![cfg], &["direct", "proxy-a"]).is_ok());
+
+        // Unknown balancer fields are rejected instead of ignored.
+        let mut cfg = balancer_cfg("lb", &["proxy-"], "random");
+        cfg.extra.insert("fallbacktag".into(), json!("direct"));
+        let err = build(rule(), vec![cfg]);
+        assert!(
+            err.contains("unsupported field") && err.contains("fallbacktag"),
+            "{err}"
+        );
+
+        // A rule needs an outboundTag or a balancerTag, and balancerTag must
+        // be a string.
+        let bare = RoutingRule {
+            domain: vec!["domain:example.com".into()],
+            ..Default::default()
+        };
+        let err = build(vec![bare], simple());
+        assert!(err.contains("neither outboundTag nor balancerTag"), "{err}");
+        let mut bad = RoutingRule {
+            domain: vec!["domain:example.com".into()],
+            ..Default::default()
+        };
+        bad.extra.insert("balancerTag".into(), json!(5));
+        let err = build(vec![bad], simple());
+        assert!(
+            err.contains("balancerTag") && err.contains("must be a string"),
+            "{err}"
+        );
+        // A null balancerTag counts as absent, like an empty string.
+        let mut null = RoutingRule {
+            domain: vec!["domain:example.com".into()],
+            ..Default::default()
+        };
+        null.extra.insert("balancerTag".into(), Value::Null);
+        let err = build(vec![null], simple());
+        assert!(err.contains("neither outboundTag nor balancerTag"), "{err}");
+
+        // `"type": "field"` is still accepted alongside balancerTag.
+        let mut typed = balancer_rule("domain:example.com", "lb");
+        typed.extra.insert("type".into(), json!("field"));
+        assert!(balanced_router(vec![typed], simple(), &["direct", "proxy-a"]).is_ok());
+
+        // A dangling balancerTag next to a valid outboundTag is still an
+        // error even though outboundTag takes precedence.
+        let mut both = domain_rule(&["domain:example.com"], "direct");
+        both.extra.insert("balancerTag".into(), json!("missing"));
+        let err = build(vec![both], simple());
+        assert!(err.contains("unknown balancer tag"), "{err}");
     }
 }
