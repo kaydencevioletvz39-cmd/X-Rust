@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
+use x_rust::accesslog::{self, Logs};
 use x_rust::core::Instance;
 use x_rust::Config;
 
@@ -28,6 +28,134 @@ enum Commands {
         #[arg(short, long, value_name = "FILE")]
         config: PathBuf,
     },
+    /// Talk to a running instance's gRPC API (`api` section)
+    Api {
+        #[command(subcommand)]
+        command: ApiCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ApiCommands {
+    /// Print counters whose name contains the pattern (empty matches all)
+    Statsquery {
+        /// API address (the `api` inbound's listen:port)
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(short, long, default_value = "")]
+        pattern: String,
+        /// Reset the matched counters after reading them
+        #[arg(short, long)]
+        reset: bool,
+    },
+    /// Print one counter by exact name
+    Statsget {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        name: String,
+        /// Reset the counter after reading it
+        #[arg(short, long)]
+        reset: bool,
+    },
+    /// Print system statistics (uptime in seconds)
+    Statssys {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+    },
+    /// Add a user to an inbound (HandlerService.AlterInbound AddUserOperation)
+    Adduser {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        /// Inbound tag that hosts the user
+        #[arg(long)]
+        tag: String,
+        email: String,
+        /// UUID for VLESS/VMess, password for Trojan/Shadowsocks
+        credential: String,
+        /// Account protocol: vless, vmess, trojan or shadowsocks
+        #[arg(long, default_value = "vless")]
+        protocol: String,
+        /// VLESS flow (e.g. xtls-rprx-vision) or VMess/Shadowsocks setting
+        #[arg(long)]
+        flow: Option<String>,
+        /// VMess security or Shadowsocks cipher (same wire field as --flow)
+        #[arg(long)]
+        method: Option<String>,
+    },
+    /// Remove a user from an inbound (RemoveUserOperation)
+    Removeuser {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        #[arg(long)]
+        tag: String,
+        email: String,
+    },
+    /// Reopen log.access / log.error on the running instance
+    Restartlogger {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+    },
+}
+
+async fn run_api(command: ApiCommands) -> Result<()> {
+    use x_rust::api::client;
+    match command {
+        ApiCommands::Statsquery {
+            server,
+            pattern,
+            reset,
+        } => {
+            for (name, value) in client::stats_query(&server, &pattern, reset).await? {
+                println!("{name}: {value}");
+            }
+            Ok(())
+        }
+        ApiCommands::Statsget {
+            server,
+            name,
+            reset,
+        } => {
+            println!("{}", client::stats_get(&server, &name, reset).await?);
+            Ok(())
+        }
+        ApiCommands::Statssys { server } => {
+            println!("Uptime: {}", client::stats_sys(&server).await?);
+            Ok(())
+        }
+        ApiCommands::Adduser {
+            server,
+            tag,
+            email,
+            credential,
+            protocol,
+            flow,
+            method,
+        } => {
+            let protocol = protocol.to_ascii_lowercase();
+            if !matches!(
+                protocol.as_str(),
+                "vless" | "vmess" | "trojan" | "shadowsocks"
+            ) {
+                anyhow::bail!(
+                    "--protocol \"{protocol}\" is not supported (use vless, vmess, trojan or shadowsocks)"
+                );
+            }
+            let second = flow.as_deref().or(method.as_deref());
+            client::add_user(&server, &tag, &email, &protocol, &credential, second).await?;
+            println!("user {email} added to inbound {tag}");
+            Ok(())
+        }
+        ApiCommands::Removeuser { server, tag, email } => {
+            client::remove_user(&server, &tag, &email).await?;
+            println!("user {email} removed from inbound {tag}");
+            Ok(())
+        }
+        ApiCommands::Restartlogger { server } => {
+            client::restart_logger(&server).await?;
+            println!("log files reopened");
+            Ok(())
+        }
+    }
 }
 
 fn load(path: &PathBuf) -> Result<Config> {
@@ -37,13 +165,35 @@ fn load(path: &PathBuf) -> Result<Config> {
         .with_context(|| format!("parse JSON configuration {}", path.display()))
 }
 
-fn init_logging(level: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(if level.is_empty() { "info" } else { level }));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+/// Waits for Ctrl+C, reopening the log files when SIGHUP arrives (Unix
+/// convention used by logrotate `postrotate` scripts).
+async fn wait_for_shutdown(logs: Logs) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+        loop {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result.context("wait for Ctrl+C")?;
+                    return Ok(());
+                }
+                received = hangup.recv() => {
+                    if received.is_none() {
+                        return Ok(());
+                    }
+                    tracing::info!("SIGHUP received; reopening log files");
+                    logs.reopen();
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &logs;
+        tokio::signal::ctrl_c().await.context("wait for Ctrl+C")?;
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -52,7 +202,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Run { config } => {
             let cfg = load(&config)?;
-            init_logging(&cfg.log.loglevel);
+            let log_cfg = cfg.log.clone();
+            accesslog::init_tracing(&log_cfg).context("initialize logging")?;
             let instance = Instance::from_config(cfg).context("build kernel instance")?;
             let running = std::sync::Arc::new(instance).start().await?;
             println!(
@@ -62,7 +213,13 @@ async fn main() -> Result<()> {
             for (idx, addr) in running.addrs.iter().enumerate() {
                 println!("  inbound[{idx}] listening on {addr}");
             }
-            tokio::signal::ctrl_c().await.context("wait for Ctrl+C")?;
+            if let Some(path) = accesslog::global().access().path() {
+                println!("  access log: {}", path.display());
+            }
+            if let Some(path) = accesslog::global().error().path() {
+                println!("  error log: {}", path.display());
+            }
+            wait_for_shutdown(accesslog::global().clone()).await?;
             println!("shutting down");
             running.shutdown().await;
             Ok(())
@@ -74,5 +231,6 @@ async fn main() -> Result<()> {
             println!("outbound tags: {}", instance.outbound_tags().join(", "));
             Ok(())
         }
+        Commands::Api { command } => run_api(command).await,
     }
 }
