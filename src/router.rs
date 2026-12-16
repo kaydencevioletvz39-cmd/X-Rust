@@ -56,7 +56,7 @@ impl Cidr {
 }
 
 #[derive(Clone, Debug)]
-enum DomainMatcher {
+pub(crate) enum DomainMatcher {
     Suffix(String), // matches example.com and *.example.com
     Full(String),
     Keyword(String),
@@ -67,7 +67,7 @@ impl DomainMatcher {
     /// Parses one inline domain rule (`domain:`, `full:`, `keyword:`,
     /// `regexp:`, `dotless:` or a bare domain). `geosite:` entries are expanded
     /// against `geosite.dat` by [`RuleCompiler`] before this is called.
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         let s = raw.trim();
         let lower = s.to_ascii_lowercase();
         if lower.starts_with("geosite:") {
@@ -115,7 +115,7 @@ impl DomainMatcher {
         Ok(Self::Suffix(lower.trim_end_matches('.').to_owned()))
     }
 
-    fn matches(&self, domain: &str) -> bool {
+    pub(crate) fn matches(&self, domain: &str) -> bool {
         let d = domain.to_ascii_lowercase();
         let d = d.trim_end_matches('.');
         match self {
@@ -191,7 +191,7 @@ fn site_matcher(entry: &SiteDomain) -> Option<DomainMatcher> {
 }
 
 #[derive(Clone, Debug)]
-enum IpMatcher {
+pub(crate) enum IpMatcher {
     Cidr {
         cidr: Cidr,
         reverse: bool,
@@ -206,7 +206,7 @@ impl IpMatcher {
     /// Matches `ip` against the CIDR set XOR the rule's reverse flag. A
     /// `geoip:` entry carries its own `reverse_match` flag from the data file,
     /// which is applied first.
-    fn matches(&self, ip: IpAddr) -> bool {
+    pub(crate) fn matches(&self, ip: IpAddr) -> bool {
         match self {
             Self::Cidr { cidr, reverse } => cidr.contains(ip) != *reverse,
             Self::GeoIp { entry, reverse } => entry.matches(ip) != *reverse,
@@ -216,12 +216,16 @@ impl IpMatcher {
 
 /// Expands the `domain`/`ip` entries of one routing rule, loading geosite/geoip
 /// data on demand. Unrecognized entries are errors rather than "never match".
-struct RuleCompiler<'a> {
+pub(crate) struct RuleCompiler<'a> {
     geo: &'a mut GeoData,
 }
 
 impl RuleCompiler<'_> {
-    fn domain_matchers(&mut self, raw: &str) -> Result<Vec<DomainMatcher>> {
+    pub(crate) fn new(geo: &mut GeoData) -> RuleCompiler<'_> {
+        RuleCompiler { geo }
+    }
+
+    pub(crate) fn domain_matchers(&mut self, raw: &str) -> Result<Vec<DomainMatcher>> {
         let s = raw.trim();
         if s.is_empty() {
             return Ok(Vec::new());
@@ -270,7 +274,7 @@ impl RuleCompiler<'_> {
         Ok(out)
     }
 
-    fn ip_matchers(&mut self, raw: &str) -> Result<Vec<IpMatcher>> {
+    pub(crate) fn ip_matchers(&mut self, raw: &str) -> Result<Vec<IpMatcher>> {
         let mut s = raw.trim();
         if s.is_empty() {
             return Ok(Vec::new());

@@ -8,7 +8,9 @@
 
 use crate::address::{Address, Target};
 use crate::config::SniffingConfig;
-use crate::router::Cidr;
+use crate::geodata::GeoData;
+use crate::router::{DomainMatcher, IpMatcher, RuleCompiler};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -34,6 +36,90 @@ impl SniffProtocol {
             Self::Tls => "tls",
         }
     }
+}
+
+/// Compiled `sniffing.domainsExcluded` / `sniffing.ipsExcluded` rules.
+///
+/// Compile once at configuration load and reuse for every connection; rule
+/// entries (including geosite/geoip data) are never re-parsed while routing.
+#[derive(Clone, Debug, Default)]
+pub struct SniffExclusions {
+    domains: Vec<DomainMatcher>,
+    ips: Vec<IpMatcher>,
+}
+
+fn compile_domain_entries(
+    entries: &[String],
+    compiler: &mut RuleCompiler<'_>,
+) -> Result<Vec<DomainMatcher>> {
+    let mut matchers = Vec::new();
+    for (index, raw) in entries.iter().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        matchers.extend(
+            compiler
+                .domain_matchers(raw)
+                .with_context(|| format!("invalid sniffing.domainsExcluded[{index}]"))?,
+        );
+    }
+    Ok(matchers)
+}
+
+fn compile_ip_entries(
+    entries: &[String],
+    compiler: &mut RuleCompiler<'_>,
+) -> Result<Vec<IpMatcher>> {
+    let mut matchers = Vec::new();
+    for (index, raw) in entries.iter().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        matchers.extend(
+            compiler
+                .ip_matchers(raw)
+                .with_context(|| format!("invalid sniffing.ipsExcluded[{index}]"))?,
+        );
+    }
+    Ok(matchers)
+}
+
+impl SniffExclusions {
+    /// Compiles Xray-style exclusion rules using the same parser as routing
+    /// rules (bare/domain/full/keyword/regexp/dotless/geosite and CIDR/IP/!
+    /// /geoip). Malformed entries and missing asset files are hard errors.
+    pub fn compile(domains: &[String], ips: &[String]) -> Result<Self> {
+        Self::compile_with_asset_dir(domains, ips, None)
+    }
+
+    /// Like [`Self::compile`], but looks for geosite.dat/geoip.dat only in
+    /// `asset_dir`. Kept available for embedders/tests that need determinism.
+    pub fn compile_with_asset_dir(
+        domains: &[String],
+        ips: &[String],
+        asset_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let mut geo = GeoData::new(asset_dir);
+        let mut compiler = RuleCompiler::new(&mut geo);
+        Ok(Self {
+            domains: compile_domain_entries(domains, &mut compiler)?,
+            ips: compile_ip_entries(ips, &mut compiler)?,
+        })
+    }
+
+    /// Whether a sniff result / original target is excluded from override.
+    pub fn is_excluded(&self, result: &SniffResult, original: &Target) -> bool {
+        self.domains.iter().any(|m| m.matches(&result.domain))
+            || original
+                .address
+                .ip()
+                .is_some_and(|ip| self.ips.iter().any(|m| m.matches(ip)))
+    }
+}
+
+/// Convenience wrapper compiling from an inbound's sniffing configuration.
+pub fn compile_exclusions(cfg: &SniffingConfig) -> Result<SniffExclusions> {
+    SniffExclusions::compile(&cfg.domains_excluded, &cfg.ips_excluded)
 }
 
 /// Minimal state of a TLS handshake record header, when those five bytes are
@@ -370,24 +456,14 @@ impl<R: AsyncWrite + Unpin> AsyncWrite for Replay<R> {
 /// substring matches (Xray's default substring rule); IP entries are CIDRs
 /// matched against the *original* target address.
 pub fn is_excluded(result: &SniffResult, original: &Target, cfg: &SniffingConfig) -> bool {
-    let domain = result.domain.to_ascii_lowercase();
-    if cfg.domains_excluded.iter().any(|d| {
-        let d = d.trim().trim_start_matches("domain:").to_ascii_lowercase();
-        !d.is_empty() && domain.contains(&d)
-    }) {
-        return true;
+    // Backwards-compatible wrapper: core.rs may still call this until it stores
+    // a compiled `SniffExclusions` on Inbound. Invalid entries are ignored here
+    // (old behavior); use `compile_exclusions` at config validation to report
+    // them as configuration errors.
+    match compile_exclusions(cfg) {
+        Ok(exclusions) => exclusions.is_excluded(result, original),
+        Err(_) => false,
     }
-    if let Some(ip) = original.address.ip() {
-        if cfg
-            .ips_excluded
-            .iter()
-            .filter_map(|s| Cidr::parse(s))
-            .any(|c| c.contains(ip))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Applies a sniff result to a route target: returns the domain target when
@@ -404,6 +480,8 @@ pub fn route_target(target: &Target, result: &SniffResult, override_target: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geodata::test_support::*;
+    use crate::geodata::{GEOIP_FILE, GEOSITE_FILE};
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -506,6 +584,82 @@ mod tests {
         assert_eq!(routed.address.domain(), Some("example.com"));
         assert_eq!(routed.port, 443);
         assert_eq!(route_target(&original, &result, false), original);
+    }
+
+    #[test]
+    fn compiled_exclusions_implement_xray_matchers() {
+        let domains = vec![
+            "full:onlyexact.test".to_owned(), // exact
+            "keyword:keyword-ads".to_owned(), // substring
+            "regexp:^ads[0-9]+\\.".to_owned(),
+            "dotless:local".to_owned(),
+        ];
+        let ips = vec!["10.0.0.0/8".to_owned(), "!192.168.0.0/16".to_owned()];
+        let excludes = SniffExclusions::compile(&domains, &ips).unwrap();
+
+        let result = |domain: &str| SniffResult {
+            protocol: SniffProtocol::Http,
+            domain: domain.to_owned(),
+            port: None,
+            attrs: BTreeMap::new(),
+        };
+        let target = |ip: &str| Target::from_host_port(ip, 443);
+        // `!192.168.0.0/16` excludes everything outside that range, so use an
+        // address inside it while testing domain-only conditions.
+        let neutral = target("192.168.1.2");
+
+        assert!(excludes.is_excluded(&result("ONLYEXACT.test"), &neutral));
+        assert!(!excludes.is_excluded(&result("sub.onlyexact.test"), &neutral));
+        assert!(excludes.is_excluded(&result("keyword-ads.tracker.net"), &neutral));
+        assert!(!excludes.is_excluded(&result("keyword-ad.tracker.net"), &neutral));
+        assert!(excludes.is_excluded(&result("ads12.tracker.net"), &neutral));
+        assert!(excludes.is_excluded(&result("localhost"), &neutral));
+        assert!(!excludes.is_excluded(&result("a.local"), &neutral));
+
+        assert!(excludes.is_excluded(&result("other.test"), &target("10.1.2.3")));
+        assert!(excludes.is_excluded(&result("other.test"), &target("172.16.0.1")));
+        assert!(!excludes.is_excluded(&result("other.test"), &target("192.168.1.2")));
+    }
+
+    #[test]
+    fn compiled_exclusions_load_geodata_and_reject_invalid_entries() {
+        let dir = temp_asset_dir("sniff-exclusions");
+        let site = geosite(
+            "TEST",
+            &[
+                domain(2, "geo.example", &[attribute("ads", Some(true))]),
+                domain(2, "plain.example", &[]),
+            ],
+        );
+        std::fs::write(dir.join(GEOSITE_FILE), list(&[geosite("OTHER", &[]), site])).unwrap();
+        std::fs::write(
+            dir.join(GEOIP_FILE),
+            list(&[geoip("BLOCK", &[cidr(&[203, 0, 113, 0], 24)], false)]),
+        )
+        .unwrap();
+
+        let excludes = SniffExclusions::compile_with_asset_dir(
+            &["geosite:TEST@ads".to_owned()],
+            &["geoip:BLOCK".to_owned()],
+            Some(&dir),
+        )
+        .unwrap();
+        let mut result = SniffResult {
+            protocol: SniffProtocol::Http,
+            domain: "geo.example".to_owned(),
+            port: None,
+            attrs: BTreeMap::new(),
+        };
+        assert!(excludes.is_excluded(&result, &Target::from_host_port("1.1.1.1", 443)));
+        result.domain = "plain.example".to_owned();
+        assert!(!excludes.is_excluded(&result, &Target::from_host_port("1.1.1.1", 443)));
+        assert!(excludes.is_excluded(&result, &Target::from_host_port("203.0.113.5", 443)));
+
+        assert!(SniffExclusions::compile(&["regexp:(".to_owned()], &[]).is_err());
+        assert!(SniffExclusions::compile(&["ext:custom.dat:cn".to_owned()], &[]).is_err());
+        assert!(SniffExclusions::compile(&[], &["not-an-ip".to_owned()]).is_err());
+        assert!(SniffExclusions::compile(&[], &["ext:custom.dat:cn".to_owned()]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

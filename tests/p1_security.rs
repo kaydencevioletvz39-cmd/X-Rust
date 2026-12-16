@@ -457,6 +457,25 @@ fn sniffing_config_is_validated() {
     let text = format!("{err:#}");
     assert!(text.contains("bogus"), "{text}");
 
+    // Invalid exclusion rules are configuration errors.
+    let err = match Instance::from_config(base(json!({
+        "enabled": true, "domainsExcluded": ["regexp:("]
+    }))) {
+        Ok(_) => panic!("invalid domainsExcluded regexp must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("regexp") || format!("{err:#}").contains("example"),
+        "{err:#}"
+    );
+    let err = match Instance::from_config(base(json!({
+        "enabled": true, "ipsExcluded": ["not-an-ip"]
+    }))) {
+        Ok(_) => panic!("invalid ipsExcluded entry must be rejected"),
+        Err(e) => e,
+    };
+    assert!(format!("{err:#}").contains("ip"), "{err:#}");
+
     let err = match Instance::from_config(base(json!({
         "enabled": true, "someFutureKnob": true
     }))) {

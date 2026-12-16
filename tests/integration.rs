@@ -2787,3 +2787,64 @@ async fn routing_rule_attrs_matches_sniffed_http_method() -> Result<()> {
     server_running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sniffing_domains_excluded_keeps_original_route_target() -> Result<()> {
+    init_logging();
+    let echo = echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "srv", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID}], "decryption": "none"},
+            "streamSettings": {"network": "tcp", "security": "none"},
+            "sniffing": {
+                "enabled": true,
+                "destOverride": ["http"],
+                "routeOnly": true,
+                "domainsExcluded": ["domain:localhost"]
+            }
+        }],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "block", "protocol": "blackhole"}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{"domain": ["full:localhost"], "outboundTag": "block"}]
+        }
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server.start().await?;
+    let port = server_running.addrs[0].port();
+
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                "users": [{"id": UUID, "encryption": "none"}]}]}}]
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+
+    // The sniffed Host is `localhost`, which is in domainsExcluded, so the
+    // route target stays the original IP and the `full:localhost` blackhole
+    // rule must not fire.
+    let stream = socks_connect(client_running.addrs[0], echo).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let request = format!(
+        "GET /excluded HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        echo.port()
+    );
+    writer.write_all(request.as_bytes()).await?;
+    let mut got = vec![0u8; request.len()];
+    tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
+        .await
+        .context("excluded-sniff echo timed out")??;
+    anyhow::ensure!(got == request.as_bytes(), "excluded-sniff echo mismatch");
+
+    client_running.shutdown().await;
+    server_running.shutdown().await;
+    Ok(())
+}

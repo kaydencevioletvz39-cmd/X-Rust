@@ -111,6 +111,8 @@ struct Inbound {
     users: Option<Arc<dyn UserStore>>,
     /// Effective sniffing settings for this inbound (Xray `sniffing`).
     sniffing: Option<crate::config::SniffingConfig>,
+    /// Compiled `domainsExcluded` / `ipsExcluded` matchers for sniffing.
+    sniff_exclusions: Option<crate::sniff::SniffExclusions>,
     /// Email of the only configured client, when an inbound has exactly one.
     /// Used as the traffic-counter/access-log identity for protocols whose
     /// `InboundSession` does not report the authenticated user yet (see
@@ -763,9 +765,11 @@ fn decryption_is_none(settings: &Value) -> bool {
 /// `destOverride` protocol names are configuration errors (like Xray), while
 /// `quic` / `fakedns` are accepted as no-ops because this build only sniffs
 /// TCP HTTP/TLS.
-fn validate_sniffing(cfg: Option<&crate::config::SniffingConfig>) -> Result<()> {
+fn validate_sniffing(
+    cfg: Option<&crate::config::SniffingConfig>,
+) -> Result<Option<crate::sniff::SniffExclusions>> {
     let Some(s) = cfg else {
-        return Ok(());
+        return Ok(None);
     };
     if !s.extra.is_empty() {
         let keys: Vec<&str> = s.extra.keys().map(String::as_str).collect();
@@ -780,7 +784,7 @@ fn validate_sniffing(cfg: Option<&crate::config::SniffingConfig>) -> Result<()> 
             _ => bail!("sniffing.destOverride has unknown protocol \"{raw}\""),
         }
     }
-    Ok(())
+    Ok(Some(crate::sniff::compile_exclusions(s)?))
 }
 
 fn parse_fallback_dest(dest: &Value) -> Result<Target> {
@@ -1341,7 +1345,7 @@ fn resolve_outbound_delegation<'a>(
 
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
-    validate_sniffing(cfg.sniffing.as_ref())?;
+    let sniff_exclusions = validate_sniffing(cfg.sniffing.as_ref())?;
     if let Some(s) = &cfg.stream_settings {
         match s.security() {
             "tls" => {
@@ -1504,6 +1508,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         port: cfg.port,
         single_user_email: single_client_email(settings, &kind),
         sniffing: cfg.sniffing.clone(),
+        sniff_exclusions,
         kind,
         stream: cfg.stream_settings.clone(),
         tcp_enabled,
@@ -1861,6 +1866,7 @@ impl Instance {
                         users: None,
                         single_user_email: None,
                         sniffing: None,
+                        sniff_exclusions: None,
                     };
                     if !in_tags.insert(inbound.tag.clone()) {
                         bail!("duplicate inbound tag {}", inbound.tag);
@@ -3233,20 +3239,20 @@ impl Instance {
                     )
                     .await;
                     let result = crate::sniff::sniff(&prefix);
+                    let excluded = |r: &crate::sniff::SniffResult| -> bool {
+                        match inbound.sniff_exclusions.as_ref() {
+                            Some(ex) => ex.is_excluded(r, &target),
+                            None => false,
+                        }
+                    };
                     let route_target = match &result {
-                        Some(r)
-                            if protocols.contains(&r.protocol)
-                                && !crate::sniff::is_excluded(r, &target, cfg) =>
-                        {
+                        Some(r) if protocols.contains(&r.protocol) && !excluded(r) => {
                             crate::sniff::route_target(&target, r, true)
                         }
                         _ => target.clone(),
                     };
                     let dial_target = match &result {
-                        Some(r)
-                            if protocols.contains(&r.protocol)
-                                && !crate::sniff::is_excluded(r, &target, cfg) =>
-                        {
+                        Some(r) if protocols.contains(&r.protocol) && !excluded(r) => {
                             crate::sniff::route_target(&target, r, !cfg.route_only)
                         }
                         _ => target.clone(),

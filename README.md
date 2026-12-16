@@ -76,7 +76,7 @@
 - `network`：`tcp` / `raw` / `udp`
 - `inboundTag`、`outboundTag`
 
-入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据；HTTP 属性 `:method` / `:path` / `:host` 与请求头用于 `attrs` 路由。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
+入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据；HTTP 属性 `:method` / `:path` / `:host` 与请求头用于 `attrs` 路由。`domainsExcluded` / `ipsExcluded` 按 Xray 规则在 `check` 阶段编译并校验：域名支持裸值 / `domain:` / `keyword:`（子串）、`full:`（精确）、`regexp:`、`dotless:`、`geosite:CODE[@attr]`，IP 支持 CIDR / 单 IP / `!` 反转 / `geoip:CODE`；非法或 `ext:` 条目直接报错。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
 
 `geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（`:method` / `:path` / `:host` 与小写 header 名）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
@@ -144,7 +144,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - 入站：`tag`、`listen`、`port`、`protocol`、`settings`、`streamSettings`
 - 出站：`tag`、`protocol`、`settings`、`streamSettings`、`mux`
 
-**出站列表第一项是默认出站**。不支持 `proxySettings`、`sendThrough`、`sockopt`、`dialerProxy`。
+**出站列表第一项是默认出站**。不支持 `proxySettings`、`sockopt`、`dialerProxy`；`sendThrough` 仅在 freedom 出站支持（绑定源 IP，见下表）。
 
 出站 mux（VLESS / VMess / Trojan，与 Xray 的 MuxConfig 同名）：
 
@@ -380,8 +380,8 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **164 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、routeOnly 目标拆分、fallback 预读/SNI 匹配、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
-| `cargo test --test integration` | **38 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
+| `cargo test --lib` | **166 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、routeOnly 目标拆分、sniffing 排除规则编译、fallback 预读/SNI 匹配、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --test integration` | **39 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride 与排除规则、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
 | `cargo fmt --all --check` | 通过 |
