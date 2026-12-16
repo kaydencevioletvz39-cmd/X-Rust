@@ -2349,27 +2349,45 @@ impl Instance {
             }
 
             if inbound.tcp_enabled {
-                let listener = TcpListener::bind((bind_listen.as_str(), bind_port))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "bind TCP inbound \"{}\" on {}:{}",
-                            inbound.tag, bind_listen, bind_port
-                        )
-                    })?;
-                let addr = listener.local_addr()?;
-                local = public_local.unwrap_or(addr);
-                if inbound.udp_enabled {
-                    let udp = UdpSocket::bind((inbound.listen.as_str(), addr.port()))
+                // With `port: 0` the OS picks the TCP port and the UDP socket
+                // must bind the same port number, which another listener (in
+                // tests, a parallel test's UDP socket) may already hold on the
+                // UDP side. Retry with a fresh TCP port instead of failing the
+                // whole inbound.
+                let mut udp_retries = 0u32;
+                let (listener, addr, udp_bound) = loop {
+                    let listener = TcpListener::bind((bind_listen.as_str(), bind_port))
                         .await
                         .with_context(|| {
                             format!(
-                                "bind UDP inbound \"{}\" on {}:{}",
-                                inbound.tag,
-                                inbound.listen,
-                                addr.port()
+                                "bind TCP inbound \"{}\" on {}:{}",
+                                inbound.tag, bind_listen, bind_port
                             )
                         })?;
+                    let addr = listener.local_addr()?;
+                    if !inbound.udp_enabled {
+                        break (listener, addr, None);
+                    }
+                    match UdpSocket::bind((inbound.listen.as_str(), addr.port())).await {
+                        Ok(udp) => break (listener, addr, Some(udp)),
+                        Err(_) if bind_port == 0 && udp_retries < 32 => {
+                            udp_retries += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "bind UDP inbound \"{}\" on {}:{}",
+                                    inbound.tag,
+                                    inbound.listen,
+                                    addr.port()
+                                )
+                            });
+                        }
+                    }
+                };
+                local = public_local.unwrap_or(addr);
+                if let Some(udp) = udp_bound {
                     udp_socket = Some(Arc::new(udp));
                 }
                 tcp_listener = Some(listener);
