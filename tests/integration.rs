@@ -2440,3 +2440,52 @@ async fn vless_fallback_matches_tls_sni() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freedom_domain_strategy_use_ipv4_connects_to_v4_echo() -> Result<()> {
+    init_logging();
+    let echo_addr = echo_server().await?.0;
+    let cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(cfg)?);
+    let running = instance.start().await?;
+    let proxy = running.addrs[0];
+
+    // The SOCKS target is the domain "localhost"; with UseIPv4 the freedom
+    // outbound only dials IPv4 addresses, reaching the 127.0.0.1 echo server.
+    let stream = socks5_connect_to(
+        proxy,
+        &SocksTarget::Domain("localhost".into(), echo_addr.port()),
+    )
+    .await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let payload = b"freedom-use-ipv4-domain-strategy";
+    writer.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    reader.read_exact(&mut got).await?;
+    anyhow::ensure!(got == payload, "freedom echo mismatch");
+
+    // Unknown strategy values fail at configuration time.
+    let bad: Result<Config, _> = serde_json::from_value(json!({
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "Bogus"}}],
+    }));
+    let err = match bad {
+        Ok(c) => match Instance::from_config(c) {
+            Ok(_) => anyhow::bail!("Bogus domainStrategy must be rejected"),
+            Err(e) => e,
+        },
+        Err(e) => anyhow::anyhow!(e),
+    };
+    let text = format!("{err:#}");
+    anyhow::ensure!(
+        text.contains("domainStrategy") || text.contains("Bogus"),
+        "{text}"
+    );
+
+    running.shutdown().await;
+    Ok(())
+}

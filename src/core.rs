@@ -1,4 +1,4 @@
-use crate::accesslog::{AccessRecord, Logs};
+﻿use crate::accesslog::{AccessRecord, Logs};
 use crate::address::{encode_target_socks, parse_target_socks, Address, Target};
 use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
@@ -119,7 +119,9 @@ struct Inbound {
 }
 
 enum OutboundKind {
-    Freedom,
+    Freedom {
+        domain_strategy: FreedomResolve,
+    },
     Blackhole,
     Vless {
         server: Target,
@@ -150,6 +152,70 @@ enum OutboundKind {
         server: Target,
         credentials: Option<(String, String)>,
     },
+}
+
+/// Xray freedom outbound `domainStrategy` (system resolver only: Force*
+/// behaves like Use* because there is no built-in DNS component).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreedomResolve {
+    Default,
+    V4Only,
+    V6Only,
+    PreferV4,
+    PreferV6,
+}
+
+impl FreedomResolve {
+    fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        Ok(match s.as_str() {
+            "" | "asis" | "useip" | "forceip" => Self::Default,
+            "useipv4" | "forceipv4" => Self::V4Only,
+            "useipv6" | "forceipv6" => Self::V6Only,
+            "useipv4v6" | "forceipv4v6" => Self::PreferV4,
+            "useipv6v4" | "forceipv6v4" => Self::PreferV6,
+            _ => bail!(
+                "unsupported freedom domainStrategy \"{raw}\" (supported: AsIs, UseIP, UseIPv4, UseIPv6, UseIPv4v6, UseIPv6v4, ForceIP, ForceIPv4, ForceIPv6, ForceIPv4v6, ForceIPv6v4)"
+            ),
+        })
+    }
+}
+
+/// Resolves a target to candidate addresses ordered by the freedom
+/// `domainStrategy`. IP targets are returned as-is.
+async fn resolve_freedom(target: &Target, strategy: FreedomResolve) -> Result<Vec<SocketAddr>> {
+    if let Some(ip) = target.address.ip() {
+        return Ok(vec![SocketAddr::new(ip, target.port)]);
+    }
+    let domain = target.address.domain().unwrap_or_default();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, target.port))
+        .await
+        .with_context(|| format!("DNS lookup failed for {domain}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("DNS lookup returned no address for {domain}");
+    }
+    let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+    let v6: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv6()).collect();
+    let ordered = match strategy {
+        FreedomResolve::Default => addrs,
+        FreedomResolve::V4Only => v4,
+        FreedomResolve::V6Only => v6,
+        FreedomResolve::PreferV4 => {
+            let mut list = v4;
+            list.extend(v6);
+            list
+        }
+        FreedomResolve::PreferV6 => {
+            let mut list = v6;
+            list.extend(v4);
+            list
+        }
+    };
+    if ordered.is_empty() {
+        bail!("no address for {domain} matches the configured domainStrategy");
+    }
+    Ok(ordered)
 }
 
 struct Outbound {
@@ -1197,7 +1263,9 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             if json_str(settings, "redirect").is_some() {
                 bail!("freedom redirect is not supported by this build");
             }
-            OutboundKind::Freedom
+            let domain_strategy =
+                FreedomResolve::parse(json_str(settings, "domainStrategy").unwrap_or(""))?;
+            OutboundKind::Freedom { domain_strategy }
         }
         "blackhole" => OutboundKind::Blackhole,
         "vless" => {
@@ -1738,13 +1806,22 @@ impl Instance {
         }
         let stream_cfg = outbound.stream.as_ref();
         match &outbound.kind {
-            OutboundKind::Freedom => {
-                let addr = target.resolve().await?;
-                let tcp = TcpStream::connect(addr)
-                    .await
-                    .with_context(|| format!("direct connect to {target} failed"))?;
-                let _ = tcp.set_nodelay(true);
-                Ok(boxed(tcp))
+            OutboundKind::Freedom { domain_strategy } => {
+                let addrs = resolve_freedom(target, *domain_strategy).await?;
+                let mut last_err: Option<std::io::Error> = None;
+                for addr in addrs {
+                    match TcpStream::connect(addr).await {
+                        Ok(tcp) => {
+                            let _ = tcp.set_nodelay(true);
+                            return Ok(boxed(tcp));
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let detail = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no address".to_owned());
+                Err(anyhow!("direct connect to {target} failed: {detail}"))
             }
             OutboundKind::Blackhole => bail!("connection blocked by blackhole outbound \"{tag}\""),
             OutboundKind::Vless {
@@ -1830,8 +1907,9 @@ impl Instance {
         }
         let stream_cfg = outbound.stream.as_ref();
         match &outbound.kind {
-            OutboundKind::Freedom => {
-                let addr = target.resolve().await?;
+            OutboundKind::Freedom { domain_strategy } => {
+                let addrs = resolve_freedom(target, *domain_strategy).await?;
+                let addr = addrs[0];
                 let bind = if addr.is_ipv4() {
                     "0.0.0.0:0"
                 } else {
@@ -3510,5 +3588,35 @@ mod tests {
         assert_eq!(pick(None, None), 1);
         let only_named = vec![fb("example.com", "", "", 2)];
         assert!(pick_vless_fallback(&only_named, prefix, Some("other.com"), None).is_none());
+    }
+
+    #[test]
+    fn freedom_domain_strategy_names_parse() {
+        assert_eq!(FreedomResolve::parse("").unwrap(), FreedomResolve::Default);
+        assert_eq!(
+            FreedomResolve::parse("AsIs").unwrap(),
+            FreedomResolve::Default
+        );
+        assert_eq!(
+            FreedomResolve::parse("UseIP").unwrap(),
+            FreedomResolve::Default
+        );
+        assert_eq!(
+            FreedomResolve::parse("UseIPv4").unwrap(),
+            FreedomResolve::V4Only
+        );
+        assert_eq!(
+            FreedomResolve::parse("ForceIPv6").unwrap(),
+            FreedomResolve::V6Only
+        );
+        assert_eq!(
+            FreedomResolve::parse("useipv4v6").unwrap(),
+            FreedomResolve::PreferV4
+        );
+        assert_eq!(
+            FreedomResolve::parse("ForceIPv6v4").unwrap(),
+            FreedomResolve::PreferV6
+        );
+        assert!(FreedomResolve::parse("Bogus").is_err());
     }
 }
