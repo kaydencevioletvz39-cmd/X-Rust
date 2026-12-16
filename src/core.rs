@@ -1098,9 +1098,14 @@ impl Instance {
         self.outbounds.iter().map(|o| o.tag.as_str()).collect()
     }
 
-    pub(crate) async fn select_outbound_async(&self, target: &Target, inbound_tag: &str) -> String {
+    pub(crate) async fn select_outbound_async(
+        &self,
+        target: &Target,
+        inbound_tag: &str,
+        ctx: &crate::router::RouteContext,
+    ) -> String {
         self.router
-            .select_async(target, inbound_tag)
+            .select_async_with(target, inbound_tag, ctx)
             .await
             .to_owned()
     }
@@ -1672,7 +1677,11 @@ impl Instance {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                         let out_tag = self
                             .router
-                            .select_async(&target, &inbound.tag)
+                            .select_async_with(
+                                &target,
+                                &inbound.tag,
+                                &crate::router::RouteContext { source: Some(peer) },
+                            )
                             .await
                             .to_owned();
                         let reporter = self.traffic_reporter(&inbound.tag, &out_tag, None);
@@ -2007,7 +2016,11 @@ impl Instance {
                 let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                 let out_tag = self
                     .router
-                    .select_async(&target, &inbound.tag)
+                    .select_async_with(
+                        &target,
+                        &inbound.tag,
+                        &crate::router::RouteContext::default(),
+                    )
                     .await
                     .to_owned();
                 let reporter = self.traffic_reporter(&inbound.tag, &out_tag, email.clone());
@@ -2259,7 +2272,11 @@ impl Instance {
         }
         let out_tag = self
             .router
-            .select_async(&target, &inbound.tag)
+            .select_async_with(
+                &target,
+                &inbound.tag,
+                &crate::router::RouteContext { source: peer },
+            )
             .await
             .to_owned();
         tracing::debug!(
@@ -2461,7 +2478,11 @@ impl Instance {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                         let out_tag = self
                             .router
-                            .select_async(&decoded.target, &inbound.tag)
+                            .select_async_with(
+                                &decoded.target,
+                                &inbound.tag,
+                                &crate::router::RouteContext { source: Some(peer) },
+                            )
                             .await
                             .to_owned();
                         self.log_accept(

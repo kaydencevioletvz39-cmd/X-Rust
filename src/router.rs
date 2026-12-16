@@ -4,7 +4,7 @@ use crate::geodata::{GeoData, GeoIpEntry, GeoSite, SiteDomain, SiteType};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::Value;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -298,11 +298,21 @@ struct CompiledRule {
     domain_field: bool,
     ips: Vec<IpMatcher>,
     ip_field: bool,
+    sources: Vec<IpMatcher>,
+    source_field: bool,
     ports: Vec<(u16, u16)>,
     port_field: bool,
     network: String,
     inbound_tags: Vec<String>,
     outbound: Option<String>,
+}
+
+/// Contextual information used by routing rules that are not properties of
+/// the target (currently the inbound connection's source address).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RouteContext {
+    /// Source/peer address of the inbound connection, when known.
+    pub source: Option<SocketAddr>,
 }
 
 fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
@@ -355,26 +365,46 @@ fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
 
 impl CompiledRule {
     fn compile(rule: RoutingRule, compiler: &mut RuleCompiler<'_>) -> Result<Self> {
-        let unsupported: Vec<&str> = rule
-            .extra
+        // `source` / `sourceIP` are Xray's source-IP matchers (peer address).
+        // `protocol` requires content sniffing, which this build does not
+        // perform; keep rejecting it explicitly.
+        let mut extra = rule.extra;
+        let source_raw = extra.remove("source").or_else(|| extra.remove("sourceIP"));
+        let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
             .map(String::as_str)
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, port, network, inboundTag, outboundTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, port, network, inboundTag, outboundTag)",
                 unsupported.join(", ")
             );
+        }
+        let source_field = source_raw.is_some();
+        let mut sources = Vec::new();
+        if let Some(raw) = source_raw {
+            match &raw {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            sources.extend(compiler.ip_matchers(s)?);
+                        }
+                    }
+                }
+                Value::String(s) => sources.extend(compiler.ip_matchers(s)?),
+                _ => bail!("source must be a string or array of IP/CIDR/geoip rules"),
+            }
         }
         if rule.domain.is_empty()
             && rule.ip.is_empty()
             && rule.port.is_none()
             && rule.network.is_empty()
             && rule.inbound_tag.is_empty()
+            && !source_field
         {
             bail!(
-                "routing rule has no supported condition (domain, ip, port, network or inboundTag); \
+                "routing rule has no supported condition (domain, ip, source, port, network or inboundTag); \
                  a rule without conditions would match all traffic"
             );
         }
@@ -398,6 +428,8 @@ impl CompiledRule {
             domain_field,
             ips,
             ip_field,
+            sources,
+            source_field,
             ports,
             port_field,
             network: rule.network.to_ascii_lowercase(),
@@ -412,11 +444,31 @@ impl CompiledRule {
     /// `IPIfNonMatch` / `IPOnDemand`); it is empty in AsIs mode, so IP
     /// conditions never match a domain target there (Xray's IP matcher also
     /// returns false when it has no IPs to test).
-    fn matches(&self, target: &Target, inbound_tag: &str, resolved: &[IpAddr]) -> bool {
+    fn matches(
+        &self,
+        target: &Target,
+        inbound_tag: &str,
+        resolved: &[IpAddr],
+        ctx: &RouteContext,
+    ) -> bool {
         if !self.inbound_tags.is_empty() && !self.inbound_tags.iter().any(|t| t == inbound_tag) {
             return false;
         }
-        if !self.network.is_empty() && self.network != "tcp" && self.network != "raw" {
+        if self.source_field {
+            // Xray's source matcher uses the connection's source IP; without
+            // that context the condition never matches (never a catch-all).
+            let Some(ip) = ctx.source.map(|s| s.ip()) else {
+                return false;
+            };
+            if !self.sources.iter().any(|m| m.matches(ip)) {
+                return false;
+            }
+        }
+        if !self.network.is_empty()
+            && self.network != "tcp"
+            && self.network != "raw"
+            && self.network != "udp"
+        {
             return false;
         }
         if self.domain_field {
@@ -522,7 +574,7 @@ impl Router {
     /// Synchronous selection with AsIs semantics: the target is evaluated as
     /// given (a domain target never satisfies an IP condition).
     pub fn select<'a>(&'a self, target: &Target, inbound_tag: &str) -> &'a str {
-        self.pick(target, inbound_tag, &[])
+        self.pick(target, inbound_tag, &[], &RouteContext::default())
             .unwrap_or(&self.default_outbound)
     }
 
@@ -531,9 +583,10 @@ impl Router {
         target: &Target,
         inbound_tag: &str,
         resolved: &[IpAddr],
+        ctx: &RouteContext,
     ) -> Option<&'a str> {
         for rule in &self.rules {
-            if rule.matches(target, inbound_tag, resolved) {
+            if rule.matches(target, inbound_tag, resolved, ctx) {
                 if let Some(tag) = &rule.outbound {
                     return Some(tag);
                 }
@@ -553,16 +606,30 @@ impl Router {
     ///
     /// Resolution failures are treated as "no IPs" and never fail the lookup.
     pub async fn select_async<'a>(&'a self, target: &Target, inbound_tag: &str) -> &'a str {
+        self.select_async_with(target, inbound_tag, &RouteContext::default())
+            .await
+    }
+
+    /// Like [`Router::select_async`], but with connection-level context for
+    /// source-IP routing rules.
+    pub async fn select_async_with<'a>(
+        &'a self,
+        target: &Target,
+        inbound_tag: &str,
+        ctx: &RouteContext,
+    ) -> &'a str {
         match self.strategy {
-            Strategy::AsIs => self.select(target, inbound_tag),
+            Strategy::AsIs => self
+                .pick(target, inbound_tag, &[], ctx)
+                .unwrap_or(&self.default_outbound),
             Strategy::IpIfNonMatch => {
-                if let Some(tag) = self.pick(target, inbound_tag, &[]) {
+                if let Some(tag) = self.pick(target, inbound_tag, &[], ctx) {
                     return tag;
                 }
                 if target.address.domain().is_some() {
                     let ips = resolve_ips(target).await;
                     if !ips.is_empty() {
-                        if let Some(tag) = self.pick(target, inbound_tag, &ips) {
+                        if let Some(tag) = self.pick(target, inbound_tag, &ips, ctx) {
                             return tag;
                         }
                     }
@@ -581,7 +648,7 @@ impl Router {
                     } else {
                         &[]
                     };
-                    if rule.matches(target, inbound_tag, ips) {
+                    if rule.matches(target, inbound_tag, ips, ctx) {
                         if let Some(tag) = &rule.outbound {
                             return tag;
                         }
@@ -716,15 +783,6 @@ mod tests {
 
     #[test]
     fn unsupported_rule_fields_and_conditionless_rules_are_rejected() {
-        // `source` is not supported; it must not turn the rule into a catch-all.
-        let mut rule = domain_rule(&["domain:example.com"], "direct");
-        rule.extra
-            .insert("source".into(), json!(["192.168.0.0/16"]));
-        let err = Router::new(&routing("AsIs", vec![rule]), "proxy".into())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unsupported field"), "{err}");
-
         // A rule with only an outbound tag would match everything.
         let empty = RoutingRule {
             outbound_tag: Some("direct".into()),
@@ -747,6 +805,46 @@ mod tests {
         let plus = DomainMatcher::parse("dotless:a+b").unwrap();
         assert!(plus.matches("xa+by"));
         assert!(!plus.matches("aab"));
+    }
+
+    #[tokio::test]
+    async fn source_ip_rules_match_the_peer_address() {
+        let mut rule = domain_rule(&[], "lan");
+        rule.extra
+            .insert("source".into(), json!(["192.168.0.0/16"]));
+        let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
+        let ctx = RouteContext {
+            source: Some("192.168.1.5:1234".parse().unwrap()),
+        };
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx)
+                .await,
+            "lan"
+        );
+        let other = RouteContext {
+            source: Some("10.0.0.1:1234".parse().unwrap()),
+        };
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &other)
+                .await,
+            "proxy"
+        );
+        // No source context never matches a source-only rule (no catch-all).
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &RouteContext::default())
+                .await,
+            "proxy"
+        );
+    }
+
+    #[test]
+    fn protocol_rules_are_still_rejected_without_sniffing() {
+        let mut rule = domain_rule(&["domain:example.com"], "block");
+        rule.extra.insert("protocol".into(), json!(["tls"]));
+        let err = Router::new(&routing("AsIs", vec![rule]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("protocol"), "{err}");
     }
 
     #[test]
