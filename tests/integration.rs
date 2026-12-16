@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use x_rust::{Config, Instance};
 
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -60,6 +60,217 @@ async fn echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
         }
     });
     Ok((addr, task))
+}
+
+async fn udp_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    Ok((addr, task))
+}
+
+async fn socks_udp_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> Result<()> {
+    let mut control = TcpStream::connect(proxy)
+        .await
+        .context("connect local SOCKS for UDP")?;
+    control.write_all(&[5, 1, 0]).await?;
+    let mut greet = [0u8; 2];
+    control.read_exact(&mut greet).await?;
+    anyhow::ensure!(greet == [5, 0], "SOCKS greeting rejected: {greet:?}");
+    control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut head = [0u8; 4];
+    control.read_exact(&mut head).await?;
+    anyhow::ensure!(
+        head[0] == 5 && head[1] == 0,
+        "UDP ASSOCIATE failed: {head:?}"
+    );
+    let relay_ip = match head[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            control.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip)
+        }
+        other => anyhow::bail!("unexpected SOCKS BND address type {other}"),
+    };
+    let mut port = [0u8; 2];
+    control.read_exact(&mut port).await?;
+    let relay = SocketAddr::new(
+        if relay_ip.is_unspecified() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            relay_ip.into()
+        },
+        u16::from_be_bytes(port),
+    );
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let target_ip = match target.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets(),
+        std::net::IpAddr::V6(_) => anyhow::bail!("test target must be IPv4"),
+    };
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&target_ip);
+    packet.extend_from_slice(&target.port().to_be_bytes());
+    let header_len = packet.len();
+    packet.extend_from_slice(payload);
+    socket.send_to(&packet, relay).await?;
+    let mut buf = [0u8; 65535];
+    let n = socket.recv(&mut buf).await?;
+    anyhow::ensure!(
+        n >= header_len && buf[..header_len] == packet[..header_len],
+        "SOCKS5 UDP reply header mismatch"
+    );
+    anyhow::ensure!(
+        &buf[header_len..n] == payload,
+        "SOCKS5 UDP payload mismatch"
+    );
+    drop(control);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadowsocks_legacy_stream_ciphers_tcp_and_udp() -> Result<()> {
+    let methods = [
+        ("aes-128-cfb", "legacy-password"),
+        ("aes-192-cfb", "legacy-password"),
+        ("aes-256-cfb", "legacy-password"),
+        ("aes-128-ctr", "legacy-password"),
+        ("aes-192-ctr", "legacy-password"),
+        ("aes-256-ctr", "legacy-password"),
+        ("chacha20-ietf", "legacy-password"),
+        ("xchacha20", "legacy-password"),
+        ("none", "ignored-password"),
+    ];
+    for (method, password) in methods {
+        let server = json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": method, "password": password},
+            "streamSettings": {"network": "tcp"}
+        });
+        let password = password.to_owned();
+        let client = |p: u16| {
+            json!({
+                "tag": "proxy", "protocol": "shadowsocks",
+                "settings": {"servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]},
+                "streamSettings": {"network": "tcp"}
+            })
+        };
+        run_case(&format!("legacy-tcp-{method}"), server.clone(), client).await?;
+        let udp_client = |p: u16| {
+            json!({
+                "tag": "proxy", "protocol": "shadowsocks",
+                "settings": {"servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]}
+            })
+        };
+        run_udp_case(&format!("legacy-udp-{method}"), server, udp_client).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadowsocks_aead_and_2022_udp() -> Result<()> {
+    let methods = [
+        ("aes-128-gcm", "ss-password-42"),
+        ("aes-256-gcm", "ss-password-42"),
+        ("chacha20-ietf-poly1305", "ss-password-42"),
+        ("xchacha20-ietf-poly1305", "ss-password-42"),
+        ("2022-blake3-aes-128-gcm", "AAECAwQFBgcICQoLDA0ODw=="),
+        (
+            "2022-blake3-aes-256-gcm",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+        (
+            "2022-blake3-chacha20-poly1305",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ];
+    for (method, password) in methods {
+        let server = json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": method, "password": password}
+        });
+        let password = password.to_owned();
+        let client = |p: u16| {
+            json!({
+                "tag": "proxy", "protocol": "shadowsocks",
+                "settings": {"servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]}
+            })
+        };
+        run_udp_case(&format!("ss-udp-{method}"), server, client).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadowsocks_multi_user_tcp_and_udp() -> Result<()> {
+    let server_2022 = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "AAECAwQFBgcICQoLDA0ODw==",
+            "clients": [
+                {"password": "EBESExQVFhcYGRobHB0eHw==", "email": "u1"},
+                {"password": "ICEiIyQlJicoKSorLC0uLw==", "email": "u2"}
+            ]
+        }
+    });
+    run_case("ss2022-multi-tcp", server_2022.clone(), |p| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==:ICEiIyQlJicoKSorLC0uLw=="}]}
+        })
+    })
+    .await?;
+    run_udp_case("ss2022-multi-udp", server_2022, |p| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==:ICEiIyQlJicoKSorLC0uLw=="}]}
+        })
+    })
+    .await?;
+
+    let classic_users = [
+        ("aes-128-gcm", "classic-user-1"),
+        ("aes-256-gcm", "classic-user-2"),
+        ("chacha20-ietf-poly1305", "classic-user-3"),
+        ("xchacha20-ietf-poly1305", "classic-user-4"),
+    ];
+    let clients: Vec<Value> = classic_users
+        .iter()
+        .map(|(m, p)| json!({"method": m, "password": p}))
+        .collect();
+    let server_classic = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {"clients": clients}
+    });
+    run_case("ss-classic-multi-tcp", server_classic.clone(), |p| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "xchacha20-ietf-poly1305", "password": "classic-user-4"}]}
+        })
+    })
+    .await?;
+    run_udp_case("ss-classic-multi-udp", server_classic, |p| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "chacha20-ietf-poly1305", "password": "classic-user-3"}]}
+        })
+    })
+    .await?;
+    Ok(())
 }
 
 async fn socks_connect(proxy: SocketAddr, target: SocketAddr) -> Result<TcpStream> {
@@ -142,6 +353,51 @@ async fn run_case(
     .await
     .map_err(|_| anyhow::anyhow!("{name} timed out"))?
     .with_context(|| format!("case {name}"))?;
+    let _ = result;
+
+    client_running.shutdown().await;
+    server_running.shutdown().await;
+    Ok(())
+}
+
+async fn run_udp_case(
+    name: &str,
+    server_inbound: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+) -> Result<()> {
+    init_logging();
+    let echo_addr = udp_echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [server_inbound],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server
+        .start()
+        .await
+        .with_context(|| format!("start UDP server for {name}"))?;
+    let server_port = server_running.addrs[0].port();
+
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(server_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client
+        .start()
+        .await
+        .with_context(|| format!("start UDP client for {name}"))?;
+    let proxy_addr = client_running.addrs[0];
+    let payload: Vec<u8> = (0..137u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        socks_udp_echo(proxy_addr, echo_addr, &payload),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{name} timed out"))?
+    .with_context(|| format!("UDP case {name}"))?;
     let _ = result;
 
     client_running.shutdown().await;

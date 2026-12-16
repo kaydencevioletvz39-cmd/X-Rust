@@ -6,7 +6,7 @@
 
 项目路线图见 [docs/ROADMAP.md](docs/ROADMAP.md)；协议兼容性和缺口以本 README 为准。
 
-> **状态：v0.1，能用但不是 Xray 的功能超集。** 核心代理协议、Shadowsocks 2022（TCP）、VLESS 直连 UDP 与常用传输已经和真实 Xray-core v26.11.9 双向互通；XTLS Vision、REALITY、XHTTP、mKCP、QUIC、Hysteria2、WireGuard、TUN、Mux/XUDP、其它代理协议的 UDP 等尚未实现，详见[未实现清单](#未实现清单)。把当前版本称为“支持 Xray 所有协议”是不准确的。
+> **状态：v0.1，能用但不是 Xray 的功能超集。** 核心代理协议、Shadowsocks（AEAD-2017、2022、legacy stream / none，TCP 与 UDP、单用户与多用户）、VLESS 直连 UDP 与常用传输已经和真实 Xray-core v26.11.9 双向互通；XTLS Vision、REALITY、XHTTP、mKCP、QUIC、Hysteria2、WireGuard、TUN、Mux/XUDP、其它代理协议的 UDP 等尚未实现，详见[未实现清单](#未实现清单)。把当前版本称为“支持 Xray 所有协议”是不准确的。
 
 ## 已验证的能力
 
@@ -17,7 +17,7 @@
 | VLESS（明文 `encryption: none`、`flow` 为空） | ✅ | ✅ | TCP、TLS、WS、WS+TLS、gRPC，以及直连 UDP（TCP 与 WS+TLS），双向通过 |
 | VMess（AEAD，`auto` / `aes-128-gcm` / `chacha20-poly1305`） | ✅ | ✅ | TCP、WS、gRPC，双向通过 |
 | Trojan（密码认证） | ✅ | ✅ | TLS、WS+TLS，双向通过 |
-| Shadowsocks（AEAD-2017 四种；2022：`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`） | ✅ | ✅ | AEAD-2017 四种 + 2022 三种，TCP 双向通过 |
+| Shadowsocks（AEAD-2017 四种、2022 三种、legacy stream 八种、`none`；TCP + UDP；单用户 + 多用户） | ✅ | ✅ | AEAD-2017 与 2022：TCP/UDP、单/多用户、PSK 列表，均双向通过；legacy stream 与 `none` 由本地 TCP/UDP 测试覆盖（Xray v26 配置层已不接受这些方法） |
 | SOCKS5 / SOCKS4 / SOCKS4a | ✅ | ✅（SOCKS5） | CONNECT 双向通过；SOCKS5 `UDP ASSOCIATE` 出站支持 freedom / VLESS |
 | HTTP 代理（CONNECT + 明文 HTTP 转发，可选 Basic 认证） | ✅ | ✅（CONNECT） | 双向通过 |
 | freedom / blackhole 出站 | — | ✅ | 本机集成测试 |
@@ -44,15 +44,15 @@
 - **VLESS**：`xtls-rprx-vision`、VLESS Encryption（ML-KEM-768/X25519）、`flow`、Mux/XUDP、reverse。直连 UDP（命令 2 + 2 字节长度分帧）已支持，但 Xray 默认会把 UDP 包进 Mux.Cool/XUDP，这部分未实现。
 - **VMess**：legacy（MD5 认证 / alterId）模式、UDP、Mux、`none` 加密。
 - **Trojan**：UDP、flow 扩展。
-- **Shadowsocks**：2022 的 UDP、多用户/PSK 列表、legacy stream cipher、`none`。2022 的 TCP 三种方法已支持。
+- **Shadowsocks**：2022 多跳中继服务端（`clients[].address` 的 relay 模式）以及外部 SIP003 插件未实现。AEAD-2017、2022、legacy stream、`none`、TCP/UDP、经典多用户与 2022 多用户/PSK 列表均已实现。
 - **传输**：XHTTP（stream-one/stream-up/packet-up）、mKCP、QUIC、DomainSocket、Hysteria2、最终的 `finalmask`。
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
-- **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE、freedom UDP、VLESS 直连 UDP；VMess、Trojan、Shadowsocks 的 UDP 出站/入站，以及 HTTP 代理的 UDP 尚未实现。
+- **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE、freedom UDP、VLESS 直连 UDP、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户）；VMess、Trojan 的 UDP，以及 HTTP 代理的 UDP 尚未实现。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door、HTTP 透明代理。
 - **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、统计/API、反向代理、Mux/XUDP。
 - **路由**：geosite/geoip 数据文件、regexp、IPIfNonMatch 解析匹配、嗅探（sniffing）、fake DNS。
 
-后续优先级建议：Trojan/VMess/Shadowsocks UDP、XHTTP、Mux.Cool/XUDP、REALITY（客户端/服务端）、TUN。REALITY 与 Vision 建议单独设计，不宜在现有流抽象上打补丁。
+后续优先级建议：Trojan/VMess UDP、XHTTP、Mux.Cool/XUDP、REALITY（客户端/服务端）、TUN。REALITY 与 Vision 建议单独设计，不宜在现有流抽象上打补丁。
 
 ## 快速开始
 
@@ -111,8 +111,25 @@ cargo build --release
 {"method": "aes-256-gcm", "password": "..."}
 {"servers": [{"address": "proxy.example.com", "port": 8388,
               "method": "aes-256-gcm", "password": "..."}]}
+// 入站 settings.network 控制监听：缺省同时开启 TCP/UDP，可写 "tcp"、"udp"、"tcp,udp"
+{"method": "aes-256-gcm", "password": "...", "network": "tcp,udp"}
+// 经典多用户入站（每个 client 自带 method/password；仅 AEAD-2017 支持多用户）
+{"clients": [{"method": "aes-128-gcm", "password": "user-1"},
+             {"method": "chacha20-ietf-poly1305", "password": "user-2"}],
+ "network": "tcp,udp"}
 // Shadowsocks 2022：password 是 16/32 字节 PSK 的标准 Base64
 {"method": "2022-blake3-aes-256-gcm", "password": "<44 字符 Base64 PSK>"}
+// 2022 多用户入站：顶层 password 是服务器 master PSK，每个 client.password 是用户 PSK
+{"method": "2022-blake3-aes-256-gcm", "password": "<master PSK>",
+ "clients": [{"password": "<user PSK>", "email": "alice@example.com"}],
+ "network": "tcp,udp"}
+// 2022 客户端连接多用户服务器：password 为 "<master PSK>:<user PSK>"
+{"servers": [{"address": "proxy.example.com", "port": 8388,
+              "method": "2022-blake3-aes-256-gcm",
+              "password": "<master PSK>:<user PSK>"}]}
+// 旧式流密码与 none（仅单用户；Xray v26 已不接受这些 method，仅用于兼容旧客户端）
+// aes-128-cfb aes-192-cfb aes-256-cfb aes-128-ctr aes-192-ctr aes-256-ctr
+// chacha20-ietf xchacha20 none
 
 // SOCKS / HTTP 入站：settings.accounts = [{"user":"u","pass":"p"}]
 // SOCKS / HTTP 出站：settings.servers[0] = {"address":"...","port":1080,
@@ -162,15 +179,16 @@ python tests\xray_interop.py
 2026-12-16 的实测结果：
 
 - `cargo test --lib`：4 个测试通过（路由规则、VMess KDF/AuthID 对照 Go 固定向量、VMess 记录层解码对照 Go 固定向量）。
-- `cargo test --test integration`：3 个测试函数内的 20 个端到端用例通过（VLESS TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC，VMess AES/ChaCha 的 TCP/WS+TLS/gRPC，Trojan TLS/WS+TLS，Shadowsocks AEAD-2017 四种与 2022 三种，每例 120000 字节回显）。
-- `tests/xray_interop.py`：**21 个场景 × 2 个方向 = 42 次通过**（Xray 服务端 ← X-Rust 客户端，以及 X-Rust 服务端 → Xray 客户端）。覆盖：
+- `cargo test --test integration`：6 个测试函数内的 49 个端到端用例通过（VLESS TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC，VMess AES/ChaCha 的 TCP/WS+TLS/gRPC，Trojan TLS/WS+TLS，Shadowsocks AEAD-2017 与 2022 的 TCP/UDP，legacy stream 八种与 `none` 的 TCP/UDP，经典 AEAD 多用户与 2022 多用户 TCP/UDP；TCP 每例 120000 字节回显，UDP 逐字节校验数据报）。
+- `tests/xray_interop.py`：**34 个场景 × 2 个方向 = 68 次通过**（Xray 服务端 ← X-Rust 客户端，以及 X-Rust 服务端 → Xray 客户端）。覆盖：
   - VLESS：TCP、WS、TLS、WS+TLS、gRPC；直连 UDP over TCP、直连 UDP over WS+TLS；
   - VMess：TCP（AES）、WS（ChaCha20-Poly1305）、gRPC（ChaCha20-Poly1305）；
   - Trojan：TLS、WS+TLS；
   - SOCKS5、HTTP 代理；
-  - Shadowsocks：`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`xchacha20-ietf-poly1305`，以及 2022 的 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。
+  - Shadowsocks：AEAD-2017 四种与 2022 三种的 TCP/UDP；2022 多用户（master PSK + user PSK，AES-128/256，TCP/UDP）；经典 AEAD 多用户（TCP/UDP）。
 - 传输测试每次传输 90000 字节随机化负载并逐字节比对。Xray 侧使用 `freedom` 的 `finalRules: allow` 以允许回环目标；TLS 使用自签 ECDSA 证书，Xray 客户端用 `pinnedPeerCertSha256` 固定该证书。
-- UDP 用例经 SOCKS5 `UDP ASSOCIATE` 发送两条数据报并由 UDP 回显服务器逐字节校验。脚本给 Xray 进程设置 `XRAY_CONE_DISABLED=true`，让它发送 VLESS 直连 UDP；Xray 默认的 Mux.Cool/XUDP 模式不在覆盖范围内。Xray 客户端同时开启 SOCKS `udp: true`。
+- UDP 用例经 SOCKS5 `UDP ASSOCIATE` 发送两条数据报并由 UDP 回显服务器逐字节校验。Xray 的 Shadowsocks 入站默认只开 TCP，脚本在服务端 `settings.network` 中写入 `"tcp,udp"`。脚本给 Xray 进程设置 `XRAY_CONE_DISABLED=true`，让 VLESS 用例发送直连 UDP；Xray 默认的 Mux.Cool/XUDP 模式不在覆盖范围内。Xray 客户端同时开启 SOCKS `udp: true`。
+- Xray v26.11.9 的配置解析器只接受 AEAD-2017 与 Shadowsocks 2022；legacy stream cipher 与 `none` 由本地集成测试验证，不能与 v26.11.9 做配置级互通。
 
 `tests/xray_interop.py` 不会在 `cargo test` 中自动运行，它需要外部 Xray 二进制。
 
@@ -188,7 +206,7 @@ src/
 │   ├── vless.rs       VLESS 请求/响应（响应头在首次读取时剥离）
 │   ├── vmess.rs       VMess AEAD：KDF、AuthID、ChaCha key 派生、记录层、响应头延迟剥离
 │   ├── trojan.rs      Trojan SHA-224 密码与请求头
-│   ├── shadowsocks.rs Shadowsocks AEAD-2017 + 2022（三套加密、新握手头、BLAKE3 子密钥）
+│   ├── shadowsocks.rs Shadowsocks 全家桶：AEAD-2017、2022（TCP/UDP、多用户、PSK）、legacy stream、none
 │   ├── socks.rs       SOCKS5 / SOCKS4 / SOCKS4a 入站与 SOCKS5 出站
 │   └── http.rs        HTTP CONNECT / 明文转发入站与 HTTP CONNECT 出站
 └── transport/
@@ -206,11 +224,12 @@ src/
 3. **VMess AEAD 不做整段缓冲**：记录层在 `AsyncRead`/`AsyncWrite` 上流式处理，支持逐块补齐、认证长度、SHAKE128 长度掩码、全局填充和零长度结束记录。
 4. **TLS/WS 等包装流的半关闭语义**：WebSocket 的 Close 是双向拆除，所以 `WsByteStream::poll_shutdown` 只 flush、不发 Close，避免单方向 EOF 提前终止反向数据。HTTPUpgrade 和原始 TCP 则保留真实的半关闭。
 5. **gRPC 不等待响应头**：客户端先启动上传泵，再异步等待 HTTP/2 响应头；下载泵显式调用 `RecvStream::flow_control().release_capacity`，否则 64 KiB 窗口用尽后会死锁。发送侧只在 h2 已授予的容量内读取下一块，避免积压。
+6. **Shadowsocks UDP 带用户上下文**：服务端一次解密得到目标、负载和回复编码器（经典方法为 method/key，2022 为客户端会话 + 用户 PSK 的服务器会话），按（对端、目标、会话/用户）维护流；回复走同一编码器，从而支持经典多用户、2022 多用户以及 legacy cipher 的 UDP。
 
 ## 已知限制与注意
 
-- UDP 目前只打通了 SOCKS5 `UDP ASSOCIATE`、freedom 和 VLESS 直连 UDP；VMess/Trojan/Shadowsocks 的 UDP、Mux.Cool/XUDP、SOCKS4/HTTP 的 UDP 未实现或会被拒绝。
-- Shadowsocks 入站每个监听端口只使用一份 `method/password`；2022 不支持冒号分隔的多 PSK、没有多用户尝试能力；2022 的盐值防重放缓存在进程内保留 60 秒。
+- UDP 目前打通了 SOCKS5 `UDP ASSOCIATE`、freedom、VLESS 直连 UDP 与 Shadowsocks 全部已实现方法；VMess/Trojan 的 UDP、Mux.Cool/XUDP、SOCKS4/HTTP 的 UDP 未实现或会被拒绝。
+- Shadowsocks：经典多用户仅支持 AEAD-2017；legacy stream cipher 与 `none` 只支持单用户，且 Xray v26 配置层已不接受；2022 多用户入站仅支持 AES 两种方法，chacha20 多 PSK 不支持（与 Xray 一致）；2022 多跳 relay 服务端（`clients[].address`）未实现，遇到会明确报错。2022 TCP 盐值防重放缓存保留 60 秒；2022 UDP 服务端按会话维护 2048 个包序号的滑动重放窗口。
 - HTTP 入站仅对普通 HTTP 请求重建请求行并转发，连接级 keep-alive 不复用上游；HTTPS 必须走 `CONNECT`。不支持 HTTP/2 入站。
 - 路由只对目标地址本身做匹配；不会为了 IP 规则提前解析域名。
 - 配置里 `log.loglevel` 仅控制 stderr 日志级别，不支持 `access`/`error` 输出到文件。

@@ -346,18 +346,74 @@ def main():
     ]
     for method in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"):
         s, c = ss(method)
-        cases.append((f"shadowsocks-{method}", "shadowsocks", s, c, "tcp"))
+        cases.append((f"shadowsocks-{method}", "shadowsocks", {**s, "network": "tcp,udp"}, c, "tcp"))
     for method, key_len in (
         ("2022-blake3-aes-128-gcm", 16),
         ("2022-blake3-aes-256-gcm", 32),
         ("2022-blake3-chacha20-poly1305", 32),
     ):
         key = base64.b64encode(os.urandom(key_len)).decode()
-        settings = {"method": method, "password": key}
+        settings = {"method": method, "password": key, "network": "tcp,udp"}
         client_settings = lambda p, method=method, key=key: {
             "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": key}]
         }
         cases.append((f"shadowsocks-{method}", "shadowsocks", settings, client_settings, "tcp"))
+
+    # Classic AEAD UDP.
+    for method in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"):
+        s, c = ss(method)
+        cases.append((f"shadowsocks-{method}-udp", "shadowsocks", {**s, "network": "tcp,udp"}, c, "tcp"))
+
+    # Shadowsocks 2022 single-user UDP.
+    for method, key_len in (
+        ("2022-blake3-aes-128-gcm", 16),
+        ("2022-blake3-aes-256-gcm", 32),
+        ("2022-blake3-chacha20-poly1305", 32),
+    ):
+        key = base64.b64encode(os.urandom(key_len)).decode()
+        settings = {"method": method, "password": key, "network": "tcp,udp"}
+        client_settings = lambda p, method=method, key=key: {
+            "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": key}]
+        }
+        cases.append((f"shadowsocks-{method}-udp", "shadowsocks", settings, client_settings, "tcp"))
+
+    # Shadowsocks 2022 multi-user: server/master PSK + per-user PSK, client joins them with ":".
+    for method, key_len in (
+        ("2022-blake3-aes-128-gcm", 16),
+        ("2022-blake3-aes-256-gcm", 32),
+    ):
+        master = base64.b64encode(os.urandom(key_len)).decode()
+        user = base64.b64encode(os.urandom(key_len)).decode()
+        settings = {
+            "method": method,
+            "password": master,
+            "clients": [{"password": user, "email": "interop@example.com"}],
+            "network": "tcp,udp",
+        }
+        client_password = f"{master}:{user}"
+        for suffix, udp in (("", False), ("-udp", True)):
+            client_settings = lambda p, method=method, password=client_password: {
+                "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]
+            }
+            cases.append((f"shadowsocks-2022-multi-{method}{suffix}", "shadowsocks", settings, client_settings, "tcp"))
+
+    # Classic Shadowsocks multi-user AEAD server (four methods, each with its own password).
+    classic_users = [
+        {"method": "aes-128-gcm", "password": "classic-one"},
+        {"method": "aes-256-gcm", "password": "classic-two"},
+        {"method": "chacha20-ietf-poly1305", "password": "classic-three"},
+        {"method": "xchacha20-ietf-poly1305", "password": "classic-four"},
+    ]
+    for method, password, suffix in (
+        ("xchacha20-ietf-poly1305", "classic-four", ""),
+        ("chacha20-ietf-poly1305", "classic-three", "-udp"),
+    ):
+        client_settings = lambda p, method=method, password=password: {
+            "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": password}]
+        }
+        cases.append(
+            (f"shadowsocks-classic-multi{suffix}", "shadowsocks", {"clients": classic_users, "network": "tcp,udp"}, client_settings, "tcp")
+        )
 
     filters = sys.argv[1:]
     if filters:

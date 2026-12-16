@@ -3,7 +3,7 @@ use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
 };
 use crate::protocol::http::HttpInbound;
-use crate::protocol::shadowsocks::{self, SsInbound, SsMethod};
+use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdpReply};
 use crate::protocol::socks::{self, Socks5Inbound};
 use crate::protocol::trojan::{self, TrojanInbound};
 use crate::protocol::vless::{self, VlessInbound};
@@ -41,6 +41,7 @@ fn first_server(settings: &Value) -> Option<&Value> {
     json_array(settings, "vnext")
         .first()
         .or_else(|| json_array(settings, "servers").first())
+        .or_else(|| settings.get("address").map(|_| settings))
 }
 
 fn server_target(server: &Value) -> Result<Target> {
@@ -101,6 +102,8 @@ struct Inbound {
     port: u16,
     kind: InboundKind,
     stream: Option<StreamSettings>,
+    tcp_enabled: bool,
+    udp_enabled: bool,
 }
 
 enum OutboundKind {
@@ -146,6 +149,36 @@ enum UdpTunnel {
         reader: ReadHalf<BoxStream>,
         writer: WriteHalf<BoxStream>,
     },
+    Shadowsocks {
+        socket: UdpSocket,
+        codec: SsUdpClient,
+    },
+}
+
+enum UdpResponseSink {
+    Channel(mpsc::Sender<(Target, Vec<u8>)>),
+    Shadowsocks {
+        reply: SsUdpReply,
+        peer: SocketAddr,
+        socket: Arc<UdpSocket>,
+    },
+}
+
+impl UdpResponseSink {
+    async fn send(&self, target: &Target, payload: &[u8]) -> Result<bool> {
+        match self {
+            Self::Channel(tx) => Ok(tx.send((target.clone(), payload.to_vec())).await.is_ok()),
+            Self::Shadowsocks {
+                reply,
+                peer,
+                socket,
+            } => {
+                let packet = reply.encode(target, payload)?;
+                socket.send_to(&packet, *peer).await?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 /// Pumps one connected UDP flow: queued application datagrams go to the
@@ -154,7 +187,7 @@ async fn run_udp_flow(
     mut tunnel: UdpTunnel,
     target: Target,
     mut requests: mpsc::Receiver<Vec<u8>>,
-    responses: mpsc::Sender<(Target, Vec<u8>)>,
+    responses: UdpResponseSink,
 ) -> Result<()> {
     match &mut tunnel {
         UdpTunnel::Direct(socket) => {
@@ -168,7 +201,7 @@ async fn run_udp_flow(
                     },
                     result = socket.recv(&mut buf) => {
                         let n = result?;
-                        if responses.send((target.clone(), buf[..n].to_vec())).await.is_err() {
+                        if !responses.send(&target, &buf[..n]).await? {
                             break;
                         }
                     }
@@ -183,12 +216,34 @@ async fn run_udp_flow(
                 },
                 result = vless::read_udp_packet(reader) => {
                     let data = result?;
-                    if responses.send((target.clone(), data)).await.is_err() {
+                    if !responses.send(&target, &data).await? {
                         break;
                     }
                 }
             }
         },
+        UdpTunnel::Shadowsocks { socket, codec } => {
+            let socket: &UdpSocket = socket;
+            let mut buf = vec![0u8; 65535];
+            loop {
+                tokio::select! {
+                    request = requests.recv() => match request {
+                        Some(data) => {
+                            let packet = codec.encode(&target, &data)?;
+                            socket.send(&packet).await?;
+                        }
+                        None => break,
+                    },
+                    result = socket.recv(&mut buf) => {
+                        let n = result?;
+                        let (source, payload) = codec.decode(&buf[..n])?;
+                        if !responses.send(&source, &payload).await? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -199,6 +254,95 @@ pub struct Instance {
     router: Router,
 }
 
+fn network_flags(settings: &Value) -> Result<(bool, bool)> {
+    let Some(network) = settings.get("network") else {
+        return Ok((true, true));
+    };
+    let mut names = Vec::new();
+    match network {
+        Value::String(s) => {
+            names.extend(s.split(',').map(|v| v.trim().to_ascii_lowercase()));
+        }
+        Value::Array(items) => {
+            for item in items {
+                let name = item
+                    .as_str()
+                    .context("Shadowsocks network entries must be strings")?;
+                names.push(name.trim().to_ascii_lowercase());
+            }
+        }
+        Value::Null => return Ok((true, true)),
+        _ => bail!("Shadowsocks network must be a string or array of strings"),
+    }
+    let mut tcp = false;
+    let mut udp = false;
+    for name in names {
+        match name.as_str() {
+            "" => {}
+            "tcp" | "raw" => tcp = true,
+            "udp" => udp = true,
+            other => bail!("unsupported Shadowsocks network \"{other}\""),
+        }
+    }
+    if !tcp && !udp {
+        return Ok((true, true));
+    }
+    Ok((tcp, udp))
+}
+
+fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
+    let users = if settings.get("clients").is_some() {
+        json_array(settings, "clients")
+    } else {
+        json_array(settings, "users")
+    };
+    let top_method = json_str(settings, "method");
+    let top_password = json_str(settings, "password");
+
+    if let Some(method_name) = top_method {
+        if let Ok(method) = SsMethod::parse(method_name) {
+            if method.is_2022() {
+                if !users.is_empty() {
+                    if users.iter().any(|u| u.get("address").is_some()) {
+                        bail!("Shadowsocks 2022 relay mode (clients[].address) is not supported");
+                    }
+                    let master = top_password
+                        .context("Shadowsocks 2022 multi-user requires server \"password\"")?;
+                    let mut user_passwords = Vec::with_capacity(users.len());
+                    for user in users {
+                        if json_str(user, "method").is_some() {
+                            bail!("Shadowsocks 2022 multi-user clients must have an empty method");
+                        }
+                        let password = json_str(user, "password")
+                            .context("Shadowsocks 2022 client is missing \"password\"")?;
+                        user_passwords.push(password.to_owned());
+                    }
+                    return SsInbound::new_2022_multi(method, master, &user_passwords);
+                }
+                let password =
+                    top_password.context("Shadowsocks 2022 inbound is missing \"password\"")?;
+                return SsInbound::new(method, password);
+            }
+        }
+    }
+
+    if !users.is_empty() {
+        let mut list = Vec::with_capacity(users.len());
+        for user in users {
+            let method =
+                json_str(user, "method").context("Shadowsocks client is missing \"method\"")?;
+            let password =
+                json_str(user, "password").context("Shadowsocks client is missing \"password\"")?;
+            list.push((SsMethod::parse(method)?, password.to_owned()));
+        }
+        return SsInbound::new_multi(&list);
+    }
+
+    let method_name = top_method.context("Shadowsocks inbound requires \"method\"")?;
+    let password = top_password.context("Shadowsocks inbound requires \"password\"")?;
+    SsInbound::new(SsMethod::parse(method_name)?, password)
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     let tag = cfg
@@ -206,6 +350,8 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         .clone()
         .unwrap_or_else(|| format!("inbound-{index}"));
     let settings = &cfg.settings;
+    let mut tcp_enabled = true;
+    let mut udp_enabled = false;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
             let users = users_from_accounts(settings)?;
@@ -256,15 +402,11 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Trojan(Arc::new(TrojanInbound::new(passwords)))
         }
         "shadowsocks" | "ss" => {
-            let fallback = json_array(settings, "clients").first();
-            let method_name = json_str(settings, "method")
-                .or_else(|| fallback.and_then(|c| json_str(c, "method")))
-                .context("Shadowsocks inbound requires \"method\"")?;
-            let password = json_str(settings, "password")
-                .or_else(|| fallback.and_then(|c| json_str(c, "password")))
-                .context("Shadowsocks inbound requires \"password\"")?;
-            let method = SsMethod::parse(method_name)?;
-            InboundKind::Shadowsocks(Arc::new(SsInbound::new(method, password)?))
+            let handler = build_shadowsocks_inbound(settings)?;
+            let (tcp, udp) = network_flags(settings)?;
+            tcp_enabled = tcp;
+            udp_enabled = udp;
+            InboundKind::Shadowsocks(Arc::new(handler))
         }
         other => bail!(
             "inbound protocol \"{other}\" is not supported by this build (supported: socks, http, vless, vmess, trojan, shadowsocks)"
@@ -276,6 +418,8 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         port: cfg.port,
         kind,
         stream: cfg.stream_settings.clone(),
+        tcp_enabled,
+        udp_enabled,
     })
 }
 
@@ -509,7 +653,28 @@ impl Instance {
                 let (reader, writer) = tokio::io::split(stream);
                 Ok(UdpTunnel::Vless { reader, writer })
             }
-            _ => bail!("outbound \"{tag}\" does not support UDP yet (supported: freedom, vless)"),
+            OutboundKind::Shadowsocks {
+                server,
+                method,
+                password,
+            } => {
+                let addr = server.resolve().await?;
+                let bind = if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                let socket = UdpSocket::bind(bind).await?;
+                socket
+                    .connect(addr)
+                    .await
+                    .with_context(|| format!("UDP connect to Shadowsocks server {server} failed"))?;
+                let codec = SsUdpClient::new(*method, password)?;
+                Ok(UdpTunnel::Shadowsocks { socket, codec })
+            }
+            _ => bail!(
+                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, shadowsocks)"
+            ),
         }
     }
 
@@ -600,7 +765,7 @@ impl Instance {
                         let out_tag = self.router.select(&target, &inbound.tag).to_owned();
                         let engine = self.clone();
                         let flow_target = target.clone();
-                        let flow_responses = responses.clone();
+                        let flow_responses = UdpResponseSink::Channel(responses.clone());
                         tokio::spawn(async move {
                             match engine.dial_udp(&out_tag, &flow_target).await {
                                 Ok(tunnel) => {
@@ -658,6 +823,24 @@ impl Instance {
                     }
                 }
             },
+            UdpTunnel::Shadowsocks { socket, codec } => {
+                let socket: &UdpSocket = socket;
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    tokio::select! {
+                        request = vless::read_udp_packet(&mut inbound_read) => {
+                            let Ok(packet) = request else { break };
+                            let encoded = codec.encode(&target, &packet)?;
+                            socket.send(&encoded).await?;
+                        }
+                        response = socket.recv(&mut buf) => {
+                            let n = response?;
+                            let (_, payload) = codec.decode(&buf[..n])?;
+                            vless::write_udp_packet(&mut inbound_write, &payload).await?;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -797,53 +980,189 @@ impl Instance {
         Ok(())
     }
 
+    /// Receives Shadowsocks UDP packets on one inbound and dispatches them
+    /// through the same router/outbound pool as TCP. Replies are encrypted
+    /// with the user/session context extracted from each request.
+    async fn serve_shadowsocks_udp(
+        self: Arc<Self>,
+        inbound: Arc<Inbound>,
+        socket: Arc<UdpSocket>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut buf = vec![0u8; 65535];
+        let mut flows: HashMap<(SocketAddr, Target, Vec<u8>), mpsc::Sender<Vec<u8>>> =
+            HashMap::new();
+        let mut packets: u64 = 0;
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                received = socket.recv_from(&mut buf) => {
+                    let (n, peer) = match received {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("Shadowsocks UDP receive on \"{}\" failed: {e}", inbound.tag);
+                            continue;
+                        }
+                    };
+                    let InboundKind::Shadowsocks(handler) = &inbound.kind else {
+                        continue;
+                    };
+                    let decoded = match handler.decode_udp_packet(peer, &buf[..n]) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::trace!(inbound = %inbound.tag, peer = %peer, error = %e, "dropping invalid Shadowsocks UDP packet");
+                            continue;
+                        }
+                    };
+                    packets = packets.wrapping_add(1);
+                    if packets % 256 == 0 {
+                        flows.retain(|_, tx| !tx.is_closed());
+                    }
+                    let key = (peer, decoded.target.clone(), decoded.reply.flow_tag());
+                    let stale = match flows.get(&key) {
+                        Some(tx) => tx.is_closed(),
+                        None => true,
+                    };
+                    if stale {
+                        let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
+                        let out_tag = self.router.select(&decoded.target, &inbound.tag).to_owned();
+                        let engine = self.clone();
+                        let target = decoded.target.clone();
+                        let sink = UdpResponseSink::Shadowsocks {
+                            reply: decoded.reply.clone(),
+                            peer,
+                            socket: socket.clone(),
+                        };
+                        tokio::spawn(async move {
+                            match engine.dial_udp(&out_tag, &target).await {
+                                Ok(tunnel) => {
+                                    if let Err(e) = run_udp_flow(tunnel, target.clone(), request_rx, sink).await {
+                                        tracing::debug!(target = %target, outbound = %out_tag, error = %format!("{e:#}"), "Shadowsocks UDP flow ended");
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::debug!(target = %target, outbound = %out_tag, error = %format!("{e:#}"), "Shadowsocks UDP flow dial failed");
+                                }
+                            }
+                        });
+                        flows.insert(key.clone(), request_tx);
+                    }
+                    if let Some(tx) = flows.get(&key) {
+                        let _ = tx.try_send(decoded.payload);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn start(self: Arc<Self>) -> Result<Running> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut addrs = Vec::new();
         for inbound in &self.inbounds {
-            let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port))
-                .await
-                .with_context(|| {
-                    format!(
-                        "bind inbound \"{}\" on {}:{}",
-                        inbound.tag, inbound.listen, inbound.port
-                    )
-                })?;
-            let local = listener.local_addr()?;
+            let local: SocketAddr;
+            let mut tcp_listener: Option<TcpListener> = None;
+            let mut udp_socket: Option<Arc<UdpSocket>> = None;
+
+            if inbound.tcp_enabled {
+                let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "bind TCP inbound \"{}\" on {}:{}",
+                            inbound.tag, inbound.listen, inbound.port
+                        )
+                    })?;
+                let addr = listener.local_addr()?;
+                local = addr;
+                if inbound.udp_enabled {
+                    let udp = UdpSocket::bind((inbound.listen.as_str(), addr.port()))
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "bind UDP inbound \"{}\" on {}:{}",
+                                inbound.tag,
+                                inbound.listen,
+                                addr.port()
+                            )
+                        })?;
+                    udp_socket = Some(Arc::new(udp));
+                }
+                tcp_listener = Some(listener);
+            } else if inbound.udp_enabled {
+                let udp = UdpSocket::bind((inbound.listen.as_str(), inbound.port))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "bind UDP inbound \"{}\" on {}:{}",
+                            inbound.tag, inbound.listen, inbound.port
+                        )
+                    })?;
+                local = udp.local_addr()?;
+                udp_socket = Some(Arc::new(udp));
+            } else {
+                bail!(
+                    "inbound \"{}\" has neither TCP nor UDP enabled",
+                    inbound.tag
+                );
+            }
+
             addrs.push(local);
-            let instance = self.clone();
-            let inbound = inbound.clone();
-            let mut rx = shutdown_rx.clone();
             tracing::info!(
-                "inbound \"{}\" listening on {} ({:?})",
+                "inbound \"{}\" listening on {} ({:?}; tcp={}, udp={})",
                 inbound.tag,
                 local,
-                inbound.kind_name()
+                inbound.kind_name(),
+                inbound.tcp_enabled,
+                inbound.udp_enabled
             );
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() { break; }
-                        }
-                        accepted = listener.accept() => {
-                            match accepted {
-                                Ok((tcp, peer)) => {
-                                    let engine = instance.clone();
-                                    let inbound = inbound.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = engine.handle_connection(inbound.clone(), tcp).await {
-                                            tracing::debug!(inbound = %inbound.tag, peer = %peer, error = %format!("{e:#}"), "connection closed with error");
-                                        }
-                                    });
+
+            if let Some(listener) = tcp_listener {
+                let instance = self.clone();
+                let inbound = inbound.clone();
+                let mut rx = shutdown_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() { break; }
+                            }
+                            accepted = listener.accept() => {
+                                match accepted {
+                                    Ok((tcp, peer)) => {
+                                        let engine = instance.clone();
+                                        let inbound = inbound.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(e) = engine.handle_connection(inbound.clone(), tcp).await {
+                                                tracing::debug!(inbound = %inbound.tag, peer = %peer, error = %format!("{e:#}"), "connection closed with error");
+                                            }
+                                        });
+                                    }
+                                    Err(e) => tracing::warn!("accept on inbound \"{}\" failed: {e}", inbound.tag),
                                 }
-                                Err(e) => tracing::warn!("accept on inbound \"{}\" failed: {e}", inbound.tag),
                             }
                         }
                     }
+                }));
+            }
+            if let Some(udp) = udp_socket {
+                if !matches!(inbound.kind, InboundKind::Shadowsocks(_)) {
+                    bail!("UDP listener is only implemented for Shadowsocks inbounds");
                 }
-            }));
+                let instance = self.clone();
+                let inbound = inbound.clone();
+                let rx = shutdown_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = instance.clone().serve_shadowsocks_udp(inbound.clone(), udp, rx).await {
+                        tracing::warn!(inbound = %inbound.tag, error = %format!("{e:#}"), "Shadowsocks UDP listener ended");
+                    }
+                }));
+            }
         }
         Ok(Running {
             addrs,
