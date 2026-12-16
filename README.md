@@ -64,7 +64,7 @@
 
 `routing.rules` 中按顺序匹配的首条带 `outboundTag` 或 `balancerTag` 的规则生效（两者同时出现时 `outboundTag` 优先）；`routing.domainStrategy` 支持 `AsIs`（默认）、`IPIfNonMatch`、`IPOnDemand`。支持：
 
-- `domain`：裸域名（与 Xray `geodata.Domain_Substr` 一致：**子串匹配**，会命中 `notexample.com`、`example.com.evil.net`）/ `domain:`（标签后缀，命中 `example.com` 与 `*.example.com`）/ `full:`（精确）/ `keyword:`（子串）/ `regexp:` / `dotless:` / `geosite:CODE[@attr...]`；从旧版“裸域名 = 后缀匹配”迁移的配置请改用 `domain:`
+- `domain`：裸域名（与 Xray `geodata.Domain_Substr` 一致：**子串匹配**，会命中 `notexample.com`、`example.com.evil.net`）/ `domain:`（标签后缀，命中 `example.com` 与 `*.example.com`）/ `full:`（精确）/ `keyword:`（子串）/ `regexp:` / `dotless:` / `geosite:CODE[@attr...]`；从旧版“裸域名 = 后缀匹配”迁移的配置请改用 `domain:`。前缀大小写敏感（`Domain:` 等同裸子串，与 Xray 一致）；`dotless:` 子串按正则原样嵌入（不转义、不做大小写折叠）；匹配只做小写化，**不裁剪尾点**（`example.com.` 不命中 `domain:example.com`，与 Xray 一致）；`ruleTag`（字符串）被接受并忽略，其余未知路由字段仍报错
 - `ip`：CIDR、单个 IP、`geoip:CODE`（`!` 前缀反转）
 - `source` / `sourceIP`：入站源 IP，语法与 `ip` 相同（`!` 反转）
 - `sourcePort`：入站连接源端口（数字、范围或数组）
@@ -76,9 +76,9 @@
 - `network`：`tcp` / `raw` / `udp`
 - `inboundTag`、`outboundTag`、`balancerTag`
 
-`routing.balancers`（Xray 平衡器）支持 `tag`、`selector`（字符串或数组，按前缀匹配 outbound tag，候选按 tag 字典序去重排序，与 Xray `Manager.Select` 一致）、`strategy.type`（`random` 默认、`roundRobin`、`leastLoad`、`leastPing`；无 observatory，后两者分别退化为轮询/随机并接受/忽略 `settings`）与 `fallbackTag`（无候选时使用）。配置校验拒绝空 tag、空 selector、重复平衡器 tag、未知策略、未知 `fallbackTag` 与规则引用未定义平衡器；规则必须至少指定 `outboundTag` 或 `balancerTag`。
+`routing.balancers`（Xray 平衡器）支持 `tag`、`selector`（字符串或数组，按前缀匹配**显式配置 tag** 的 outbound，候选按 tag 字典序去重排序，与 Xray `Manager.Select` 一致）、`strategy.type`（`random` 默认、`roundRobin`、`leastLoad`、`leastPing`）与 `fallbackTag`。本实现没有 observatory：`leastLoad` / `leastPing` 无健康数据，按 Xray 语义总是选择空候选 → 使用 `fallbackTag`，无 `fallbackTag` 时回退默认出站；`settings` 被接受并忽略。配置校验拒绝空 tag、空 selector、重复平衡器 tag、未知策略、未知 `fallbackTag` 与规则引用未定义平衡器；规则必须至少指定 `outboundTag` 或 `balancerTag`。
 
-入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据（含 `early_data` 首包：SS2022/普通 HTTP 入站的首个载荷分块也会被嗅探且只转发一次；UDP 会话不做嗅探）。HTTP 属性为 `:method`（原样 token）、`:path`（含 query）与每个请求头（键小写，含 `host`），用于 `attrs` 路由；无 `Host` 或 `Host` 端口非法的 HTTP 前缀仍会提供这些属性（不做目标覆盖、不设置 `protocol`，与 Xray sniffer 一致）。HTTP `Host` 按 Go `SplitHostPort`/`Atoi` 解析：`example.com:` 有效、`example.com:abc` 不覆盖、`[::1]:8080` → `::1`，IP 字面量 Host（如 `10.0.0.1`）会生成 IP 目标，从而命中 `ip:` 规则。`domainsExcluded` / `ipsExcluded` 按 Xray 规则在 `check` 阶段编译并校验：域名支持裸值 / `domain:` / `keyword:`（子串）、`full:`（精确）、`regexp:`、`dotless:`、`geosite:CODE[@attr]`，IP 支持 CIDR / 单 IP / `!` 反转 / `geoip:CODE`；空字符串 `domainsExcluded` 条目等同 `Substr("")`（排除所有域名），空的 `ipsExcluded` 条目与非法/`ext:` 条目直接报错。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
+入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据（含 `early_data` 首包：SS2022/普通 HTTP 入站的首个载荷分块也会被嗅探且只转发一次；UDP 会话不做嗅探）。HTTP 属性为 `:method`（原样 token）、`:path`（含 query）与每个请求头（键小写，含 `host`），用于 `attrs` 路由；无 `Host` 或 `Host` 端口非法的 HTTP 前缀仍会提供这些属性（不做目标覆盖、不设置 `protocol`，与 Xray sniffer 一致）；普通 HTTP 入站（无论是否开启 sniffing）始终上报 `protocol: "http/1.1"` 与请求属性和 `attrs`（Xray HTTP 入站语义）。HTTP `Host` 按 Go `SplitHostPort`/`Atoi` 解析：`example.com:` 有效、`example.com:abc` 不覆盖、`[::1]:8080` → `::1`，IP 字面量 Host（如 `10.0.0.1`）会生成 IP 目标，从而命中 `ip:` 规则；TLS SNI 校验对齐 Xray：拒绝尾点 SNI 与含控制字符/空格的 SNI。`domainsExcluded` / `ipsExcluded` 按 Xray 规则在 `check` 阶段编译并校验（与路由规则同一解析器：前缀大小写敏感、IP 条目原样不 trim、空 CIDR 前缀合法）：域名支持裸值 / `domain:` / `keyword:`（子串）、`full:`（精确）、`regexp:`、`dotless:`、`geosite:CODE[@attr]`，IP 支持 CIDR / 单 IP / `!` 反转 / `geoip:CODE`；空字符串 `domainsExcluded` 条目等同 `Substr("")`（排除所有域名），空的 `ipsExcluded` 条目与非法/`ext:` 条目直接报错。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
 
 `geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（嗅探结果为 `http1` / `tls`，需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（键小写，上下文键不 trim；`:method` 原样、`:path`、各 header 小写名如 `host`）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
@@ -297,14 +297,14 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 | `log.loglevel` 与 `RUST_LOG` | ✅ | `RUST_LOG` 优先；Xray 的 `warning` 映射到 tracing 的 `warn`；`none` 关闭 |
 | 日志轮转 / 自动重开 | ✅ | 文件被移走或截断后下一次写入自动重开；Unix 上 `SIGHUP` 与 gRPC `LoggerService.RestartLogger` 都会重开文件 |
 | 流量统计（`stats` 段） | ✅ | `user>>>{email}>>>traffic>>>uplink\|downlink`、`inbound>>>{tag}>>>traffic>>>uplink\|downlink`、`outbound>>>{tag}>>>traffic>>>uplink\|downlink`；`GetStats` 支持 `reset` |
-| `api` 段 + `dokodemo-door` API 入站 | ✅ | 明文 HTTP/2（h2c）上的 gRPC，默认只监听 `127.0.0.1`；`api.services` 只接受 Xray 白名单里的 `HandlerService` / `LoggerService` / `StatsService`，其余在 `check` 阶段报错 |
+| `api` 段 + `dokodemo-door` API 入站 | ✅ | 明文 HTTP/2（h2c）上的 gRPC，默认只监听 `127.0.0.1`；`api.services` 按 Xray 规则大小写不敏感匹配（`HandlerService` / `LoggerService` / `StatsService` 生效；`RoutingService` / `ObservatoryService` / `ReflectionService` 被接受但返回 UNIMPLEMENTED；未知名称忽略并记录 debug 日志） |
 | `StatsService` | ✅ | `GetStats`、`QueryStats`（按计数器名子串匹配，可 reset）、`GetSysStats`（仅 `Uptime`，Go 运行时计数为 0） |
 | `HandlerService.AlterInbound` | ✅ | `AddUserOperation` / `RemoveUserOperation`；inbound 未实现 `UserStore` 时返回 `UNIMPLEMENTED` 并说明原因 |
 | `LoggerService.RestartLogger` | ✅ | 关闭并重开 `log.access` / `log.error` |
 | `policy.levels."0".connIdle` | ✅ | 连接在双向都无流量达到 `connIdle` 秒后关闭（默认 300，与 Xray 相同） |
 | `policy` 其余开关 | ✅ | `statsUserUplink/Downlink`、`statsInbound*`、`statsOutbound*` 生效；`handshake`（握手超时，默认 4 秒，0 禁用）、`uplinkOnly`（下行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`downlinkOnly`（上行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`bufferSize`（TCP 中继缓冲 KiB，0 表示默认 32 KiB）生效；`statsUserOnline` 不生效 |
 | `x-rust api` CLI | ✅ | 自带 gRPC 客户端：`statsquery` / `statsget` / `statssys` / `adduser` / `removeuser` / `restartlogger` |
-| 其它 Xray 服务（Routing、Commander、Observatory、Reflection） | ❌ | `api.services` 中出现会在 `check` 阶段报错 |
+| 其它 Xray 服务（Routing、Commander、Observatory、Reflection） | ❌ | `api.services` 中可写（配置可加载），但 gRPC 调用返回 UNIMPLEMENTED |
 
 access 行格式与 Xray-core 一致（时间为 UTC，格式 `YYYY/MM/DD HH:MM:SS`）：
 
@@ -382,11 +382,11 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **199 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs/balancerTag 路由、routing balancers、bare 域名子串语义、routeOnly 目标拆分、sniffing 排除规则编译与 early_data/UDP 嗅探、无 Host 前缀 attrs、fallback 预读/桶继承/委托 failover/环检测、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY 回放与 dest 校验、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --lib` | **217 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs/balancerTag 路由、routing balancers（leastLoad/leastPing 无 observatory 回退）、bare 域名子串与尾点/大小写语义、ruleTag、routeOnly 目标拆分、sniffing 排除规则编译与 early_data/UDP 嗅探、无 Host 前缀 attrs、plain-HTTP 无条件 protocol/attrs、fallback 预读/桶继承/委托 failover/环检测、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY 回放/空闲超时/并发上限/dest 校验、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
 | `cargo test --test integration` | **39 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride 与排除规则、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
-| `cargo test --test robustness` | **10 passed**（恶意/畸形配置矩阵与线缆输入：嗅探/fallback/出站/路由非法配置、恶意 TLS/HTTP 载荷、不可达 fallback、分片 VLESS 请求、握手超时下不 panic 不挂起） |
+| `cargo test --test robustness` | **13 passed**（恶意/畸形配置矩阵与线缆输入：嗅探/fallback/出站/路由非法配置、恶意 TLS/HTTP 载荷、不可达 fallback、分片 VLESS 请求、握手超时下不 panic 不挂起、无 Host 前缀 attrs 路由、plain-HTTP 无 sniffing 的 protocol/attrs、非 HTTP/TLS 流量无 200ms 嗅探等待） |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings` | 通过（无 `-A` 放行） |
 | `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过（P2 的 7 个 XHTTP 用例在 26.11.9 上双向通过，含 `stream-up`/`stream-one` 及 TLS 变体）；离线 REALITY 两个用例双向通过 |
@@ -517,7 +517,7 @@ scripts/
 - **传输**：Hysteria2、MASQUE、xdrive、XTLS Vision 的 finalmask 扩展（`udp` 侧 mask、`header-custom` 的 `transform` 表达式、`sudoku`/`xmc`/`noise`/`salamander` 等）未实现；XHTTP 的 `xmux`、`downloadSettings`、HTTP/3 与自定义 `xPaddingObfsMode` 未实现，且仅支持 HTTP/1.1。
 - XHTTP `stream-up`/`stream-one` 已与 Xray 26.11.9 **双向互通**：X-Rust 客户端在每个 XHTTP 请求上带 `Connection: close`（与 Xray 客户端一致），Xray 服务端因此会持续读取上传流。Xray 1.8.20 的 `splithttp` 没有 `mode` 字段，所以这两个模式只在 Xray 26+ 上验证。
 - Xray v1.8.20 的 `splithttp` 服务端即使配置了 TLS 也只提供明文 HTTP（Xray 自身客户端也报 `server gave HTTP response to HTTPS client`），因此 XHTTP+TLS 的互通只在 Xray v26 上验证；`mKCP`/`QUIC`/`h2` 则只在 v1.8.20 上验证（v26 已移除 QUIC 与 h2，v26 的 mKCP 不带 header/seed）。
-- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端的未认证/probe fallback 已改为连接 dest 并流式回放真实 server flight；已认证的 REALITY 客户端仍使用自造 server flight（未实现抓取并改写 dest flight），抗主动探测能力仍弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
+- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端的未认证/probe fallback 已改为连接 dest 并流式回放真实 server flight（mirror 中继有全局 512 并发上限与 300 秒空闲超时，无活动才关闭）；已认证的 REALITY 客户端仍使用自造 server flight（未实现抓取并改写 dest flight），抗主动探测能力仍弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
 
 ### 已知限制与注意事项
 
