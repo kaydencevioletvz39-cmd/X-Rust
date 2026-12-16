@@ -793,7 +793,7 @@ def p1_case(name, protocol, server_settings, client_settings, srv_stream, cli_st
             "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
         }
         xrust_cfg = {
-            "log": {"loglevel": "warning"},
+            "log": {"loglevel": "debug"},
             "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
             "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
         }
