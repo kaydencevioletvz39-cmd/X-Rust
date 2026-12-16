@@ -1442,4 +1442,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn none_security_masks_length_without_encryption() {
+        let key = [0u8; 16];
+        let iv = [0u8; 16];
+        let options = OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTH_LENGTH;
+        let mut encoder = VmBodyCodec::new(SEC_NONE, &key, &iv, &key, &iv, options).unwrap();
+        encoder.datagram = true;
+        let wire = encoder.encode_record(b"hello").unwrap();
+
+        // Padding is drawn from the SHAKE128(iv) mask stream before the
+        // masked length field.
+        let mut shake = Shake128::default();
+        shake.update(&iv);
+        let mut mask = shake.finalize_xof();
+        let mut b = [0u8; 2];
+        mask.read(&mut b);
+        let padding = (u16::from_be_bytes(b) % 64) as usize;
+        mask.read(&mut b);
+        let masked = u16::from_be_bytes(b);
+        let total = (u16::from_be_bytes([wire[0], wire[1]]) ^ masked) as usize;
+        assert_eq!(total, 5 + padding);
+        assert_eq!(&wire[2..7], b"hello");
+        assert_eq!(wire.len(), 2 + total);
+
+        let mut decoder = VmBodyCodec::new(SEC_NONE, &key, &iv, &key, &iv, options).unwrap();
+        decoder.datagram = true;
+        let (decoded_total, decoded_padding) = decoder.decode_header(&wire[..2]).unwrap();
+        assert_eq!(decoded_total, total);
+        assert_eq!(decoded_padding, padding);
+        let plain = decoder.open_body(&wire[2..], decoded_padding).unwrap();
+        assert_eq!(plain, b"hello");
+    }
 }
