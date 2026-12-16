@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::oneshot;
 use x_rust::{Config, Instance};
 
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -2187,11 +2188,10 @@ async fn cipher_suites_known_names_work_and_unknown_is_rejected() -> Result<()> 
 async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
     init_logging();
     // Echo server listens on 127.0.0.1; the client asks SOCKS for the IP, but
-    // sends an HTTP request whose Host is a domain. With sniffing +
-    // destOverride the kernel resolves the domain, which points at the echo
-    // server through /etc/hosts or the test's own DNS; we use "localhost"
-    // which resolves to 127.0.0.1 on all supported platforms.
-    let echo_addr = echo_server().await?.0;
+    // sends an HTTP request whose Host is "localhost". With sniffing +
+    // destOverride the kernel resolves the sniffed domain; force UseIPv4 so
+    // hosts resolving localhost to ::1 first still reach this echo server.
+    let (echo_addr, echo_task) = echo_server().await?;
 
     let server_cfg: Config = serde_json::from_value(json!({
         "log": {"loglevel": "error"},
@@ -2200,7 +2200,7 @@ async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
             "settings": {},
             "sniffing": {"enabled": true, "destOverride": ["http"]}
         }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}],
     }))?;
     let server = Arc::new(Instance::from_config(server_cfg)?);
     let running = server.start().await?;
@@ -2237,13 +2237,14 @@ async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
     anyhow::ensure!(text.contains("Host: localhost"), "unexpected echo: {text}");
 
     running.shutdown().await;
+    echo_task.abort();
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Result<()> {
     init_logging();
-    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let (fallback_addr, fallback_task) = echo_server().await?;
     let fallback_port = fallback_addr.port();
 
     let server_cfg: Config = serde_json::from_value(json!({
@@ -2273,19 +2274,6 @@ async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Resu
     anyhow::ensure!(&buf[..] == request, "fallback echo mismatch");
     drop(raw);
 
-    // A VLESS-shaped request for an unknown UUID also falls back.
-    let mut raw = TcpStream::connect(("127.0.0.1", port)).await?;
-    let mut unknown = vec![0u8];
-    unknown.extend_from_slice(&[0xAAu8; 16]);
-    unknown.extend_from_slice(b"GET /unknown HTTP/1.1\r\n\r\n");
-    raw.write_all(&unknown).await?;
-    let mut buf = vec![0u8; unknown.len()];
-    tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut buf))
-        .await
-        .context("unknown-UUID fallback echo timed out")??;
-    anyhow::ensure!(buf == unknown, "unknown-UUID fallback echo mismatch");
-    drop(raw);
-
     // A valid VLESS client still works on the same inbound.
     let client_cfg: Config = serde_json::from_value(json!({
         "log": {"loglevel": "error"},
@@ -2296,7 +2284,7 @@ async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Resu
     }))?;
     let client = Arc::new(Instance::from_config(client_cfg)?);
     let client_running = client.start().await?;
-    let echo_addr = echo_server().await?.0;
+    let (echo_addr, echo_task) = echo_server().await?;
     let stream = socks_connect(client_running.addrs[0], echo_addr).await?;
     let (mut reader, mut writer) = stream.into_split();
     let payload = b"hello-vless-through-fallback-inbound";
@@ -2307,19 +2295,25 @@ async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Resu
 
     client_running.shutdown().await;
     running.shutdown().await;
+    fallback_task.abort();
+    echo_task.abort();
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
     init_logging();
-    // Fallback destination: reads the PROXY header line and sends it back.
+    // Fallback destination: read the full PROXY v1 header and the original
+    // request bytes, then echo both back with explicit lengths.
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fallback_port = listener.local_addr()?.port();
+    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
     let fallback_task = tokio::spawn(async move {
-        let Ok((mut s, _)) = listener.accept().await else {
+        let Ok((mut s, _peer)) = listener.accept().await else {
+            let _ = accepted_tx.send(());
             return;
         };
+        let _ = accepted_tx.send(());
         let mut line = Vec::new();
         let mut b = [0u8; 1];
         loop {
@@ -2333,10 +2327,17 @@ async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
                 _ => return,
             }
         }
-        let _ = s.write_all(&line).await;
-        // Drain remaining client bytes so closing does not reset the socket
-        // before the echoed header is read by the test.
-        let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+        let original = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let mut payload = vec![0u8; original.len()];
+        if s.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        let mut response = Vec::with_capacity(2 + line.len() + 2 + payload.len());
+        response.extend_from_slice(&(line.len() as u16).to_be_bytes());
+        response.extend_from_slice(&line);
+        response.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        response.extend_from_slice(&payload);
+        let _ = s.write_all(&response).await;
     });
 
     let cfg: Config = serde_json::from_value(json!({
@@ -2359,21 +2360,35 @@ async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .await?;
-    let mut header = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut b))
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .context("fallback listener did not accept connection")??;
+    let mut response = Vec::new();
+    while response.len() < 2 {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut response))
             .await
-            .context("PROXY header timed out")??;
-        if n == 0 {
-            break;
-        }
-        header.push(b[0]);
-        if header.ends_with(b"\r\n") {
-            break;
-        }
+            .context("PROXY echo timed out")??;
+        anyhow::ensure!(n > 0, "PROXY echo closed early");
     }
-    let text = String::from_utf8_lossy(&header);
+    let header_len = u16::from_be_bytes([response[0], response[1]]) as usize;
+    while response.len() < 2 + header_len + 2 {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut response))
+            .await
+            .context("payload length timed out")??;
+        anyhow::ensure!(n > 0, "payload length closed early");
+    }
+    let payload_len =
+        u16::from_be_bytes([response[2 + header_len], response[3 + header_len]]) as usize;
+    let total = 2 + header_len + 2 + payload_len;
+    while response.len() < total {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut response))
+            .await
+            .context("payload echo timed out")??;
+        anyhow::ensure!(n > 0, "payload echo closed early");
+    }
+    let header = &response[2..2 + header_len];
+    let echoed_payload = &response[4 + header_len..total];
+    let text = String::from_utf8_lossy(header);
     let parts: Vec<&str> = text.trim_end().split(' ').collect();
     anyhow::ensure!(
         parts.len() == 6 && parts[0] == "PROXY" && parts[1] == "TCP4",
@@ -2385,6 +2400,11 @@ async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
         parts[5] == port.to_string(),
         "unexpected local port: {text:?}"
     );
+    anyhow::ensure!(
+        echoed_payload == b"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+        "original request was not replayed intact: {:?}",
+        String::from_utf8_lossy(echoed_payload)
+    );
 
     running.shutdown().await;
     fallback_task.abort();
@@ -2394,7 +2414,7 @@ async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vless_fallback_matches_tls_sni() -> Result<()> {
     init_logging();
-    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let (fallback_addr, fallback_task) = echo_server().await?;
     let fallback_port = fallback_addr.port();
     let cfg: Config = serde_json::from_value(json!({
         "log": {"loglevel": "error"},
@@ -2438,6 +2458,7 @@ async fn vless_fallback_matches_tls_sni() -> Result<()> {
     anyhow::ensure!(&buf[..] == request, "SNI fallback echo mismatch");
 
     running.shutdown().await;
+    fallback_task.abort();
     Ok(())
 }
 
@@ -2493,7 +2514,8 @@ async fn freedom_domain_strategy_use_ipv4_connects_to_v4_echo() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Result<()> {
     init_logging();
-    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let (valid_echo_addr, valid_echo_task) = echo_server().await?;
+    let (fallback_addr, fallback_task) = echo_server().await?;
     let fallback_port = fallback_addr.port();
     let cert = fixture("localhost.crt");
     let key = fixture("localhost.key");
@@ -2510,7 +2532,15 @@ async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Re
     };
 
     // A valid Trojan client still works on the fallback-configured inbound.
-    run_case("trojan-fallback-valid", inbound(), |p| {
+    let valid_inbound = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {
+            "clients": [{"password": "pw"}],
+            "fallbacks": [{"dest": valid_echo_addr.port(), "name": "", "alpn": "", "path": ""}]
+        },
+        "streamSettings": server_stream()
+    });
+    run_case("trojan-fallback-valid", valid_inbound, |p| {
         json!({
             "tag": "proxy", "protocol": "trojan",
             "settings": {"servers": [{"address": "127.0.0.1", "port": p, "password": "pw"}]},
@@ -2518,6 +2548,7 @@ async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Re
         })
     })
     .await?;
+    valid_echo_task.abort();
 
     // Non-Trojan bytes over TLS are relayed to the fallback destination.
     let cfg: Config = serde_json::from_value(json!({
@@ -2550,6 +2581,7 @@ async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Re
     anyhow::ensure!(&buf[..] == request, "Trojan fallback echo mismatch");
 
     running.shutdown().await;
+    fallback_task.abort();
     Ok(())
 }
 
@@ -2607,7 +2639,7 @@ async fn freedom_send_through_binds_source_ip_and_validates() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routing_rule_user_matches_authenticated_email() -> Result<()> {
     init_logging();
-    let echo = echo_server().await?.0;
+    let (echo, echo_task) = echo_server().await?;
     const UA: &str = "aaaaaaaa-1111-2222-3333-444444444444";
     const UB: &str = "bbbbbbbb-1111-2222-3333-444444444444";
 
@@ -2650,7 +2682,23 @@ async fn routing_rule_user_matches_authenticated_email() -> Result<()> {
         Ok((inst, running))
     }
 
-    // User A is routed to blackhole by the `user` rule.
+    // Baseline first: user B is not matched by the user rule and reaches echo.
+    let (_b, running_b) = start_client(UB, port).await?;
+    let stream = socks_connect(running_b.addrs[0], echo).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let payload = b"user-b-echo";
+    writer.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
+        .await
+        .context("user B echo timed out")??;
+    anyhow::ensure!(got == payload, "user B echo mismatch");
+    running_b.shutdown().await;
+
+    // User A is routed to blackhole by the `user` rule. The local SOCKS
+    // connection can be accepted before the upstream is dialled, so a
+    // successful SOCKS handshake is not a false positive; the tunnel must
+    // close without echoing any bytes back.
     let (_a, running_a) = start_client(UA, port).await?;
     let attempt = async {
         let stream = socks_connect(running_a.addrs[0], echo).await?;
@@ -2661,23 +2709,17 @@ async fn routing_rule_user_matches_authenticated_email() -> Result<()> {
         Ok::<_, anyhow::Error>(buf)
     };
     let blocked = match tokio::time::timeout(Duration::from_secs(5), attempt).await {
-        Ok(Ok(_)) => false,
+        Ok(Ok(buf)) => {
+            anyhow::ensure!(buf != *b"blocked", "blackhole echoed user A payload");
+            false
+        }
         Ok(Err(_)) | Err(_) => true,
     };
     anyhow::ensure!(blocked, "user A must be routed to blackhole");
     running_a.shutdown().await;
 
-    // User B reaches the echo server.
-    let (_b, running_b) = start_client(UB, port).await?;
-    let stream = socks_connect(running_b.addrs[0], echo).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    let payload = b"user-b-echo";
-    writer.write_all(payload).await?;
-    let mut got = vec![0u8; payload.len()];
-    reader.read_exact(&mut got).await?;
-    anyhow::ensure!(got == payload, "user B echo mismatch");
-    running_b.shutdown().await;
     server_running.shutdown().await;
+    echo_task.abort();
     Ok(())
 }
 

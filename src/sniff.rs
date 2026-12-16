@@ -28,10 +28,46 @@ pub enum SniffProtocol {
 impl SniffProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Http => "http",
+            // Xray's HTTP/1.x sniffer reports `http1`; routing uses prefix
+            // matching, so `protocol: http` still matches this value.
+            Self::Http => "http1",
             Self::Tls => "tls",
         }
     }
+}
+
+/// Minimal state of a TLS handshake record header, when those five bytes are
+/// already buffered. The record length lets `sniff_stream` read exactly the
+/// rest of the record instead of waiting for the general sniff timeout.
+fn tls_record_header(data: &[u8]) -> Option<usize> {
+    if data.len() < 5 || data[0] != 0x16 || data[1] != 0x03 {
+        return None;
+    }
+    let len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    if len < 4 {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Prefix can no longer become HTTP (no complete request head) or TLS; stop
+/// reading early so ordinary non-sniffable traffic is not delayed.
+fn can_still_sniff(data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return true;
+    }
+    let http_method = data
+        .split(|&b| b == b' ' || b == b'\r' || b == b'\n')
+        .next()
+        .is_some_and(|m| {
+            let known: [&[u8]; 7] = [
+                b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"CONNECT",
+            ];
+            known
+                .iter()
+                .any(|candidate| m.eq_ignore_ascii_case(candidate))
+        });
+    http_method || tls_record_header(data).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,19 +272,30 @@ pub async fn sniff_stream<R: AsyncRead + Unpin>(
 ) -> (Vec<u8>, Replay<R>) {
     let mut buf = vec![0u8; max.min(SNIFF_MAX_BYTES)];
     let mut filled = 0usize;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        let data = &buf[..filled];
+        if sniff(data).is_some() || data.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        // Once a TLS record header is complete we know exactly how many bytes
+        // the handshake record needs. Keep reading up to that boundary (or the
+        // overall buffer cap); no need to wait another full timeout afterwards.
+        let tls_need = tls_record_header(data).map(|expected| expected.saturating_sub(filled));
+        if tls_need == Some(0) {
+            break;
+        }
+        if filled >= 5 && !can_still_sniff(data) {
+            break;
+        }
         let remaining = &mut buf[filled..];
         if remaining.is_empty() {
             break;
         }
-        match tokio::time::timeout(timeout, r.read(remaining)).await {
+        match tokio::time::timeout_at(deadline, r.read(remaining)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => {
                 filled += n;
-                let data = &buf[..filled];
-                if sniff(data).is_some() || data.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
             }
         }
     }
@@ -349,19 +396,22 @@ pub fn route_target(target: &Target, result: &SniffResult, override_target: bool
     if !override_target {
         return target.clone();
     }
-    let port = result.port.unwrap_or(target.port);
-    Target::new(Address::Domain(result.domain.clone()), port)
+    // Xray's HTTP sniffer only replaces the address; the dispatcher keeps the
+    // original destination port. `result.port` stays available for attrs/logging.
+    Target::new(Address::Domain(result.domain.clone()), target.port)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn parses_http_host_with_and_without_port() {
         let head = b"GET /path HTTP/1.1\r\nHost: Example.COM:8080\r\n\r\n";
         let r = sniff_http(head).unwrap();
         assert_eq!(r.protocol, SniffProtocol::Http);
+        assert_eq!(r.protocol.as_str(), "http1");
         assert_eq!(r.domain, "example.com");
         assert_eq!(r.port, Some(8080));
         assert_eq!(r.attrs.get(":method").map(String::as_str), Some("GET"));
@@ -444,6 +494,100 @@ mod tests {
         assert_eq!(r.domain, "www.example.com");
         assert_eq!(r.port, None);
         assert!(sniff_tls(&record[..record.len() - 2]).is_none());
+    }
+
+    #[test]
+    fn route_target_preserves_original_port() {
+        let head = b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n";
+        let result = sniff_http(head).unwrap();
+        assert_eq!(result.port, Some(8080));
+        let original = Target::from_host_port("1.2.3.4", 443);
+        let routed = route_target(&original, &result, true);
+        assert_eq!(routed.address.domain(), Some("example.com"));
+        assert_eq!(routed.port, 443);
+        assert_eq!(route_target(&original, &result, false), original);
+    }
+
+    #[tokio::test]
+    async fn sniff_stream_reads_split_tls_record_within_deadline() {
+        let record = tls_hello_with_sni(b"split.example.com");
+        let split = 7;
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let writer_record = record.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&writer_record[..split]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tx.write_all(&writer_record[split..]).await.unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        let (prefix, mut replay) =
+            sniff_stream(rx, std::time::Duration::from_millis(400), 1024).await;
+        let elapsed = start.elapsed();
+        writer.await.unwrap();
+
+        assert_eq!(prefix, record);
+        assert_eq!(sniff_tls(&prefix).unwrap().domain, "split.example.com");
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "TLS sniff waited {elapsed:?}; should stop after the complete record"
+        );
+        let mut out = Vec::new();
+        replay.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, record);
+    }
+
+    #[tokio::test]
+    async fn sniff_stream_stops_early_on_unknown_prefix() {
+        // A scripted reader that delivers an unrecognisable 5-byte prefix
+        // first. The early-stop path must break before the 2s timeout instead
+        // of waiting for more bytes.
+        struct TwoReads {
+            first: Vec<u8>,
+            second: Vec<u8>,
+            first_done: bool,
+        }
+
+        impl AsyncRead for TwoReads {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let chunk = if !self.first_done {
+                    self.first_done = true;
+                    &mut self.first
+                } else {
+                    &mut self.second
+                };
+                if chunk.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = buf.remaining().min(chunk.len());
+                buf.put_slice(&chunk[..n]);
+                chunk.drain(..n);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let data = b"\x00\xff\x13\x37unknown-protocol-payload".to_vec();
+        let reader = TwoReads {
+            first: data[..5].to_vec(),
+            second: data[5..].to_vec(),
+            first_done: false,
+        };
+        let start = std::time::Instant::now();
+        let (prefix, mut replay) =
+            sniff_stream(reader, std::time::Duration::from_secs(2), 1024).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "{elapsed:?}"
+        );
+        assert_eq!(prefix, data[..5]);
+        let mut out = Vec::new();
+        replay.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, data);
     }
 
     #[tokio::test]

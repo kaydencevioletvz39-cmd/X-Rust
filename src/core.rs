@@ -784,45 +784,48 @@ fn validate_sniffing(cfg: Option<&crate::config::SniffingConfig>) -> Result<()> 
 }
 
 fn parse_fallback_dest(dest: &Value) -> Result<Target> {
-    match dest {
-        Value::Number(n) => {
-            let p = n.as_u64().context("fallback dest port")?;
-            let p = u16::try_from(p).context("fallback dest port out of range")?;
-            if p == 0 {
-                bail!("fallback dest port must not be zero");
-            }
-            Ok(Target::new(
-                Address::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                p,
-            ))
-        }
-        Value::String(s) => {
-            let s = s.trim();
-            if let Some(rest) = s.strip_prefix('[') {
-                let (host, tail) = rest
-                    .split_once(']')
-                    .context("unterminated IPv6 fallback dest")?;
-                let port: u16 = tail
-                    .strip_prefix(':')
-                    .context("fallback dest needs a port")?
-                    .parse()
-                    .context("fallback dest port")?;
+    let target: Target = (|| -> Result<Target> {
+        match dest {
+            Value::Number(n) => {
+                let p = n.as_u64().context("fallback dest port")?;
+                let p = u16::try_from(p).context("fallback dest port out of range")?;
                 Ok(Target::new(
-                    Address::Ip(host.parse().context("invalid IPv6 fallback dest")?),
-                    port,
+                    Address::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                    p,
                 ))
-            } else if let Some((host, port)) = s.rsplit_once(':') {
-                if host.is_empty() {
-                    bail!("fallback dest host is empty");
-                }
-                let port: u16 = port.parse().context("fallback dest port")?;
-                Ok(Target::new(Address::parse(host), port))
-            } else {
-                bail!("fallback dest must be \"host:port\" or a port number");
             }
+            Value::String(s) => {
+                let s = s.trim();
+                if let Some(rest) = s.strip_prefix('[') {
+                    let (host, tail) = rest
+                        .split_once(']')
+                        .context("unterminated IPv6 fallback dest")?;
+                    let port: u16 = tail
+                        .strip_prefix(':')
+                        .context("fallback dest needs a port")?
+                        .parse()
+                        .context("fallback dest port")?;
+                    Ok(Target::new(
+                        Address::Ip(host.parse().context("invalid IPv6 fallback dest")?),
+                        port,
+                    ))
+                } else if let Some((host, port)) = s.rsplit_once(':') {
+                    if host.is_empty() {
+                        bail!("fallback dest host is empty");
+                    }
+                    let port: u16 = port.parse().context("fallback dest port")?;
+                    Ok(Target::new(Address::parse(host), port))
+                } else {
+                    bail!("fallback dest must be \"host:port\" or a port number");
+                }
+            }
+            _ => bail!("fallback dest must be a string or a port number"),
         }
-        _ => bail!("fallback dest must be a string or a port number"),
+    })()?;
+    if target.port == 0 {
+        bail!("fallback dest port must not be zero");
     }
+    Ok(target)
 }
 
 fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
@@ -832,9 +835,23 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
             bail!("fallbacks[{idx}] must be an object");
         }
         for key in entry.as_object().map(|o| o.keys()).into_iter().flatten() {
-            if !matches!(key.as_str(), "name" | "alpn" | "path" | "dest" | "xver") {
+            if !matches!(
+                key.as_str(),
+                "name" | "alpn" | "path" | "dest" | "xver" | "type"
+            ) {
                 bail!("fallbacks[{idx}] has unsupported field \"{key}\"");
             }
+        }
+        // Xray's Fallback proto carries a `type` (dialer network), normally
+        // "tcp". Accept an absent/empty value as the default; reject other
+        // networks explicitly instead of silently ignoring them.
+        match entry.get("type") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.is_empty() || s.eq_ignore_ascii_case("tcp") => {}
+            Some(Value::String(s)) => {
+                bail!("fallbacks[{idx}].type \"{s}\" is not supported (only \"tcp\")")
+            }
+            Some(_) => bail!("fallbacks[{idx}].type must be a string"),
         }
         let name = json_str(entry, "name").unwrap_or("").to_ascii_lowercase();
         let alpn = json_str(entry, "alpn").unwrap_or("").to_ascii_lowercase();
@@ -857,6 +874,13 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
         });
     }
     Ok(out)
+}
+
+fn fallback_dest_is_loopback(dest: &Target) -> bool {
+    match dest.address {
+        Address::Ip(ip) => ip.is_loopback(),
+        Address::Domain(ref domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Extracts the request path from the first line of an HTTP request; returns
@@ -886,16 +910,33 @@ fn pick_fallback<'a>(
     let path = http_request_path(prefix);
     let sni = sni.map(|s| s.to_ascii_lowercase());
     let alpn = alpn.map(|s| s.to_ascii_lowercase());
+    // Xray first resolves the SNI/name bucket: an exact (lowercased) name
+    // wins; longest substring matching is only used when there is no exact
+    // name entry and the fallback table has more than one name or no default
+    // (empty-name) entry. Within that bucket, path/alpn specificity decides.
+    let name_entries: Vec<&str> = fallbacks
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let allow_substring =
+        || name_entries.len() > 1 || !fallbacks.iter().any(|entry| entry.name.is_empty());
+    let matches_name = |entry: &FallbackEntry| -> bool {
+        if entry.name.is_empty() {
+            return true;
+        }
+        match sni.as_deref() {
+            Some(s) if s == entry.name => true,
+            Some(s) if allow_substring() && s.contains(&entry.name) => true,
+            _ => false,
+        }
+    };
     // Pick the most specific matching entry: name and alpn must match exactly
     // when configured (empty matches anything), and a non-empty path must
     // equal the HTTP request path. The default entry has all three empty.
     let mut best: Option<(&FallbackEntry, u8)> = None;
     for entry in fallbacks {
-        let name_ok = entry.name.is_empty()
-            || sni
-                .as_deref()
-                .is_some_and(|s| s == entry.name || s.contains(&entry.name));
-        if !name_ok {
+        if !matches_name(entry) {
             continue;
         }
         let alpn_ok = entry.alpn.is_empty() || alpn.as_deref() == Some(entry.alpn.as_str());
@@ -921,6 +962,35 @@ fn pick_fallback<'a>(
             best = Some((entry, score));
         }
     }
+    if let Some(sni) = sni.as_deref() {
+        if name_entries.contains(&sni) {
+            // Re-run restricted to the exact-name bucket: a lower-scoring
+            // exact entry must beat a higher-scoring substring/default entry.
+            let mut exact_best: Option<(&FallbackEntry, u8)> = None;
+            for entry in fallbacks {
+                if entry.name != sni
+                    || !(entry.alpn.is_empty() || alpn.as_deref() == Some(entry.alpn.as_str()))
+                {
+                    continue;
+                }
+                let path_ok = if entry.path.is_empty() {
+                    true
+                } else {
+                    !path.is_empty() && entry.path == path
+                };
+                if !path_ok {
+                    continue;
+                }
+                let score = 4
+                    + (if entry.alpn.is_empty() { 0 } else { 2 })
+                    + (if entry.path.is_empty() { 0 } else { 1 });
+                if exact_best.map_or(true, |(_, s)| score > s) {
+                    exact_best = Some((entry, score));
+                }
+            }
+            best = exact_best;
+        }
+    }
     best.map(|(entry, _)| entry)
 }
 
@@ -937,41 +1007,56 @@ async fn precheck_fallback(
     local: Option<SocketAddr>,
     tls_meta: Option<crate::transport::tls::TlsClientMeta>,
 ) -> Result<Option<BoxStream>> {
-    let mut head = [0u8; 17];
-    let mut filled = 0usize;
-    while filled < head.len() {
-        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut head[filled..])).await
-        {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut prefix = Vec::with_capacity(17);
+    let mut chunk = [0u8; 17];
+    let mut definitive_wrong_version = false;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
             Ok(Ok(0)) => break,
-            Ok(Ok(n)) => filled += n,
+            Ok(Ok(n)) => {
+                let start = prefix.len();
+                prefix.extend_from_slice(&chunk[..n]);
+                if start == 0 {
+                    definitive_wrong_version = prefix[0] != crate::protocol::vless::VLESS_VERSION;
+                }
+            }
             Ok(Err(e)) => return Err(e).context("fallback precheck read"),
             Err(_) => {
                 tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
-                return Ok(None);
+                break;
             }
         }
+        if prefix.len() >= 17 || definitive_wrong_version {
+            break;
+        }
     }
-    if filled == 0 {
+    if prefix.is_empty() {
         return Ok(None);
     }
-    let is_vless = if filled == head.len() && head[0] == crate::protocol::vless::VLESS_VERSION {
-        let id: [u8; 16] = head[1..17].try_into().expect("17-byte prefix");
-        match &inbound.kind {
-            InboundKind::Vless(h) => h.account_for(&id).is_ok(),
-            _ => false,
+    if prefix
+        .first()
+        .copied()
+        .is_some_and(|b| b == crate::protocol::vless::VLESS_VERSION)
+    {
+        if prefix.len() < 17 {
+            // A partial VLESS header is still a plausible proxy request:
+            // replay every byte to the protocol handler instead of dropping
+            // it or handing it to the fallback destination.
+            let replay = crate::sniff::Replay::new(prefix, stream);
+            return Ok(Some(Box::new(replay)));
         }
-    } else {
-        false
-    };
-    if is_vless {
-        let replay = crate::sniff::Replay::new(head[..filled].to_vec(), stream);
-        return Ok(Some(Box::new(replay)));
+        let id: [u8; 16] = prefix[1..17].try_into().expect("17-byte prefix");
+        if matches!(&inbound.kind, InboundKind::Vless(h) if h.account_for(&id).is_ok()) {
+            let replay = crate::sniff::Replay::new(prefix, stream);
+            return Ok(Some(Box::new(replay)));
+        }
     }
-    // Not a VLESS request for a known user: gather enough bytes for an HTTP
-    // request path (if any) and relay to the matching fallback destination.
-    let mut prefix = head[..filled].to_vec();
-    let mut stream = stream;
-    extend_prefix_until_crlf(&mut prefix, &mut stream).await;
+    // Wrong version or a complete header for an unknown UUID is an
+    // unambiguous non-VLESS request. Gather enough bytes for an HTTP request
+    // path (if any) and relay to the matching fallback destination.
+    prefix.truncate(17);
+    extend_prefix_until_crlf_at(&mut prefix, &mut stream, deadline).await;
     relay_fallback(inbound, prefix, stream, peer, local, tls_meta.as_ref()).await?;
     Ok(None)
 }
@@ -1002,63 +1087,69 @@ async fn precheck_trojan_fallback(
     local: Option<SocketAddr>,
     tls_meta: Option<crate::transport::tls::TlsClientMeta>,
 ) -> Result<Option<BoxStream>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut prefix: Vec<u8> = Vec::with_capacity(58);
-    let mut buf = [0u8; 64];
-    while prefix.len() < 58 {
-        let want = 58 - prefix.len();
-        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf[..want])).await {
+    let mut buf = [0u8; 58];
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
             Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                prefix.extend_from_slice(&buf[..n]);
-                if !trojan_prefix_plausible(&prefix) {
-                    break;
-                }
-            }
+            Ok(Ok(n)) => prefix.extend_from_slice(&buf[..n]),
             Ok(Err(e)) => return Err(e).context("fallback precheck read"),
             Err(_) => {
-                if prefix.is_empty() {
-                    tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
-                    return Ok(None);
-                }
+                tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
                 break;
             }
+        }
+        if prefix.len() >= 58 || !trojan_prefix_plausible(&prefix) {
+            break;
         }
     }
     if prefix.is_empty() {
         return Ok(None);
     }
-    let is_trojan = prefix.len() == 58
-        && prefix[56] == b'\r'
-        && prefix[57] == b'\n'
-        && match &inbound.kind {
-            InboundKind::Trojan(h) => {
-                let mut hash = [0u8; 56];
-                hash.copy_from_slice(&prefix[..56]);
-                h.matches_password_hash(&hash)
-            }
-            _ => false,
-        };
-    if is_trojan {
+    if trojan_prefix_plausible(&prefix) && prefix.len() < 58 {
+        // Incomplete but still plausible Trojan password frame: hand every
+        // byte back to the Trojan protocol handler; never send a valid but
+        // fragmented client prefix to the fallback destination.
         let replay = crate::sniff::Replay::new(prefix, stream);
         return Ok(Some(Box::new(replay)));
     }
-    extend_prefix_until_crlf(&mut prefix, &mut stream).await;
+    let known_password = if prefix.len() >= 58 && prefix[56] == b'\r' && prefix[57] == b'\n' {
+        let mut hash = [0u8; 56];
+        hash.copy_from_slice(&prefix[..56]);
+        matches!(&inbound.kind, InboundKind::Trojan(h) if h.matches_password_hash(&hash))
+    } else {
+        false
+    };
+    if known_password {
+        let replay = crate::sniff::Replay::new(prefix, stream);
+        return Ok(Some(Box::new(replay)));
+    }
+    prefix.truncate(58);
+    extend_prefix_until_crlf_at(&mut prefix, &mut stream, deadline).await;
     relay_fallback(inbound, prefix, stream, peer, local, tls_meta.as_ref()).await?;
     Ok(None)
 }
 
-/// Reads up to 512 more bytes (100 ms) until a CRLF is seen, for HTTP path
-/// matching in fallback selection.
-async fn extend_prefix_until_crlf(prefix: &mut Vec<u8>, stream: &mut BoxStream) {
+/// Reads up to 512 more bytes (100 ms, bounded by `deadline`) until a CRLF is
+/// seen, for HTTP path matching in fallback selection.
+async fn extend_prefix_until_crlf_at(
+    prefix: &mut Vec<u8>,
+    stream: &mut BoxStream,
+    deadline: tokio::time::Instant,
+) {
     if prefix.windows(2).any(|w| w == b"\r\n") {
         return;
     }
     let mut extra = [0u8; 512];
     let mut total = 0usize;
     loop {
-        match tokio::time::timeout(Duration::from_millis(100), stream.read(&mut extra[total..]))
-            .await
-        {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = remaining.min(Duration::from_millis(100));
+        if wait.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(wait, stream.read(&mut extra[total..])).await {
             Ok(Ok(n)) if n > 0 => {
                 total += n;
                 if extra[..total].windows(2).any(|w| w == b"\r\n") || total >= extra.len() {
@@ -1277,6 +1368,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let mut vless_enc = None;
     let mut fallbacks: Vec<FallbackEntry> = Vec::new();
     let mut ss_plugin = None;
+    let mut log_untrusted_fallback = false;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
             let users = users_from_accounts(settings)?;
@@ -1291,6 +1383,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             if !fallbacks.is_empty() && !decryption_is_none(settings) {
                 bail!("VLESS fallbacks cannot be combined with VLESS Encryption in this build");
             }
+            log_untrusted_fallback = !fallbacks.is_empty();
             let decryption = json_str(settings, "decryption").unwrap_or("none");
             if !decryption.eq_ignore_ascii_case("none") {
                 vless_enc = Some(Arc::new(
@@ -1340,6 +1433,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         }
         "trojan" => {
             fallbacks = parse_fallbacks(settings)?;
+            log_untrusted_fallback = !fallbacks.is_empty();
             let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let pw = json_str(client, "password").context("Trojan client is missing \"password\"")?;
@@ -1393,6 +1487,16 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             "inbound protocol \"{other}\" is not supported by this build (supported: socks, http, vless, vmess, trojan, shadowsocks)"
         ),
     };
+    if log_untrusted_fallback
+        && fallbacks
+            .iter()
+            .any(|entry| !fallback_dest_is_loopback(&entry.dest))
+    {
+        tracing::warn!(
+            inbound = %tag,
+            "inbound fallbacks include a non-loopback destination: this port exposes an unauthenticated TCP relay to that destination for clients that fail protocol authentication"
+        );
+    }
     let users = user_store_for(&kind);
     Ok(Inbound {
         tag,
@@ -3110,46 +3214,61 @@ impl Instance {
         // destination override / route-only semantics. Runs after the
         // transport + inbound protocol handshakes (plaintext) and before
         // dial/UDP special cases. The replay wrapper preserves all bytes.
-        let (target, stream, sniff_result) = if let Some(cfg) = inbound.sniffing.as_ref() {
-            if cfg.enabled && !cfg.metadata_only {
-                let protocols: std::collections::HashSet<_> = cfg
-                    .dest_override
-                    .iter()
-                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
-                        "http" => Some(crate::sniff::SniffProtocol::Http),
-                        "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
-                        _ => None,
-                    })
-                    .collect();
-                let (prefix, replay) = crate::sniff::sniff_stream(
-                    stream,
-                    crate::sniff::SNIFF_TIMEOUT,
-                    crate::sniff::SNIFF_MAX_BYTES,
-                )
-                .await;
-                let result = crate::sniff::sniff(&prefix);
-                let new_target = match &result {
-                    Some(r)
-                        if protocols.contains(&r.protocol)
-                            && !crate::sniff::is_excluded(r, &target, cfg) =>
-                    {
-                        crate::sniff::route_target(&target, r, !cfg.route_only)
-                    }
-                    _ => target.clone(),
-                };
-                (new_target, Box::new(replay) as BoxStream, result)
+        let (route_target, target, stream, sniff_result) =
+            if let Some(cfg) = inbound.sniffing.as_ref() {
+                if cfg.enabled && !cfg.metadata_only {
+                    let protocols: std::collections::HashSet<_> = cfg
+                        .dest_override
+                        .iter()
+                        .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                            "http" => Some(crate::sniff::SniffProtocol::Http),
+                            "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
+                            _ => None,
+                        })
+                        .collect();
+                    let (prefix, replay) = crate::sniff::sniff_stream(
+                        stream,
+                        crate::sniff::SNIFF_TIMEOUT,
+                        crate::sniff::SNIFF_MAX_BYTES,
+                    )
+                    .await;
+                    let result = crate::sniff::sniff(&prefix);
+                    let route_target = match &result {
+                        Some(r)
+                            if protocols.contains(&r.protocol)
+                                && !crate::sniff::is_excluded(r, &target, cfg) =>
+                        {
+                            crate::sniff::route_target(&target, r, true)
+                        }
+                        _ => target.clone(),
+                    };
+                    let dial_target = match &result {
+                        Some(r)
+                            if protocols.contains(&r.protocol)
+                                && !crate::sniff::is_excluded(r, &target, cfg) =>
+                        {
+                            crate::sniff::route_target(&target, r, !cfg.route_only)
+                        }
+                        _ => target.clone(),
+                    };
+                    (
+                        route_target,
+                        dial_target,
+                        Box::new(replay) as BoxStream,
+                        result,
+                    )
+                } else {
+                    (target.clone(), target, stream, None)
+                }
             } else {
-                (target, stream, None)
-            }
-        } else {
-            (target, stream, None)
-        };
+                (target.clone(), target, stream, None)
+            };
         let sniff_protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
         let sniff_attrs = sniff_result.map(|r| r.attrs);
         let out_tag = self
             .router
             .select_async_with(
-                &target,
+                &route_target,
                 &inbound.tag,
                 &crate::router::RouteContext {
                     source: peer,
@@ -3979,6 +4098,114 @@ mod tests {
         assert_eq!(pick(None, None), 1);
         let only_named = vec![fb("example.com", "", "", 2)];
         assert!(pick_fallback(&only_named, prefix, Some("other.com"), None).is_none());
+    }
+
+    #[test]
+    fn fallback_dest_rejects_port_zero_in_all_forms() {
+        for raw in [json!(0), json!("127.0.0.1:0"), json!("[::1]:0")] {
+            assert!(
+                parse_fallback_dest(&raw).is_err(),
+                "unexpectedly accepted fallback dest {raw}"
+            );
+        }
+        assert!(parse_fallback_dest(&json!("127.0.0.1:80")).is_ok());
+    }
+
+    #[test]
+    fn fallback_type_accepts_tcp_and_rejects_other_networks() {
+        let base = json!({
+            "name": "",
+            "alpn": "",
+            "path": "",
+            "dest": 8080,
+            "xver": 0
+        });
+        for ty in [json!("tcp"), json!("TCP"), json!(""), json!(null)] {
+            let mut entry = base.clone();
+            entry
+                .as_object_mut()
+                .unwrap()
+                .insert("type".into(), ty.clone());
+            let settings = json!({"fallbacks": [entry]});
+            assert!(
+                parse_fallbacks(&settings).is_ok(),
+                "unexpectedly rejected fallback type {ty}"
+            );
+        }
+        let mut entry = base;
+        entry
+            .as_object_mut()
+            .unwrap()
+            .insert("type".into(), json!("udp"));
+        let settings = json!({"fallbacks": [entry]});
+        assert!(parse_fallbacks(&settings)
+            .unwrap_err()
+            .to_string()
+            .contains("not supported"));
+    }
+
+    #[test]
+    fn fallback_sni_substring_is_xray_scoped() {
+        let fb = |name: &str, port: u16| FallbackEntry {
+            name: name.into(),
+            alpn: String::new(),
+            path: String::new(),
+            dest: Target::new(
+                crate::address::Address::Ip("127.0.0.1".parse().unwrap()),
+                port,
+            ),
+            xver: 0,
+        };
+        // A lone named entry uses longest-substring matching when there is no
+        // default (empty-name) bucket (Xray: napfb[""] == nil).
+        let single = vec![fb("evil.com", 1)];
+        assert_eq!(
+            pick_fallback(&single, b"GET / HTTP/1.1\r\n", Some("not-evil.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        assert_eq!(
+            pick_fallback(&single, b"GET / HTTP/1.1\r\n", Some("evil.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        // With a default entry and only one named entry, substring matching is
+        // disabled and non-SNI traffic goes to the default bucket.
+        let with_default = vec![fb("", 9), fb("evil.com", 1)];
+        assert_eq!(
+            pick_fallback(
+                &with_default,
+                b"GET / HTTP/1.1\r\n",
+                Some("not-evil.com"),
+                None
+            )
+            .unwrap()
+            .dest
+            .port,
+            9
+        );
+        // Two named entries enable longest substring matching.
+        let multiple = vec![fb("evil.com", 1), fb("com", 2)];
+        assert_eq!(
+            pick_fallback(&multiple, b"GET / HTTP/1.1\r\n", Some("not-evil.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            1
+        );
+        // An exact SNI entry always wins over a substring/default entry.
+        let exact = vec![fb("example.com", 3), fb("com", 2), fb("", 9)];
+        assert_eq!(
+            pick_fallback(&exact, b"GET / HTTP/1.1\r\n", Some("example.com"), None)
+                .unwrap()
+                .dest
+                .port,
+            3
+        );
     }
 
     #[test]

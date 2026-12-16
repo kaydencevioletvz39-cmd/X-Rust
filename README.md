@@ -69,14 +69,14 @@
 - `source` / `sourceIP`：入站源 IP，语法与 `ip` 相同（`!` 反转）
 - `sourcePort`：入站连接源端口（数字、范围或数组）
 - `localIP` / `localPort`：入站监听侧地址与端口，语法分别与 `ip` / `port` 相同
-- `protocol`：嗅探出的内容协议前缀（`http` 可命中 `http1`，`tls` 命中 TLS；需开启 sniffing）
+- `protocol`：嗅探出的内容协议前缀（嗅探结果为 `http1` / `tls`，配置 `http` 通过前缀匹配命中 HTTP/1.x；需开启 sniffing）
 - `user`：已认证用户的 email（精确匹配或 `regexp:` 正则；无认证用户时不命中）
 - `attrs`：嗅探出的 HTTP 属性对象（键小写；值为正则，兼容 `regexp:` 前缀；每个键都必须存在且匹配，如 `{":method": "POST"}`；无嗅探属性时不命中）
 - `port`：数字、`80,443,8000-9000`、数组
 - `network`：`tcp` / `raw` / `udp`
 - `inboundTag`、`outboundTag`
 
-入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名可按 `destOverride` 覆盖路由目标（拨号目标按 `routeOnly` 决定），首包通过 replay 流完整回注，不丢数据。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
+入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据；HTTP 属性 `:method` / `:path` / `:host` 与请求头用于 `attrs` 路由。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
 
 `geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（`:method` / `:path` / `:host` 与小写 header 名）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
@@ -284,7 +284,8 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - `finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会报错。
 - Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 - VLESS 的 `flow` 必须是 `xtls-rprx-vision`（或其 `-udp443` 后缀），且只能与 `tls`/`reality` + `tcp`/`raw` 组合。
-- VLESS / Trojan 入站的 `settings.fallbacks` 支持默认项以及按 TLS SNI（`name`）、协商 ALPN（`alpn`）与 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`；`xver` 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2）。VLESS 非 VLESS 首字节/未知 UUID 的请求、Trojan 密码帧不匹配的请求会按最具体的匹配项转发到 fallback 目标并回注首包；`xver` 大于 2 报错。
+- VLESS / Trojan 入站的 `settings.fallbacks` 支持默认项以及按 TLS SNI（`name`）、协商 ALPN（`alpn`）与 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`，端口 0 报错；`xver` 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2；可选 `type` 仅接受 `tcp`）。VLESS 非 VLESS 首字节/未知 UUID 的请求、Trojan 密码帧不匹配的请求会按最具体的匹配项转发到 fallback 目标并回注首包；`xver` 大于 2 报错。首包预读使用单一整体 deadline：分片到达且仍可能是合法 VLESS/Trojan 首部时会回注给正常握手，不会误入 fallback。
+  - **安全边界**：与 Xray 的 fallback 一样，配置了 `fallbacks` 的 VLESS/Trojan 入站端口会对任何能连到该端口的客户端开放一条“认证前”的 TCP 转发通道到 `dest`（未通过代理认证的字节会原样转发并回传响应）。因此 `dest` 必须是你信任的本地/受控目标；若 `dest` 不是回环地址，启动时会打印 `WARN` 日志提醒。
 
 ## 控制面：日志、统计与 gRPC API
 
@@ -379,7 +380,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **158 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --lib` | **164 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、routeOnly 目标拆分、fallback 预读/SNI 匹配、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
 | `cargo test --test integration` | **38 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
