@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "X-Rust — a Rust proxy kernel speaking Xray-compatible wire protocols"
 license = "MPL-2.0"
+repository = "https://github.com/kaydencevioletvz39-cmd/X-Rust"
 
 [lib]
 name = "x_rust"
