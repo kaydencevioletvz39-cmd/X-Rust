@@ -2276,7 +2276,11 @@ impl Instance {
                             .select_async_with(
                                 &target,
                                 &inbound.tag,
-                                &crate::router::RouteContext { source: Some(peer), protocol: None },
+                                &crate::router::RouteContext {
+                                source: Some(peer),
+                                protocol: None,
+                                user: None,
+                            },
                             )
                             .await
                             .to_owned();
@@ -2615,7 +2619,11 @@ impl Instance {
                     .select_async_with(
                         &target,
                         &inbound.tag,
-                        &crate::router::RouteContext::default(),
+                        &crate::router::RouteContext {
+                            source: None,
+                            protocol: None,
+                            user: email.clone(),
+                        },
                     )
                     .await
                     .to_owned();
@@ -2944,6 +2952,7 @@ impl Instance {
                 &crate::router::RouteContext {
                     source: peer,
                     protocol: sniff_protocol,
+                    user: email.clone(),
                 },
             )
             .await
@@ -3150,7 +3159,11 @@ impl Instance {
                             .select_async_with(
                                 &decoded.target,
                                 &inbound.tag,
-                                &crate::router::RouteContext { source: Some(peer), protocol: None },
+                                &crate::router::RouteContext {
+                                    source: Some(peer),
+                                    protocol: None,
+                                    user: decoded.email.clone(),
+                                },
                             )
                             .await
                             .to_owned();

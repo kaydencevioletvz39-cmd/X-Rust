@@ -303,6 +303,10 @@ struct CompiledRule {
     /// Sniffed protocol prefixes (Xray semantics: `protocol.startswith(p)`).
     protocols: Vec<String>,
     protocol_field: bool,
+    /// Authenticated user emails (exact) and `regexp:` patterns.
+    users: Vec<String>,
+    user_regexps: Vec<Regex>,
+    user_field: bool,
     ports: Vec<(u16, u16)>,
     port_field: bool,
     network: String,
@@ -311,13 +315,15 @@ struct CompiledRule {
 }
 
 /// Contextual information used by routing rules that are not properties of
-/// the target (source address and sniffed content protocol).
-#[derive(Clone, Copy, Debug, Default)]
+/// the target (source address, sniffed content protocol, authenticated user).
+#[derive(Clone, Debug, Default)]
 pub struct RouteContext {
     /// Source/peer address of the inbound connection, when known.
     pub source: Option<SocketAddr>,
     /// Sniffed content protocol (`http` / `tls`), when sniffing is enabled.
     pub protocol: Option<&'static str>,
+    /// Authenticated user's email, when the inbound reported one.
+    pub user: Option<String>,
 }
 
 fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
@@ -375,6 +381,7 @@ impl CompiledRule {
         let mut extra = rule.extra;
         let source_raw = extra.remove("source").or_else(|| extra.remove("sourceIP"));
         let protocol_raw = extra.remove("protocol");
+        let user_raw = extra.remove("user");
         let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
@@ -382,7 +389,7 @@ impl CompiledRule {
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, port, network, inboundTag, outboundTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, protocol, user, port, network, inboundTag, outboundTag)",
                 unsupported.join(", ")
             );
         }
@@ -416,6 +423,36 @@ impl CompiledRule {
             }
         }
         let protocol_field = !protocols.is_empty();
+        let mut users = Vec::new();
+        let mut user_regexps = Vec::new();
+        if let Some(raw) = user_raw {
+            let mut push = |s: &str| -> Result<()> {
+                if s.is_empty() {
+                    return Ok(());
+                }
+                if let Some(pattern) = s.strip_prefix("regexp:") {
+                    user_regexps.push(
+                        Regex::new(pattern)
+                            .with_context(|| format!("invalid user regexp \"{pattern}\""))?,
+                    );
+                } else {
+                    users.push(s.to_owned());
+                }
+                Ok(())
+            };
+            match &raw {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            push(s)?;
+                        }
+                    }
+                }
+                Value::String(s) => push(s)?,
+                _ => bail!("user must be a string or array of user emails"),
+            }
+        }
+        let user_field = !users.is_empty() || !user_regexps.is_empty();
         if rule.domain.is_empty()
             && rule.ip.is_empty()
             && rule.port.is_none()
@@ -423,9 +460,10 @@ impl CompiledRule {
             && rule.inbound_tag.is_empty()
             && !source_field
             && !protocol_field
+            && !user_field
         {
             bail!(
-                "routing rule has no supported condition (domain, ip, source, protocol, port, network or inboundTag); \
+                "routing rule has no supported condition (domain, ip, source, protocol, user, port, network or inboundTag); \
                  a rule without conditions would match all traffic"
             );
         }
@@ -453,6 +491,9 @@ impl CompiledRule {
             source_field,
             protocols,
             protocol_field,
+            users,
+            user_regexps,
+            user_field,
             ports,
             port_field,
             network: rule.network.to_ascii_lowercase(),
@@ -494,6 +535,18 @@ impl CompiledRule {
                 return false;
             };
             if !self.protocols.iter().any(|p| protocol.starts_with(p)) {
+                return false;
+            }
+        }
+        if self.user_field {
+            // Xray UserMatcher: exact email or `regexp:` pattern. Without an
+            // authenticated user the condition never matches.
+            let Some(user) = ctx.user.as_deref() else {
+                return false;
+            };
+            if !self.users.iter().any(|u| u == user)
+                && !self.user_regexps.iter().any(|re| re.is_match(user))
+            {
                 return false;
             }
         }
@@ -849,6 +902,7 @@ mod tests {
         let ctx = RouteContext {
             source: Some("192.168.1.5:1234".parse().unwrap()),
             protocol: None,
+            user: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -858,6 +912,7 @@ mod tests {
         let other = RouteContext {
             source: Some("10.0.0.1:1234".parse().unwrap()),
             protocol: None,
+            user: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &other)
@@ -883,6 +938,7 @@ mod tests {
         let ctx = RouteContext {
             source: None,
             protocol: Some("http1"),
+            user: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -898,6 +954,7 @@ mod tests {
         let tls = RouteContext {
             source: None,
             protocol: Some("tls"),
+            user: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &tls)
@@ -1183,5 +1240,51 @@ mod tests {
                 "{strategy}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn user_rules_match_the_authenticated_email() {
+        let mut rule = RoutingRule {
+            outbound_tag: Some("block".into()),
+            ..Default::default()
+        };
+        rule.extra
+            .insert("user".into(), json!(["alice@example.com", "regexp:^bob@"]));
+        let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
+        let ctx = |email: Option<&str>| RouteContext {
+            source: None,
+            protocol: None,
+            user: email.map(str::to_owned),
+        };
+        for email in ["alice@example.com", "bob@example.org"] {
+            assert_eq!(
+                r.select_async_with(&target("example.com", 80), "in", &ctx(Some(email)))
+                    .await,
+                "block",
+                "{email}"
+            );
+        }
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx(Some("carol@example.com"))
+            )
+            .await,
+            "proxy"
+        );
+        // No authenticated email never matches a user rule.
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx(None))
+                .await,
+            "proxy"
+        );
+        // Invalid user regexp is a configuration error.
+        let mut bad = RoutingRule {
+            outbound_tag: Some("block".into()),
+            ..Default::default()
+        };
+        bad.extra.insert("user".into(), json!(["regexp:("]));
+        assert!(Router::new(&routing("AsIs", vec![bad]), "proxy".into()).is_err());
     }
 }

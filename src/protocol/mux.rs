@@ -730,7 +730,11 @@ pub async fn serve(
                             .select_outbound_async(
                                 &target,
                                 &inbound_tag,
-                                &crate::router::RouteContext { source: peer, protocol: None },
+                                &crate::router::RouteContext {
+                                source: peer,
+                                protocol: None,
+                                user: email.clone(),
+                            },
                             )
                             .await;
                         engine.log_accept(
@@ -786,7 +790,11 @@ pub async fn serve(
                             .select_outbound_async(
                                 &target,
                                 &inbound_tag,
-                                &crate::router::RouteContext { source: peer, protocol: None },
+                                &crate::router::RouteContext {
+                                source: peer,
+                                protocol: None,
+                                user: email.clone(),
+                            },
                             )
                             .await;
                         engine.log_accept(

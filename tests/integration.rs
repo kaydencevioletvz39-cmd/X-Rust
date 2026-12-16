@@ -2603,3 +2603,80 @@ async fn freedom_send_through_binds_source_ip_and_validates() -> Result<()> {
     anyhow::ensure!(format!("{err:#}").contains("sendThrough"), "{err:#}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routing_rule_user_matches_authenticated_email() -> Result<()> {
+    init_logging();
+    let echo = echo_server().await?.0;
+    const UA: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    const UB: &str = "bbbbbbbb-1111-2222-3333-444444444444";
+
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "srv", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {
+                "clients": [
+                    {"id": UA, "email": "a@example.com"},
+                    {"id": UB, "email": "b@example.com"}
+                ],
+                "decryption": "none"
+            },
+            "streamSettings": {"network": "tcp", "security": "none"}
+        }],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "block", "protocol": "blackhole"}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{"user": ["a@example.com"], "outboundTag": "block"}]
+        }
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server.start().await?;
+    let port = server_running.addrs[0].port();
+
+    async fn start_client(id: &str, port: u16) -> Result<(Arc<Instance>, x_rust::core::Running)> {
+        let cfg: Config = serde_json::from_value(json!({
+            "log": {"loglevel": "error"},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+            "outbounds": [{"tag": "proxy", "protocol": "vless",
+                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                    "users": [{"id": id, "encryption": "none"}]}]}}]
+        }))?;
+        let inst = Arc::new(Instance::from_config(cfg)?);
+        let running = inst.clone().start().await?;
+        Ok((inst, running))
+    }
+
+    // User A is routed to blackhole by the `user` rule.
+    let (_a, running_a) = start_client(UA, port).await?;
+    let attempt = async {
+        let stream = socks_connect(running_a.addrs[0], echo).await?;
+        let (mut reader, mut writer) = stream.into_split();
+        writer.write_all(b"blocked").await?;
+        let mut buf = [0u8; 7];
+        reader.read_exact(&mut buf).await?;
+        Ok::<_, anyhow::Error>(buf)
+    };
+    let blocked = match tokio::time::timeout(Duration::from_secs(5), attempt).await {
+        Ok(Ok(_)) => false,
+        Ok(Err(_)) | Err(_) => true,
+    };
+    anyhow::ensure!(blocked, "user A must be routed to blackhole");
+    running_a.shutdown().await;
+
+    // User B reaches the echo server.
+    let (_b, running_b) = start_client(UB, port).await?;
+    let stream = socks_connect(running_b.addrs[0], echo).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let payload = b"user-b-echo";
+    writer.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    reader.read_exact(&mut got).await?;
+    anyhow::ensure!(got == payload, "user B echo mismatch");
+    running_b.shutdown().await;
+    server_running.shutdown().await;
+    Ok(())
+}
