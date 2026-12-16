@@ -55,7 +55,7 @@ async fn socks_connect(
     stream.write_all(&[5, 1, 0]).await?;
     let mut greeting = [0u8; 2];
     stream.read_exact(&mut greeting).await?;
-    assert_eq!(greeting, [5, 0], "SOCKS5 greeting");
+    anyhow::ensure!(greeting == [5, 0], "SOCKS5 greeting: {greeting:?}");
     let mut request = vec![5, 1, 0, 1];
     request.extend_from_slice(
         &target
@@ -68,7 +68,14 @@ async fn socks_connect(
     stream.write_all(&request).await?;
     let mut reply = [0u8; 10];
     stream.read_exact(&mut reply).await?;
-    assert_eq!(&reply[..2], &[5, 0], "SOCKS5 CONNECT reply");
+    // A rejected target/credential may surface as a SOCKS error reply
+    // (`[5, 1]`) or a closed connection depending on timing; callers that
+    // expect failure (`try_echo`) treat both as `false`.
+    anyhow::ensure!(
+        reply[0] == 5 && reply[1] == 0,
+        "SOCKS5 CONNECT reply: {:?}",
+        &reply[..2]
+    );
     Ok(stream)
 }
 
