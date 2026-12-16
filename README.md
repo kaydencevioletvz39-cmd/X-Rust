@@ -8,7 +8,7 @@
 - 示例配置：[examples/client.json](examples/client.json)、[examples/server.json](examples/server.json)、[examples/xrayr-xray-core.json](examples/xrayr-xray-core.json)
 - 协议兼容性与缺口以本 README 为准
 
-> **状态：v0.1 —— 能用，但不是 Xray 的功能超集。**
+> **状态：v0.1.1 —— 能用，但不是 Xray 的功能超集。**
 > 核心代理协议（VLESS、VMess、Trojan、Shadowsocks，含 Mux.Cool/XUDP、VLESS Encryption `mlkem768x25519plus` native 模式、Shadowsocks 2022 relay 与 SIP003 插件）、常用传输（RAW/TCP、WS、HTTPUpgrade、gRPC、h2、XHTTP、mKCP、QUIC、DomainSocket、finalmask 的 TCP 子集）、安全层（TLS + uTLS 风格指纹、REALITY、XTLS Vision padding 模式）以及控制面（Xray 兼容的 access/error 日志、流量统计、gRPC API）已与真实 Xray-core **v1.8.20 / v26.11.9** 双向互通。Hysteria2、WireGuard、TUN、ECH 等尚未实现，详见[未实现与已知限制](#未实现与已知限制)。把当前版本称为“支持 Xray 所有协议”是不准确的。
 
 ## 目录
