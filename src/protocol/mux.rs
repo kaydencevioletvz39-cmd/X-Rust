@@ -339,6 +339,13 @@ impl MuxClient {
                         break;
                     }
                 };
+                tracing::trace!(
+                    mux_session = meta.session_id,
+                    status = meta.status,
+                    option = meta.option,
+                    len = data.len(),
+                    "mux client received frame"
+                );
                 match meta.status {
                     STATUS_KEEP | STATUS_KEEP_ALIVE | STATUS_NEW => {
                         if meta.option & OPTION_DATA == 0 {
@@ -628,7 +635,8 @@ impl AsyncWrite for MuxStream {
             }
             if !this.shutdown_sent {
                 this.shutdown_sent = true;
-                this.shared.sessions.lock().unwrap().remove(&this.id);
+                // Keep the session registered: the peer may still send
+                // response data until it answers with its own End frame.
                 this.pending = Some(end_frame(this.id, 0));
                 this.pending_consumed = 0;
                 continue;
@@ -736,6 +744,7 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                         let target2 = target.clone();
                         let handle = tokio::spawn(async move {
                             let mut data_rx = data_rx;
+                            tracing::debug!(mux_session = id, target = %target2, "mux TCP sub-stream task started");
                             let outbound = match engine2.dial(&out_tag, &target2).await {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -746,7 +755,7 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                 }
                             };
                             let (mut out_read, mut out_write) = tokio::io::split(outbound);
-                            let send = async {
+                            let mut send = Box::pin(async {
                                 while let Some(chunk) = data_rx.recv().await {
                                     if out_write.write_all(&chunk).await.is_err() {
                                         return true;
@@ -754,12 +763,13 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                 }
                                 let _ = out_write.shutdown().await;
                                 false
-                            };
-                            let receive = async {
+                            });
+                            let mut receive = Box::pin(async {
                                 let mut buf = vec![0u8; MAX_CHUNK];
                                 loop {
                                     match out_read.read(&mut buf).await {
                                         Ok(0) => {
+                                            tracing::debug!(mux_session = id, "mux TCP sub-stream target EOF");
                                             let _ = frames.send(end_frame(id, 0)).await;
                                             return false;
                                         }
@@ -769,21 +779,34 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                             }
                                         }
                                         Err(_) => {
+                                            tracing::debug!(mux_session = id, "mux TCP sub-stream target read error");
                                             let _ = frames.send(end_frame(id, OPTION_ERROR)).await;
                                             return false;
                                         }
                                     }
                                 }
-                            };
-                            tokio::select! {
-                                failed = send => {
-                                    if failed {
-                                        let _ = frames.send(end_frame(id, OPTION_ERROR)).await;
+                            });
+                            // Half-close aware: when the peer stops sending,
+                            // shut down the target write side but keep
+                            // relaying the response until the target closes.
+                            let mut send_done = false;
+                            let mut recv_done = false;
+                            while !recv_done {
+                                tokio::select! {
+                                    failed = &mut send, if !send_done => {
+                                        send_done = true;
+                                        if failed {
+                                            let _ = frames.send(end_frame(id, OPTION_ERROR)).await;
+                                            break;
+                                        }
+                                    }
+                                    _ = &mut receive, if !recv_done => {
+                                        recv_done = true;
                                     }
                                 }
-                                _ = receive => {}
                             }
                             sessions2.lock().unwrap().remove(&id);
+                            tracing::debug!(mux_session = id, "mux TCP sub-stream task finished");
                         });
                         sessions.lock().unwrap().insert(
                             id,
@@ -821,11 +844,11 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                     }
                 }
                 STATUS_END => {
-                    let removed = sessions.lock().unwrap().remove(&meta.session_id);
-                    if let Some(mut entry) = removed {
-                        entry.abort();
-                    }
-                    let _ = frame_tx.send(end_frame(meta.session_id, 0)).await;
+                    // The peer will not send more data on this session. Drop
+                    // its queue so the sub-stream shuts down the target write
+                    // side, while the response direction keeps running until
+                    // the target closes.
+                    let _ = sessions.lock().unwrap().remove(&meta.session_id);
                 }
                 STATUS_KEEP_ALIVE => {}
                 other => {

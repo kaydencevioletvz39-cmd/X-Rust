@@ -6,6 +6,7 @@ use crate::protocol::http::HttpInbound;
 use crate::protocol::mux;
 use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdpReply};
 use crate::protocol::socks::{self, Socks5Inbound};
+use crate::protocol::ss_plugin;
 use crate::protocol::trojan::{self, TrojanInbound};
 use crate::protocol::vless::{self, VlessInbound};
 use crate::protocol::vless_enc;
@@ -112,6 +113,8 @@ struct Inbound {
     vless_ids: Vec<[u8; 16]>,
     /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
+    /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
+    ss_plugin: Option<(String, String)>,
 }
 
 enum OutboundKind {
@@ -135,6 +138,7 @@ enum OutboundKind {
         server: Target,
         method: SsMethod,
         password: String,
+        plugin: Option<ss_plugin::SsPluginClient>,
     },
     Socks5 {
         server: Target,
@@ -394,7 +398,31 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
             if method.is_2022() {
                 if !users.is_empty() {
                     if users.iter().any(|u| u.get("address").is_some()) {
-                        bail!("Shadowsocks 2022 relay mode (clients[].address) is not supported");
+                        let master = top_password
+                            .context("Shadowsocks 2022 relay requires server \"password\"")?;
+                        let mut destinations = Vec::with_capacity(users.len());
+                        for user in users {
+                            if json_str(user, "method").is_some() {
+                                bail!("Shadowsocks 2022 relay clients must have an empty method");
+                            }
+                            let address = json_str(user, "address")
+                                .context("Shadowsocks 2022 relay client is missing \"address\"")?;
+                            let port = json_u16(user, "port").context(
+                                "Shadowsocks 2022 relay client is missing a valid \"port\"",
+                            )?;
+                            if port == 0 {
+                                bail!("Shadowsocks 2022 relay client port must not be zero");
+                            }
+                            let password = json_str(user, "password")
+                                .context("Shadowsocks 2022 relay client is missing \"password\"")?;
+                            let email = json_str(user, "email").unwrap_or("").to_owned();
+                            destinations.push((
+                                password.to_owned(),
+                                Target::from_host_port(address, port),
+                                email,
+                            ));
+                        }
+                        return SsInbound::new_2022_relay(method, master, &destinations);
                     }
                     let master = top_password
                         .context("Shadowsocks 2022 multi-user requires server \"password\"")?;
@@ -433,6 +461,28 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
     SsInbound::new(SsMethod::parse(method_name)?, password)
 }
 
+/// Parses a SIP003 plugin declaration (`plugin` and `plugin_opts` /
+/// `pluginOpts`). A `name;options` plugin string (SIP002 style) is accepted.
+fn parse_plugin(obj: &Value) -> Option<(String, String)> {
+    let raw = json_str(obj, "plugin")?;
+    let (name, inline_opts) = match raw.split_once(';') {
+        Some((n, o)) => (n.to_owned(), o.to_owned()),
+        None => (raw.to_owned(), String::new()),
+    };
+    let opts = json_str(obj, "plugin_opts")
+        .or_else(|| json_str(obj, "pluginOpts"))
+        .unwrap_or("")
+        .to_owned();
+    let opts = if inline_opts.is_empty() {
+        opts
+    } else if opts.is_empty() {
+        inline_opts
+    } else {
+        format!("{inline_opts};{opts}")
+    };
+    Some((name, opts))
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     let tag = cfg
@@ -444,6 +494,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let mut udp_enabled = false;
     let mut vless_ids: Vec<[u8; 16]> = Vec::new();
     let mut vless_enc = None;
+    let mut ss_plugin = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
             let users = users_from_accounts(settings)?;
@@ -507,6 +558,14 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             let (tcp, udp) = network_flags(settings)?;
             tcp_enabled = tcp;
             udp_enabled = udp;
+            if let Some((plugin, opts)) = parse_plugin(settings) {
+                if udp_enabled {
+                    bail!(
+                        "Shadowsocks SIP003 plugin \"{plugin}\" only forwards TCP; set settings.network to \"tcp\""
+                    );
+                }
+                ss_plugin = Some((plugin, opts));
+            }
             InboundKind::Shadowsocks(Arc::new(handler))
         }
         other => bail!(
@@ -523,6 +582,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         udp_enabled,
         vless_ids,
         vless_enc,
+        ss_plugin,
     })
 }
 
@@ -631,7 +691,15 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             let password = json_str(server, "password")
                 .context("Shadowsocks server is missing \"password\"")?
                 .to_owned();
-            OutboundKind::Shadowsocks { server: target, method, password }
+            let plugin = parse_plugin(server)
+                .or_else(|| parse_plugin(settings))
+                .map(|(name, opts)| ss_plugin::SsPluginClient::new(&name, &opts));
+            OutboundKind::Shadowsocks {
+                server: target,
+                method,
+                password,
+                plugin,
+            }
         }
         "socks" | "socks5" => {
             let server = first_server(settings).context("SOCKS outbound requires servers")?;
@@ -830,8 +898,16 @@ impl Instance {
                 server,
                 method,
                 password,
+                plugin,
             } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+                let stream = match plugin {
+                    Some(plugin) => {
+                        let local = plugin.endpoint(&server.address.to_string(), server.port)?;
+                        let local_target = Target::new(Address::Ip(local.ip()), local.port());
+                        transport::connect(&local_target, None).await?
+                    }
+                    None => transport::connect(server, stream_cfg).await?,
+                };
                 shadowsocks::connect(stream, *method, password, target).await
             }
             OutboundKind::Socks5 {
@@ -913,7 +989,14 @@ impl Instance {
                 server,
                 method,
                 password,
+                plugin,
             } => {
+                if let Some(plugin) = plugin {
+                    let _ = plugin;
+                    bail!(
+                        "Shadowsocks outbound \"{tag}\" uses a SIP003 plugin, which only forwards TCP; UDP is not available"
+                    );
+                }
                 let addr = server.resolve().await?;
                 let bind = if addr.is_ipv4() {
                     "0.0.0.0:0"
@@ -1554,22 +1637,55 @@ impl Instance {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut addrs = Vec::new();
+        let mut plugins = Vec::new();
         for inbound in &self.inbounds {
             let local: SocketAddr;
             let mut tcp_listener: Option<TcpListener> = None;
             let mut udp_socket: Option<Arc<UdpSocket>> = None;
+            // SIP003: the plugin owns the public endpoint and forwards to a
+            // loopback port that this process listens on.
+            let mut bind_listen = inbound.listen.clone();
+            let mut bind_port = inbound.port;
+            let mut public_local: Option<SocketAddr> = None;
+            if let Some((plugin, opts)) = &inbound.ss_plugin {
+                let public_port = if inbound.port == 0 {
+                    let probe = std::net::TcpListener::bind((inbound.listen.as_str(), 0))
+                        .with_context(|| {
+                            format!(
+                                "reserve a port for SIP003 plugin inbound \"{}\" on {}",
+                                inbound.tag, inbound.listen
+                            )
+                        })?;
+                    probe.local_addr()?.port()
+                } else {
+                    inbound.port
+                };
+                let (process, internal_port) =
+                    ss_plugin::start_server(plugin, opts, &inbound.listen, public_port)
+                        .with_context(|| {
+                            format!("start SIP003 plugin for inbound \"{}\"", inbound.tag)
+                        })?;
+                plugins.push(process);
+                bind_listen = "127.0.0.1".to_owned();
+                bind_port = internal_port;
+                let ip: IpAddr = inbound
+                    .listen
+                    .parse()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                public_local = Some(SocketAddr::new(ip, public_port));
+            }
 
             if inbound.tcp_enabled {
-                let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port))
+                let listener = TcpListener::bind((bind_listen.as_str(), bind_port))
                     .await
                     .with_context(|| {
                         format!(
                             "bind TCP inbound \"{}\" on {}:{}",
-                            inbound.tag, inbound.listen, inbound.port
+                            inbound.tag, bind_listen, bind_port
                         )
                     })?;
                 let addr = listener.local_addr()?;
-                local = addr;
+                local = public_local.unwrap_or(addr);
                 if inbound.udp_enabled {
                     let udp = UdpSocket::bind((inbound.listen.as_str(), addr.port()))
                         .await
@@ -1585,12 +1701,12 @@ impl Instance {
                 }
                 tcp_listener = Some(listener);
             } else if inbound.udp_enabled {
-                let udp = UdpSocket::bind((inbound.listen.as_str(), inbound.port))
+                let udp = UdpSocket::bind((bind_listen.as_str(), bind_port))
                     .await
                     .with_context(|| {
                         format!(
                             "bind UDP inbound \"{}\" on {}:{}",
-                            inbound.tag, inbound.listen, inbound.port
+                            inbound.tag, bind_listen, bind_port
                         )
                     })?;
                 local = udp.local_addr()?;
@@ -1658,6 +1774,7 @@ impl Instance {
             addrs,
             shutdown_tx,
             tasks,
+            _plugins: plugins,
             _private: (),
         })
     }
@@ -1699,6 +1816,7 @@ pub struct Running {
     pub addrs: Vec<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    _plugins: Vec<ss_plugin::PluginProcess>,
     _private: (),
 }
 

@@ -999,6 +999,9 @@ enum SsUdpReplyInner {
         client_session_id: u64,
         session: Arc<Mutex<S2022ServerUdpSession>>,
     },
+    /// The reply is already in wire format for the client (Shadowsocks 2022
+    /// relay: the next hop encrypted it with the user PSK).
+    Passthrough,
 }
 
 /// Context needed to encrypt a reply datagram for the user that sent a request.
@@ -1010,7 +1013,7 @@ pub struct SsUdpReply {
 impl SsUdpReply {
     pub fn session_tag(&self) -> u64 {
         match &self.inner {
-            SsUdpReplyInner::Classic { .. } => 0,
+            SsUdpReplyInner::Classic { .. } | SsUdpReplyInner::Passthrough => 0,
             SsUdpReplyInner::S2022 {
                 client_session_id, ..
             } => *client_session_id,
@@ -1029,6 +1032,7 @@ impl SsUdpReply {
                 .lock()
                 .unwrap()
                 .encode_reply(*client_session_id, target, payload),
+            SsUdpReplyInner::Passthrough => Ok(payload.to_vec()),
         }
     }
 
@@ -1048,6 +1052,7 @@ impl SsUdpReply {
                 tag.extend_from_slice(&client_session_id.to_be_bytes());
                 tag
             }
+            SsUdpReplyInner::Passthrough => Vec::new(),
         }
     }
 }
@@ -1839,6 +1844,22 @@ enum SsInboundMode {
         /// BLAKE3 hash of each user's PSK mapped to the PSK itself.
         users: Vec<([u8; 16], Vec<u8>)>,
     },
+    /// Shadowsocks 2022 relay server: `clients[].address`/`port` name the
+    /// next hop; the EIH of each request identifies the user PSK and the
+    /// relay forwards the request (minus its own EIH) to that destination.
+    Ss2022Relay {
+        method: SsMethod,
+        relay_key: Vec<u8>,
+        destinations: Vec<RelayDestination>,
+    },
+}
+
+#[derive(Clone)]
+struct RelayDestination {
+    hash: [u8; 16],
+    key: Vec<u8>,
+    target: Target,
+    email: String,
 }
 
 pub struct SsInbound {
@@ -1926,6 +1947,42 @@ impl SsInbound {
                 method,
                 master_key,
                 users,
+            },
+            replay: Mutex::new(HashMap::new()),
+            udp_sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Shadowsocks 2022 relay server (`clients[].address`): each client entry
+    /// carries the next hop's address/port and the user PSK that the next hop
+    /// expects. Only AES BLAKE3 methods are supported (as in Xray).
+    pub fn new_2022_relay(
+        method: SsMethod,
+        relay_password: &str,
+        users: &[(String, Target, String)],
+    ) -> Result<Self> {
+        if !method.is_2022() || method == SsMethod::Ss2022ChaCha20Poly1305 {
+            bail!("Shadowsocks 2022 relay supports only the AES BLAKE3 methods");
+        }
+        let relay_key = parse_2022_key(relay_password, method.key_len())?;
+        if users.is_empty() {
+            bail!("Shadowsocks 2022 relay requires at least one client destination");
+        }
+        let mut destinations = Vec::with_capacity(users.len());
+        for (password, target, email) in users {
+            let key = parse_2022_key(password, method.key_len())?;
+            destinations.push(RelayDestination {
+                hash: user_psk_hash(&key),
+                key,
+                target: target.clone(),
+                email: email.clone(),
+            });
+        }
+        Ok(Self {
+            mode: SsInboundMode::Ss2022Relay {
+                method,
+                relay_key,
+                destinations,
             },
             replay: Mutex::new(HashMap::new()),
             udp_sessions: Mutex::new(HashMap::new()),
@@ -2101,6 +2158,7 @@ impl SsInbound {
                 });
             }
             SsInboundMode::ClassicStream { method, key } => (*method, key.clone()),
+            SsInboundMode::Ss2022Relay { .. } => return self.accept_2022_relay(stream).await,
             _ => return self.accept_2022(stream).await,
         };
         let mut conn = LegacyStreamConn::new(stream, method, key);
@@ -2112,6 +2170,55 @@ impl SsInbound {
             stream: Box::new(conn),
             session: InboundSession::Plain,
             early_data: Vec::new(),
+        })
+    }
+
+    /// Reads the outer EIH of a Shadowsocks 2022 relay request, maps it to the
+    /// configured next hop and returns the salt as early data: the next hop
+    /// expects `salt || fixed || var` and the bytes after the EIH are exactly
+    /// `fixed || var` (still encrypted with the user PSK).
+    async fn accept_2022_relay(&self, mut stream: BoxStream) -> Result<Accepted> {
+        let SsInboundMode::Ss2022Relay {
+            method,
+            relay_key,
+            destinations,
+        } = &self.mode
+        else {
+            bail!("inbound is not a Shadowsocks 2022 relay");
+        };
+        let mut prefix = vec![0u8; method.key_len() + 16];
+        stream
+            .read_exact(&mut prefix)
+            .await
+            .context("read Shadowsocks 2022 relay EIH")?;
+        let salt = prefix[..method.key_len()].to_vec();
+        let identity = derive_identity_subkey(relay_key, &salt);
+        let block = AesBlock::new(&identity[..method.key_len()])?;
+        let mut hash = [0u8; 16];
+        hash.copy_from_slice(&prefix[method.key_len()..]);
+        block.decrypt_block(&mut hash);
+        let dest = destinations
+            .iter()
+            .find(|d| d.hash == hash)
+            .context("unknown Shadowsocks 2022 relay user")?;
+        tracing::debug!(target = %dest.target, email = %dest.email, "Shadowsocks 2022 relay");
+        // SIP022 §3.1.3: the next hop expects salt and the fixed-length
+        // request header in one read, so forward both in one write (early
+        // data). The rest of the client stream (variable header and payload)
+        // is relayed unchanged.
+        const FIXED_HEADER_LEN: usize = 11 + TAG_LEN;
+        let mut fixed = vec![0u8; FIXED_HEADER_LEN];
+        stream
+            .read_exact(&mut fixed)
+            .await
+            .context("read Shadowsocks 2022 relay fixed header")?;
+        let mut early_data = salt;
+        early_data.extend_from_slice(&fixed);
+        Ok(Accepted {
+            target: dest.target.clone(),
+            stream,
+            session: InboundSession::Plain,
+            early_data,
         })
     }
 
@@ -2179,6 +2286,44 @@ impl SsInbound {
                     .map(|(_, key)| key.clone())
                     .context("unknown Shadowsocks 2022 UDP user")?;
                 self.decode_2022_udp(peer, *method, &key, packet, Some(raw), true)
+            }
+            SsInboundMode::Ss2022Relay {
+                method,
+                relay_key,
+                destinations,
+            } => {
+                if packet.len() < 32 {
+                    bail!("Shadowsocks 2022 relay UDP packet is too short");
+                }
+                let relay_block = AesBlock::new(&relay_key[..method.key_len()])?;
+                let mut raw_header = [0u8; 16];
+                raw_header.copy_from_slice(&packet[..16]);
+                relay_block.decrypt_block(&mut raw_header);
+                let mut eih = [0u8; 16];
+                eih.copy_from_slice(&packet[16..32]);
+                relay_block.decrypt_block(&mut eih);
+                for k in 0..16 {
+                    eih[k] ^= raw_header[k];
+                }
+                let dest = destinations
+                    .iter()
+                    .find(|d| d.hash == eih)
+                    .context("unknown Shadowsocks 2022 relay UDP user")?;
+                // Strip the outer EIH and re-encrypt the packet header with
+                // the next hop's PSK, producing a plain single-user packet.
+                let dest_block = AesBlock::new(&dest.key[..method.key_len()])?;
+                let mut new_header = raw_header;
+                dest_block.encrypt_block(&mut new_header);
+                let mut forwarded = Vec::with_capacity(packet.len() - 16);
+                forwarded.extend_from_slice(&new_header);
+                forwarded.extend_from_slice(&packet[32..]);
+                Ok(SsUdpServerPacket {
+                    target: dest.target.clone(),
+                    payload: forwarded,
+                    reply: SsUdpReply {
+                        inner: SsUdpReplyInner::Passthrough,
+                    },
+                })
             }
         }
     }

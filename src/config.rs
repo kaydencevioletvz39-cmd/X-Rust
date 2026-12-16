@@ -69,7 +69,7 @@ pub struct MuxConfig {
     pub concurrency: i32,
     #[serde(default)]
     pub xudp_concurrency: i32,
-    #[serde(default)]
+    #[serde(default, rename = "xudpProxyUDP443")]
     pub xudp_proxy_udp443: String,
 }
 

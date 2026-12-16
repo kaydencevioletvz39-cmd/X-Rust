@@ -852,3 +852,283 @@ async fn trojan_udp_association_routes_each_packet_target() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+// --- P3: mux/XUDP, VMess UDP, Shadowsocks 2022 relay, SIP003 plugin ---
+
+fn with_mux(mut outbound: Value) -> Value {
+    outbound
+        .as_object_mut()
+        .unwrap()
+        .insert("mux".into(), json!({"enabled": true, "concurrency": 8}));
+    outbound
+}
+
+fn vmess_server_inbound(stream: Value) -> Value {
+    json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vmess",
+        "settings": {"clients": [{"id": UUID}]},
+        "streamSettings": stream
+    })
+}
+
+fn vmess_client_outbound(port: u16, security: &str, stream: Value) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "vmess",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+            "users": [{"id": UUID, "security": security}]}]},
+        "streamSettings": stream
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_cool_tcp_and_udp_over_vless_vmess_trojan() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let tcp = json!({"network": "tcp"});
+
+    // VLESS over mux: TCP and XUDP.
+    run_case("mux-vless-tcp", vless_server(tcp.clone()), |p| {
+        with_mux(vless_client(p, tcp.clone()))
+    })
+    .await?;
+    run_udp_case("mux-vless-udp", vless_server(tcp.clone()), |p| {
+        with_mux(vless_client(p, tcp.clone()))
+    })
+    .await?;
+
+    // VMess over mux: TCP and XUDP.
+    run_case("mux-vmess-tcp", vmess_server_inbound(tcp.clone()), |p| {
+        with_mux(vmess_client_outbound(p, "aes-128-gcm", tcp.clone()))
+    })
+    .await?;
+    run_udp_case("mux-vmess-udp", vmess_server_inbound(tcp.clone()), |p| {
+        with_mux(vmess_client_outbound(p, "aes-128-gcm", tcp.clone()))
+    })
+    .await?;
+
+    // Trojan over mux (TLS): TCP and XUDP.
+    let trojan_server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [{"password": "mux-password"}]},
+        "streamSettings": with_network(tls_server(&cert, &key), "tcp", json!({}))
+    });
+    let trojan_client = |p: u16| {
+        with_mux(json!({
+            "tag": "proxy", "protocol": "trojan",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p, "password": "mux-password"}]},
+            "streamSettings": with_network(tls_client(), "tcp", json!({}))
+        }))
+    };
+    run_case("mux-trojan-tcp", trojan_server.clone(), trojan_client).await?;
+    run_udp_case("mux-trojan-udp", trojan_server, trojan_client).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vmess_direct_udp_and_mux_config_validation() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    run_udp_case(
+        "vmess-udp-tcp",
+        vmess_server_inbound(json!({"network": "tcp"})),
+        |p| vmess_client_outbound(p, "aes-128-gcm", json!({"network": "tcp"})),
+    )
+    .await?;
+    run_udp_case(
+        "vmess-udp-ws-tls",
+        vmess_server_inbound(with_network(
+            tls_server(&cert, &key),
+            "ws",
+            json!({"wsSettings": {"path": "/vm"}}),
+        )),
+        |p| {
+            vmess_client_outbound(
+                p,
+                "chacha20-poly1305",
+                with_network(tls_client(), "ws", json!({"wsSettings": {"path": "/vm"}})),
+            )
+        },
+    )
+    .await?;
+
+    // mux with an unsupported protocol is rejected at configuration time.
+    let bad: Config = serde_json::from_value(json!({
+        "outbounds": [{
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 8388,
+                "method": "aes-128-gcm", "password": "p"}]},
+            "mux": {"enabled": true}
+        }]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("mux must be rejected for Shadowsocks outbounds"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("mux"),
+        "unexpected error: {err:#}"
+    );
+
+    let bad_udp443: Config = serde_json::from_value(json!({
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                "users": [{"id": UUID, "encryption": "none"}]}]},
+            "mux": {"enabled": true, "xudpProxyUDP443": "bogus"}
+        }]
+    }))?;
+    assert!(Instance::from_config(bad_udp443).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadowsocks_2022_relay_tcp_and_udp() -> Result<()> {
+    init_logging();
+    // Final hop: a single-user Shadowsocks 2022 server.
+    let final_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "final", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": "2022-blake3-aes-128-gcm",
+                "password": "EBESExQVFhcYGRobHB0eHw==", "network": "tcp,udp"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let final_server = Arc::new(Instance::from_config(final_cfg)?);
+    let final_running = final_server.start().await?;
+    let final_port = final_running.addrs[0].port();
+
+    // Relay server: client entries name the next hop.
+    let relay_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "relay", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==",
+                "clients": [{
+                    "password": "EBESExQVFhcYGRobHB0eHw==",
+                    "address": "127.0.0.1", "port": final_port, "email": "relay@example.com"
+                }],
+                "network": "tcp,udp"
+            }
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let relay_server = Arc::new(Instance::from_config(relay_cfg)?);
+    let relay_running = relay_server.start().await?;
+    let relay_port = relay_running.addrs[0].port();
+
+    let client_outbound = |p: u16| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==:EBESExQVFhcYGRobHB0eHw=="}]}
+        })
+    };
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(relay_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    let proxy_addr = client_running.addrs[0];
+
+    // TCP echo through relay -> final.
+    let tcp_echo = echo_server().await?.0;
+    let payload: Vec<u8> = (0..50_000u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stream = socks_connect(proxy_addr, tcp_echo).await?;
+        let (mut reader, mut writer) = stream.into_split();
+        let sent = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&sent).await?;
+            writer.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let mut received = vec![0u8; payload.len()];
+        reader.read_exact(&mut received).await?;
+        writer_task.await??;
+        anyhow::ensure!(received == payload, "relay TCP payload differs");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("relay TCP timed out")??;
+
+    // UDP echo through relay -> final.
+    let udp_echo = udp_echo_server().await?.0;
+    let udp_payload: Vec<u8> = (0..137u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        socks_udp_echo(proxy_addr, udp_echo, &udp_payload),
+    )
+    .await
+    .context("relay UDP timed out")??;
+
+    client_running.shutdown().await;
+    relay_running.shutdown().await;
+    final_running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sip003_plugin_forwards_shadowsocks() -> Result<()> {
+    let plugin = env!("CARGO_BIN_EXE_sip003-test-plugin");
+    // Both ends XOR with the same key, so the Shadowsocks payload is restored
+    // and the test only passes if both plugins are in the path.
+    let server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {"method": "aes-128-gcm", "password": "plugin-password",
+            "network": "tcp", "plugin": plugin, "plugin_opts": "xor=5a"}
+    });
+    let client = |p: u16| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "aes-128-gcm", "password": "plugin-password",
+                "plugin": plugin, "pluginOpts": "xor=5a"}]}
+        })
+    };
+    run_case("sip003-plugin-tcp", server, client).await?;
+
+    // SIP003 only forwards TCP: a plugin inbound with UDP enabled is rejected.
+    let bad: Config = serde_json::from_value(json!({
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": "aes-128-gcm", "password": "p",
+                "network": "tcp,udp", "plugin": plugin}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("SIP003 inbound with UDP must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("SIP003"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn vless_encryption_config_is_validated() -> Result<()> {
+    let bad: Config = serde_json::from_value(json!({
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 443, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID}], "decryption": "mlkem768x25519plus.random.600s.AAAA"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("unsupported VLESS encryption mode must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("VLESS"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
