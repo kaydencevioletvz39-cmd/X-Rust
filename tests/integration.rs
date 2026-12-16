@@ -1717,3 +1717,104 @@ async fn vless_vision_connection_is_counted_in_stats() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+// --- Fingerprint (uTLS-style) client against an RSA-certificate TLS server ---
+
+/// SHA-256 (hex) of the DER leaf certificate behind a PEM fixture.
+fn pem_cert_sha256_hex(path: &str) -> String {
+    let pem = std::fs::read_to_string(path).expect("read certificate fixture");
+    let mut reader = std::io::BufReader::new(pem.as_bytes());
+    let der = rustls_pemfile::certs(&mut reader)
+        .next()
+        .expect("fixture contains a certificate")
+        .expect("fixture certificate parses");
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(der.as_ref()))
+}
+
+fn fingerprint_tls_client(fingerprint: &str, allow_insecure: bool, pin: Option<&str>) -> Value {
+    let mut tls = json!({"serverName": "localhost", "fingerprint": fingerprint});
+    if allow_insecure {
+        tls["allowInsecure"] = json!(true);
+    }
+    if let Some(pin) = pin {
+        tls["pinnedPeerCertSha256"] = json!(pin);
+    }
+    json!({"security": "tls", "tlsSettings": tls})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fingerprint_client_verifies_rsa_tls_server() -> Result<()> {
+    // tests/fixtures/rsa.crt is a self-signed RSA-2048 certificate (SAN
+    // localhost + 127.0.0.1, see tests/fixtures/gen_rsa_cert.go). Its TLS 1.3
+    // CertificateVerify uses rsa_pss_rsae_sha256 (0x0804), which the
+    // fingerprint client must verify.
+    let cert = fixture("rsa.crt");
+    let key = fixture("rsa.key");
+    let server = || vless_server(with_network(tls_server(&cert, &key), "tcp", json!({})));
+    let pin = pem_cert_sha256_hex(&cert);
+
+    // allowInsecure skips chain verification only; the handshake signature is
+    // still checked.
+    run_case("rsa-tls-fp-chrome-insecure", server(), |p| {
+        vless_client(
+            p,
+            with_network(
+                fingerprint_tls_client("chrome", true, None),
+                "tcp",
+                json!({}),
+            ),
+        )
+    })
+    .await?;
+    run_case("rsa-tls-fp-firefox-insecure", server(), |p| {
+        vless_client(
+            p,
+            with_network(
+                fingerprint_tls_client("firefox", true, None),
+                "tcp",
+                json!({}),
+            ),
+        )
+    })
+    .await?;
+    // Pinned leaf hash instead of allowInsecure: the pin and the RSA handshake
+    // signature must both verify.
+    run_case("rsa-tls-fp-chrome-pinned", server(), |p| {
+        vless_client(
+            p,
+            with_network(
+                fingerprint_tls_client("chrome", false, Some(&pin)),
+                "tcp",
+                json!({}),
+            ),
+        )
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fingerprint_client_against_xrust_tls_server() -> Result<()> {
+    // The ECDSA fixture (tests/fixtures/localhost.crt) is enough to exercise the
+    // fingerprint client against x-rust's own rustls TLS server, independently
+    // of the RSA CertificateVerify path.
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    run_case(
+        "ecdsa-tls-fp-chrome-insecure",
+        vless_server(with_network(tls_server(&cert, &key), "tcp", json!({}))),
+        |p| {
+            vless_client(
+                p,
+                with_network(
+                    fingerprint_tls_client("chrome", true, None),
+                    "tcp",
+                    json!({}),
+                ),
+            )
+        },
+    )
+    .await?;
+    Ok(())
+}

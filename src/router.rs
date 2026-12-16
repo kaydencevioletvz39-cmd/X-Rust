@@ -1,8 +1,12 @@
 use crate::address::Target;
 use crate::config::{RoutingConfig, RoutingRule};
+use crate::geodata::{GeoData, GeoIpEntry, GeoSite, SiteDomain, SiteType};
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde_json::Value;
 use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Cidr {
@@ -55,27 +59,59 @@ enum DomainMatcher {
     Suffix(String), // matches example.com and *.example.com
     Full(String),
     Keyword(String),
+    Regex(Regex),
 }
 
 impl DomainMatcher {
-    fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().to_ascii_lowercase();
-        if s.is_empty() || s.starts_with("geosite:") || s.starts_with("ext:") {
-            return None;
+    /// Parses one inline domain rule (`domain:`, `full:`, `keyword:`,
+    /// `regexp:`, `dotless:` or a bare domain). `geosite:` entries are expanded
+    /// against `geosite.dat` by [`RuleCompiler`] before this is called.
+    fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("geosite:") {
+            bail!("geosite rule \"{s}\" must be expanded against geosite.dat");
         }
-        if let Some(v) = s.strip_prefix("full:") {
-            return Some(Self::Full(v.trim_end_matches('.').to_owned()));
+        for prefix in ["ext:", "ext-domain:", "ext-site:"] {
+            if lower.starts_with(prefix) {
+                bail!(
+                    "domain rule \"{s}\" uses the unsupported \"{prefix}\" prefix; \
+                     only geosite: and inline matchers (domain:, full:, keyword:, regexp:, dotless:) are supported"
+                );
+            }
         }
-        if let Some(v) = s.strip_prefix("domain:") {
-            return Some(Self::Suffix(v.trim_end_matches('.').to_owned()));
+        if let Some(v) = lower.strip_prefix("full:") {
+            return Ok(Self::Full(v.trim_end_matches('.').to_owned()));
         }
-        if let Some(v) = s.strip_prefix("keyword:") {
-            return Some(Self::Keyword(v.to_owned()));
+        if let Some(v) = lower.strip_prefix("domain:") {
+            return Ok(Self::Suffix(v.trim_end_matches('.').to_owned()));
         }
-        if s.starts_with("regexp:") || s.starts_with("dotless:") {
-            return None;
+        if let Some(v) = lower.strip_prefix("keyword:") {
+            return Ok(Self::Keyword(v.to_owned()));
         }
-        Some(Self::Suffix(s.trim_end_matches('.').to_owned()))
+        if lower.starts_with("regexp:") {
+            // Xray matches regular expressions against the lowercased domain
+            // and keeps the pattern's own case.
+            let pattern = &s["regexp:".len()..];
+            return Ok(Self::Regex(compile_regex(pattern, s)?));
+        }
+        if let Some(substr) = lower.strip_prefix("dotless:") {
+            if substr.contains('.') {
+                bail!("dotless rule \"{s}\" must not contain a dot");
+            }
+            let pattern = if substr.is_empty() {
+                "^[^.]*$".to_owned()
+            } else {
+                format!("^[^.]*{}[^.]*$", regex::escape(substr))
+            };
+            // Keep Unicode mode for the generated pattern: with `unicode(false)`
+            // a negated class like `[^.]` may match invalid UTF-8 and the
+            // regex crate rejects it for `&str` input.
+            return Ok(Self::Regex(Regex::new(&pattern).with_context(|| {
+                format!("invalid dotless rule \"{s}\": {pattern}")
+            })?));
+        }
+        Ok(Self::Suffix(lower.trim_end_matches('.').to_owned()))
     }
 
     fn matches(&self, domain: &str) -> bool {
@@ -86,11 +122,173 @@ impl DomainMatcher {
             Self::Suffix(v) => {
                 d == v
                     || (d.len() > v.len()
-                        && d.ends_with(v)
+                        && d.ends_with(v.as_str())
                         && d.as_bytes()[d.len() - v.len() - 1] == b'.')
             }
-            Self::Keyword(v) => d.contains(v),
+            Self::Keyword(v) => d.contains(v.as_str()),
+            Self::Regex(re) => re.is_match(d),
         }
+    }
+}
+
+fn compile_regex(pattern: &str, rule: &str) -> Result<Regex> {
+    // Xray compiles these with Go's RE2, where `\d`/`\w`/`\s` are ASCII-only
+    // and Unicode character classes are not enabled by default.
+    regex::RegexBuilder::new(pattern)
+        .unicode(false)
+        .build()
+        .with_context(|| format!("invalid regexp in domain rule \"{rule}\": {pattern}"))
+}
+
+/// Compiles one `geosite.dat` domain entry. Invalid regexes (and entries with
+/// an unknown type) are ignored, matching Xray's `loadSiteMatchers` which logs
+/// and skips them instead of failing the whole rule set.
+fn site_matcher(entry: &SiteDomain) -> Option<DomainMatcher> {
+    if entry.value.is_empty() {
+        return None;
+    }
+    match entry.kind {
+        SiteType::Substr => Some(DomainMatcher::Keyword(entry.value.to_ascii_lowercase())),
+        SiteType::Domain => Some(DomainMatcher::Suffix(
+            entry.value.trim_end_matches('.').to_ascii_lowercase(),
+        )),
+        SiteType::Full => Some(DomainMatcher::Full(
+            entry.value.trim_end_matches('.').to_ascii_lowercase(),
+        )),
+        SiteType::Regex => match Regex::new(&entry.value) {
+            Ok(re) => Some(DomainMatcher::Regex(re)),
+            Err(e) => {
+                tracing::warn!(
+                    domain = %entry.value,
+                    error = %e,
+                    "ignoring invalid regex entry in geosite data"
+                );
+                None
+            }
+        },
+        SiteType::Unknown => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum IpMatcher {
+    Cidr {
+        cidr: Cidr,
+        reverse: bool,
+    },
+    GeoIp {
+        entry: Arc<GeoIpEntry>,
+        reverse: bool,
+    },
+}
+
+impl IpMatcher {
+    /// Matches `ip` against the CIDR set XOR the rule's reverse flag. A
+    /// `geoip:` entry carries its own `reverse_match` flag from the data file,
+    /// which is applied first.
+    fn matches(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Cidr { cidr, reverse } => cidr.contains(ip) != *reverse,
+            Self::GeoIp { entry, reverse } => entry.matches(ip) != *reverse,
+        }
+    }
+}
+
+/// Expands the `domain`/`ip` entries of one routing rule, loading geosite/geoip
+/// data on demand. Unrecognized entries are errors rather than "never match".
+struct RuleCompiler<'a> {
+    geo: &'a mut GeoData,
+}
+
+impl RuleCompiler<'_> {
+    fn domain_matchers(&mut self, raw: &str) -> Result<Vec<DomainMatcher>> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = s.get(.."geosite:".len()) {
+            if prefix.eq_ignore_ascii_case("geosite:") {
+                return self.geosite_matchers(&s["geosite:".len()..], s);
+            }
+        }
+        Ok(vec![DomainMatcher::parse(s)?])
+    }
+
+    fn geosite_matchers(&mut self, rest: &str, raw: &str) -> Result<Vec<DomainMatcher>> {
+        let (code, attrs) = match rest.split_once('@') {
+            Some((code, attrs)) => (code, Some(attrs)),
+            None => (rest, None),
+        };
+        if code.trim().is_empty() {
+            bail!("geosite rule \"{raw}\" has an empty code");
+        }
+        let wanted: Vec<String> = match attrs {
+            None => Vec::new(),
+            Some(attrs) => {
+                if attrs.is_empty() || attrs.ends_with('@') || attrs.contains("@@") {
+                    bail!("geosite rule \"{raw}\" has an empty attribute");
+                }
+                attrs
+                    .split('@')
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .collect()
+            }
+        };
+        let site: Arc<GeoSite> = self
+            .geo
+            .geosite(code)
+            .with_context(|| format!("geosite rule \"{raw}\""))?;
+        let mut out = Vec::new();
+        for entry in &site.domains {
+            if !entry.has_attributes(&wanted) {
+                continue;
+            }
+            if let Some(m) = site_matcher(entry) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    fn ip_matchers(&mut self, raw: &str) -> Result<Vec<IpMatcher>> {
+        let mut s = raw.trim();
+        if s.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Xray's cutReversePrefix: every leading '!' toggles reverse matching.
+        let mut reverse = false;
+        while let Some(rest) = s.strip_prefix('!') {
+            s = rest;
+            reverse = !reverse;
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("geoip:") {
+            let mut code = &s["geoip:".len()..];
+            let mut code_reverse = false;
+            while let Some(rest) = code.strip_prefix('!') {
+                code = rest;
+                code_reverse = !code_reverse;
+            }
+            reverse ^= code_reverse;
+            if code.trim().is_empty() {
+                bail!("geoip rule \"{raw}\" has an empty code");
+            }
+            let entry = self
+                .geo
+                .geoip(code)
+                .with_context(|| format!("geoip rule \"{raw}\""))?;
+            return Ok(vec![IpMatcher::GeoIp { entry, reverse }]);
+        }
+        if lower.starts_with("ext:") || lower.starts_with("ext-ip:") {
+            bail!(
+                "ip rule \"{raw}\" uses the unsupported \"ext:\" prefix; \
+                 only geoip:CODE and CIDR/IP entries are supported"
+            );
+        }
+        let cidr = Cidr::parse(s).with_context(|| {
+            format!("invalid ip rule \"{raw}\": expected a CIDR, a single IP, or geoip:CODE")
+        })?;
+        Ok(vec![IpMatcher::Cidr { cidr, reverse }])
     }
 }
 
@@ -98,7 +296,7 @@ impl DomainMatcher {
 struct CompiledRule {
     domains: Vec<DomainMatcher>,
     domain_field: bool,
-    ips: Vec<Cidr>,
+    ips: Vec<IpMatcher>,
     ip_field: bool,
     ports: Vec<(u16, u16)>,
     port_field: bool,
@@ -156,15 +354,40 @@ fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
 }
 
 impl CompiledRule {
-    fn compile(rule: RoutingRule) -> Result<Self> {
-        let domain_field = !rule.domain.is_empty();
-        let domains = rule
-            .domain
-            .iter()
-            .filter_map(|d| DomainMatcher::parse(d))
+    fn compile(rule: RoutingRule, compiler: &mut RuleCompiler<'_>) -> Result<Self> {
+        let unsupported: Vec<&str> = rule
+            .extra
+            .keys()
+            .filter(|k| k.as_str() != "type")
+            .map(String::as_str)
             .collect();
+        if !unsupported.is_empty() {
+            bail!(
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, port, network, inboundTag, outboundTag)",
+                unsupported.join(", ")
+            );
+        }
+        if rule.domain.is_empty()
+            && rule.ip.is_empty()
+            && rule.port.is_none()
+            && rule.network.is_empty()
+            && rule.inbound_tag.is_empty()
+        {
+            bail!(
+                "routing rule has no supported condition (domain, ip, port, network or inboundTag); \
+                 a rule without conditions would match all traffic"
+            );
+        }
+        let domain_field = !rule.domain.is_empty();
+        let mut domains = Vec::new();
+        for raw in &rule.domain {
+            domains.extend(compiler.domain_matchers(raw)?);
+        }
         let ip_field = !rule.ip.is_empty();
-        let ips = rule.ip.iter().filter_map(|i| Cidr::parse(i)).collect();
+        let mut ips = Vec::new();
+        for raw in &rule.ip {
+            ips.extend(compiler.ip_matchers(raw)?);
+        }
         let port_field = rule.port.is_some();
         let ports = match &rule.port {
             Some(v) => parse_port_ranges(v)?,
@@ -183,7 +406,13 @@ impl CompiledRule {
         })
     }
 
-    fn matches(&self, target: &Target, inbound_tag: &str) -> bool {
+    /// Evaluates the rule against `target`.
+    ///
+    /// `resolved` holds the IPs a domain target resolved to (from
+    /// `IPIfNonMatch` / `IPOnDemand`); it is empty in AsIs mode, so IP
+    /// conditions never match a domain target there (Xray's IP matcher also
+    /// returns false when it has no IPs to test).
+    fn matches(&self, target: &Target, inbound_tag: &str, resolved: &[IpAddr]) -> bool {
         if !self.inbound_tags.is_empty() && !self.inbound_tags.iter().any(|t| t == inbound_tag) {
             return false;
         }
@@ -199,10 +428,13 @@ impl CompiledRule {
             }
         }
         if self.ip_field {
-            let Some(ip) = target.address.ip() else {
-                return false;
+            let hit = match target.address.ip() {
+                Some(ip) => self.ips.iter().any(|m| m.matches(ip)),
+                None => resolved
+                    .iter()
+                    .any(|ip| self.ips.iter().any(|m| m.matches(*ip))),
             };
-            if !self.ips.iter().any(|c| c.contains(ip)) {
+            if !hit {
                 return false;
             }
         }
@@ -218,40 +450,162 @@ impl CompiledRule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Strategy {
+    AsIs,
+    IpIfNonMatch,
+    IpOnDemand,
+}
+
+impl Strategy {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "asis" => Ok(Self::AsIs),
+            "ipifnonmatch" => Ok(Self::IpIfNonMatch),
+            "ipondemand" => Ok(Self::IpOnDemand),
+            other => bail!(
+                "unknown domainStrategy \"{other}\" (supported: AsIs, IPIfNonMatch, IPOnDemand)"
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Router {
     rules: Vec<CompiledRule>,
     default_outbound: String,
     pub domain_strategy: String,
+    strategy: Strategy,
 }
 
 impl Router {
+    /// Builds a router that looks `geosite.dat` / `geoip.dat` up in
+    /// `XRAY_LOCATION_ASSET`, next to the executable, and in the working
+    /// directory (in that order).
     pub fn new(routing: &RoutingConfig, default_outbound: String) -> Result<Self> {
+        Self::build(routing, default_outbound, None)
+    }
+
+    /// Builds a router whose asset files are loaded from `asset_dir` only.
+    /// This keeps tests and embedders independent of `XRAY_LOCATION_ASSET` and
+    /// of the process working directory.
+    pub fn new_with_asset_dir(
+        routing: &RoutingConfig,
+        default_outbound: String,
+        asset_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::build(routing, default_outbound, asset_dir)
+    }
+
+    fn build(
+        routing: &RoutingConfig,
+        default_outbound: String,
+        asset_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let strategy = Strategy::parse(&routing.domain_strategy)?;
+        let mut geo = GeoData::new(asset_dir);
+        let mut compiler = RuleCompiler { geo: &mut geo };
         let rules = routing
             .rules
             .iter()
             .cloned()
-            .map(CompiledRule::compile)
+            .map(|rule| CompiledRule::compile(rule, &mut compiler))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             rules,
             default_outbound,
-            domain_strategy: if routing.domain_strategy.is_empty() {
+            domain_strategy: if routing.domain_strategy.trim().is_empty() {
                 "AsIs".to_owned()
             } else {
-                routing.domain_strategy.clone()
+                routing.domain_strategy.trim().to_owned()
             },
+            strategy,
         })
     }
 
+    /// Synchronous selection with AsIs semantics: the target is evaluated as
+    /// given (a domain target never satisfies an IP condition).
     pub fn select<'a>(&'a self, target: &Target, inbound_tag: &str) -> &'a str {
+        self.pick(target, inbound_tag, &[])
+            .unwrap_or(&self.default_outbound)
+    }
+
+    fn pick<'a>(
+        &'a self,
+        target: &Target,
+        inbound_tag: &str,
+        resolved: &[IpAddr],
+    ) -> Option<&'a str> {
         for rule in &self.rules {
-            if rule.matches(target, inbound_tag) {
+            if rule.matches(target, inbound_tag, resolved) {
                 if let Some(tag) = &rule.outbound {
-                    return tag;
+                    return Some(tag);
                 }
             }
         }
-        &self.default_outbound
+        None
+    }
+
+    /// Selects an outbound, honouring the configured `domainStrategy`.
+    ///
+    /// * `AsIs` — same as [`Router::select`].
+    /// * `IPIfNonMatch` — rules are tried first with the target as given; if
+    ///   nothing matched and the target is a domain, it is resolved and the
+    ///   rules are tried again with the resolved IPs.
+    /// * `IPOnDemand` — a domain target is resolved the first time a rule with
+    ///   an IP condition is evaluated.
+    ///
+    /// Resolution failures are treated as "no IPs" and never fail the lookup.
+    pub async fn select_async<'a>(&'a self, target: &Target, inbound_tag: &str) -> &'a str {
+        match self.strategy {
+            Strategy::AsIs => self.select(target, inbound_tag),
+            Strategy::IpIfNonMatch => {
+                if let Some(tag) = self.pick(target, inbound_tag, &[]) {
+                    return tag;
+                }
+                if target.address.domain().is_some() {
+                    let ips = resolve_ips(target).await;
+                    if !ips.is_empty() {
+                        if let Some(tag) = self.pick(target, inbound_tag, &ips) {
+                            return tag;
+                        }
+                    }
+                }
+                &self.default_outbound
+            }
+            Strategy::IpOnDemand => {
+                let is_domain = target.address.domain().is_some();
+                let mut resolved: Option<Vec<IpAddr>> = None;
+                for rule in &self.rules {
+                    let ips: &[IpAddr] = if is_domain && rule.ip_field {
+                        if resolved.is_none() {
+                            resolved = Some(resolve_ips(target).await);
+                        }
+                        resolved.as_deref().unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    if rule.matches(target, inbound_tag, ips) {
+                        if let Some(tag) = &rule.outbound {
+                            return tag;
+                        }
+                    }
+                }
+                &self.default_outbound
+            }
+        }
+    }
+}
+
+/// Resolves a domain target to its IP addresses. Any failure yields an empty
+/// list so the caller falls back to "no IP match".
+async fn resolve_ips(target: &Target) -> Vec<IpAddr> {
+    let Some(domain) = target.address.domain() else {
+        return Vec::new();
+    };
+    match tokio::net::lookup_host((domain, target.port)).await {
+        Ok(addrs) => addrs.map(|addr| addr.ip()).collect(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -259,10 +613,39 @@ impl Router {
 mod tests {
     use super::*;
     use crate::config::RoutingRule;
+    use crate::geodata::test_support::*;
+    use crate::geodata::{GEOIP_FILE, GEOSITE_FILE};
     use serde_json::json;
 
     fn target(host: &str, port: u16) -> Target {
         Target::from_host_port(host, port)
+    }
+
+    fn routing(strategy: &str, rules: Vec<RoutingRule>) -> RoutingConfig {
+        RoutingConfig {
+            domain_strategy: strategy.into(),
+            rules,
+        }
+    }
+
+    fn domain_rule(entries: &[&str], out: &str) -> RoutingRule {
+        RoutingRule {
+            domain: entries.iter().map(|s| s.to_string()).collect(),
+            outbound_tag: Some(out.into()),
+            ..Default::default()
+        }
+    }
+
+    fn ip_rule(entries: &[&str], out: &str) -> RoutingRule {
+        RoutingRule {
+            ip: entries.iter().map(|s| s.to_string()).collect(),
+            outbound_tag: Some(out.into()),
+            ..Default::default()
+        }
+    }
+
+    fn empty_router(rules: Vec<RoutingRule>) -> Router {
+        Router::new(&routing("AsIs", rules), "proxy".into()).unwrap()
     }
 
     #[test]
@@ -307,5 +690,345 @@ mod tests {
         assert_eq!(r.select(&target("a.example.com", 8080), "in"), "proxy");
         assert_eq!(r.select(&target("10.1.1.1", 1), "in"), "block");
         assert_eq!(r.select(&target("8.8.8.8", 53), "in"), "proxy");
+    }
+
+    #[test]
+    fn regexp_and_dotless_domain_rules() {
+        let r = empty_router(vec![
+            domain_rule(&["regexp:^ad[0-9]+\\.example\\.com$"], "ads"),
+            domain_rule(&["dotless:local"], "lan"),
+        ]);
+        assert_eq!(r.select(&target("ad12.example.com", 80), "in"), "ads");
+        assert_eq!(r.select(&target("ad.example.com", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("localhost", 80), "in"), "lan");
+        assert_eq!(r.select(&target("mylocalhostx", 80), "in"), "lan");
+        assert_eq!(r.select(&target("a.local", 80), "in"), "proxy");
+
+        // `dotless:` without a substring matches any single-label name.
+        let r = empty_router(vec![domain_rule(&["dotless:"], "single")]);
+        assert_eq!(r.select(&target("localhost", 80), "in"), "single");
+        assert_eq!(r.select(&target("a.localhost", 80), "in"), "proxy");
+
+        // `keyword:` is a substring match (geosite's Substr type).
+        let r = empty_router(vec![domain_rule(&["keyword:tracker"], "track")]);
+        assert_eq!(
+            r.select(&target("my-tracker.example.com", 80), "in"),
+            "track"
+        );
+        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+    }
+
+    #[test]
+    fn unsupported_rule_fields_and_conditionless_rules_are_rejected() {
+        // `source` is not supported; it must not turn the rule into a catch-all.
+        let mut rule = domain_rule(&["domain:example.com"], "direct");
+        rule.extra
+            .insert("source".into(), json!(["192.168.0.0/16"]));
+        let err = Router::new(&routing("AsIs", vec![rule]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported field"), "{err}");
+
+        // A rule with only an outbound tag would match everything.
+        let empty = RoutingRule {
+            outbound_tag: Some("direct".into()),
+            ..Default::default()
+        };
+        let err = Router::new(&routing("AsIs", vec![empty]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no supported condition"), "{err}");
+
+        // Xray's `"type": "field"` marker is accepted.
+        let mut typed = domain_rule(&["domain:example.com"], "direct");
+        typed.extra.insert("type".into(), json!("field"));
+        assert!(Router::new(&routing("AsIs", vec![typed]), "proxy".into()).is_ok());
+
+        // `dotless:` is case-insensitive and escapes regex metacharacters.
+        assert!(DomainMatcher::parse("dotless:Local")
+            .unwrap()
+            .matches("localhost"));
+        let plus = DomainMatcher::parse("dotless:a+b").unwrap();
+        assert!(plus.matches("xa+by"));
+        assert!(!plus.matches("aab"));
+    }
+
+    #[test]
+    fn invalid_entries_are_errors_not_silent_misses() {
+        let bad = |rules: Vec<RoutingRule>| {
+            Router::new(&routing("AsIs", rules), "proxy".into())
+                .unwrap_err()
+                .to_string()
+        };
+
+        let err = bad(vec![domain_rule(&["regexp:("], "x")]);
+        assert!(err.contains("invalid regexp"), "{err}");
+
+        let err = bad(vec![domain_rule(&["dotless:a.b"], "x")]);
+        assert!(err.contains("dotless"), "{err}");
+
+        let err = bad(vec![domain_rule(&["ext:custom.dat:cn"], "x")]);
+        assert!(err.contains("ext:"), "{err}");
+
+        let err = bad(vec![domain_rule(&["ext-domain:custom.dat:cn"], "x")]);
+        assert!(err.contains("ext-domain:"), "{err}");
+
+        let err = bad(vec![ip_rule(&["10.0.0.0/33"], "x")]);
+        assert!(err.contains("invalid ip rule"), "{err}");
+
+        let err = bad(vec![ip_rule(&["not-an-ip"], "x")]);
+        assert!(err.contains("invalid ip rule"), "{err}");
+
+        let err = bad(vec![ip_rule(&["ext:geoip.dat:cn"], "x")]);
+        assert!(err.contains("ext:"), "{err}");
+
+        let err = Router::new(&routing("Bogus", vec![]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("domainStrategy"), "{err}");
+
+        // Empty entries are skipped rather than rejected; a rule left with no
+        // usable matcher never matches.
+        let r = empty_router(vec![RoutingRule {
+            domain: vec!["".into(), "   ".into()],
+            ip: vec!["".into()],
+            outbound_tag: Some("x".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+    }
+
+    fn write_geosite(dir: &Path) {
+        let data = list(&[
+            geosite("GOOGLE", &[domain(2, "google.com", &[])]),
+            geosite(
+                "TEST",
+                &[
+                    domain(0, "ads", &[]),
+                    domain(1, "^tracker[0-9]+\\.", &[]),
+                    domain(2, "example.com", &[]),
+                    domain(3, "full.test", &[]),
+                    domain(2, "attred.com", &[attribute("ads", Some(true))]),
+                    domain(2, "attrfalse.com", &[attribute("ads", Some(false))]),
+                    domain(2, "attrimplicit.com", &[attribute("ads", None)]),
+                ],
+            ),
+        ]);
+        std::fs::write(dir.join(GEOSITE_FILE), data).unwrap();
+    }
+
+    #[test]
+    fn geosite_dat_matches_all_types_and_attribute_filters() {
+        let dir = temp_asset_dir("geosite");
+        write_geosite(&dir);
+        let build = |rules: Vec<RoutingRule>| {
+            Router::new_with_asset_dir(&routing("AsIs", rules), "proxy".into(), Some(&dir)).unwrap()
+        };
+
+        let r = build(vec![domain_rule(&["geosite:test"], "direct")]);
+        for host in [
+            "ads.example.net",       // Substr
+            "tracker42.example.com", // Regex
+            "example.com",           // Domain (self)
+            "a.example.com",         // Domain (subdomain)
+            "full.test",             // Full
+            "attred.com",
+            "attrfalse.com", // attributes only matter when filtered
+            "attrimplicit.com",
+        ] {
+            assert_eq!(r.select(&target(host, 443), "in"), "direct", "{host}");
+        }
+        for host in [
+            "full.test.example",    // Full is exact only
+            "example.com.evil.net", // Domain is a label suffix
+            "notexample.com",
+            "tracker.example.org", // Regex needs digits
+        ] {
+            assert_eq!(r.select(&target(host, 443), "in"), "proxy", "{host}");
+        }
+
+        // `geosite:CODE@attr` keeps only entries carrying every attribute;
+        // a bool attribute set to false does not count, one without a bool does.
+        let r = build(vec![domain_rule(&["geosite:test@ads"], "blocked")]);
+        assert_eq!(r.select(&target("attred.com", 443), "in"), "blocked");
+        assert_eq!(r.select(&target("attrimplicit.com", 443), "in"), "blocked");
+        assert_eq!(r.select(&target("attrfalse.com", 443), "in"), "proxy");
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy");
+
+        // Code and attribute keys are matched case-insensitively.
+        let r = build(vec![domain_rule(&["geosite:TeSt@ADS"], "blocked")]);
+        assert_eq!(r.select(&target("attred.com", 443), "in"), "blocked");
+
+        // A different code in the same file works too.
+        let r = build(vec![domain_rule(&["geosite:google"], "google")]);
+        assert_eq!(r.select(&target("www.google.com", 443), "in"), "google");
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy");
+
+        // Unknown code: explicit error naming the file.
+        let err = Router::new_with_asset_dir(
+            &routing("AsIs", vec![domain_rule(&["geosite:nope"], "x")]),
+            "proxy".into(),
+            Some(&dir),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("NOPE"), "{text}");
+        assert!(text.contains("not found"), "{text}");
+        assert!(text.contains(GEOSITE_FILE), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_asset_files_report_the_asset_hint() {
+        let dir = temp_asset_dir("empty");
+        let err = Router::new_with_asset_dir(
+            &routing("AsIs", vec![domain_rule(&["geosite:cn"], "x")]),
+            "proxy".into(),
+            Some(&dir),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(GEOSITE_FILE), "{text}");
+        assert!(text.contains("XRAY_LOCATION_ASSET"), "{text}");
+
+        let err = Router::new_with_asset_dir(
+            &routing("AsIs", vec![ip_rule(&["geoip:cn"], "x")]),
+            "proxy".into(),
+            Some(&dir),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(GEOIP_FILE), "{text}");
+        assert!(text.contains("XRAY_LOCATION_ASSET"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geoip_dat_matching_reverse_and_custom_cidrs() {
+        let dir = temp_asset_dir("geoip");
+        let v6_net = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let data = list(&[
+            geoip("TEST", &[cidr(&[10, 0, 0, 0], 8), cidr(&v6_net, 32)], false),
+            geoip("REV", &[cidr(&[192, 168, 0, 0], 16)], true),
+        ]);
+        std::fs::write(dir.join(GEOIP_FILE), data).unwrap();
+        let build = |rules: Vec<RoutingRule>| {
+            Router::new_with_asset_dir(&routing("AsIs", rules), "proxy".into(), Some(&dir)).unwrap()
+        };
+
+        let r = build(vec![ip_rule(&["geoip:test"], "direct")]);
+        assert_eq!(r.select(&target("10.1.2.3", 443), "in"), "direct");
+        assert_eq!(r.select(&target("2001:db8::1", 443), "in"), "direct");
+        assert_eq!(r.select(&target("11.0.0.1", 443), "in"), "proxy");
+        assert_eq!(r.select(&target("8.8.8.8", 443), "in"), "proxy");
+
+        // `!geoip:CODE` inverts the whole set.
+        let r = build(vec![ip_rule(&["!geoip:test"], "notdirect")]);
+        assert_eq!(r.select(&target("11.0.0.1", 443), "in"), "notdirect");
+        assert_eq!(r.select(&target("10.1.2.3", 443), "in"), "proxy");
+
+        // The file's own reverse_match flag is honoured.
+        let r = build(vec![ip_rule(&["geoip:rev"], "rev")]);
+        assert_eq!(r.select(&target("8.8.8.8", 443), "in"), "rev");
+        assert_eq!(r.select(&target("192.168.1.1", 443), "in"), "proxy");
+
+        // ... and `!` on top of it cancels it out.
+        let r = build(vec![ip_rule(&["!geoip:rev"], "notrev")]);
+        assert_eq!(r.select(&target("192.168.1.1", 443), "in"), "notrev");
+        assert_eq!(r.select(&target("8.8.8.8", 443), "in"), "proxy");
+
+        // `!CIDR` reverses a custom CIDR.
+        let r = build(vec![ip_rule(&["!10.0.0.0/8"], "not10")]);
+        assert_eq!(r.select(&target("11.0.0.1", 443), "in"), "not10");
+        assert_eq!(r.select(&target("10.1.2.3", 443), "in"), "proxy");
+
+        // A domain target never satisfies an IP-only rule in AsIs mode.
+        let r = build(vec![ip_rule(&["geoip:test"], "direct")]);
+        assert_eq!(r.select(&target("example.com", 443), "in"), "proxy");
+
+        // Unknown code: explicit error naming the file and code.
+        let err = Router::new_with_asset_dir(
+            &routing("AsIs", vec![ip_rule(&["geoip:nope"], "x")]),
+            "proxy".into(),
+            Some(&dir),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("NOPE"), "{text}");
+        assert!(text.contains("not found"), "{text}");
+        assert!(text.contains(GEOIP_FILE), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_async_honours_ip_if_non_match_and_ip_on_demand() {
+        let rules = || vec![ip_rule(&["127.0.0.0/8"], "direct")];
+
+        // AsIs: the domain target stays unresolved and never matches IP rules.
+        let r = Router::new(&routing("AsIs", rules()), "proxy".into()).unwrap();
+        assert_eq!(
+            r.select_async(&target("localhost", 80), "in").await,
+            "proxy"
+        );
+
+        // IPIfNonMatch: first pass misses, then "localhost" is resolved and the
+        // second pass matches 127.0.0.0/8. The synchronous `select` is AsIs.
+        let r = Router::new(&routing("IPIfNonMatch", rules()), "proxy".into()).unwrap();
+        assert_eq!(r.select(&target("localhost", 80), "in"), "proxy");
+        assert_eq!(
+            r.select_async(&target("localhost", 80), "in").await,
+            "direct"
+        );
+
+        // IPOnDemand: resolution happens while evaluating the IP condition.
+        let r = Router::new(&routing("IPOnDemand", rules()), "proxy".into()).unwrap();
+        assert_eq!(
+            r.select_async(&target("localhost", 80), "in").await,
+            "direct"
+        );
+
+        // A rule with both a domain and an IP condition only matches a domain
+        // target once its IPs are available (IPIfNonMatch second pass).
+        let combo = RoutingRule {
+            domain: vec!["domain:localhost".into()],
+            ip: vec!["127.0.0.0/8".into()],
+            outbound_tag: Some("combo".into()),
+            ..Default::default()
+        };
+        let r = Router::new(&routing("IPIfNonMatch", vec![combo]), "proxy".into()).unwrap();
+        assert_eq!(
+            r.select_async(&target("localhost", 80), "in").await,
+            "combo"
+        );
+
+        // Domain rules still win before any resolution.
+        let r = Router::new(
+            &routing(
+                "IPIfNonMatch",
+                vec![
+                    domain_rule(&["domain:localhost"], "bydomain"),
+                    ip_rule(&["127.0.0.0/8"], "direct"),
+                ],
+            ),
+            "proxy".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            r.select_async(&target("localhost", 80), "in").await,
+            "bydomain"
+        );
+
+        // An IP target is matched directly in every strategy.
+        for strategy in ["AsIs", "IPIfNonMatch", "IPOnDemand"] {
+            let r = Router::new(&routing(strategy, rules()), "proxy".into()).unwrap();
+            assert_eq!(
+                r.select_async(&target("127.0.0.1", 80), "in").await,
+                "direct",
+                "{strategy}"
+            );
+        }
     }
 }

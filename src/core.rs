@@ -1083,8 +1083,11 @@ impl Instance {
         self.outbounds.iter().map(|o| o.tag.as_str()).collect()
     }
 
-    pub(crate) fn select_outbound(&self, target: &Target, inbound_tag: &str) -> String {
-        self.router.select(target, inbound_tag).to_owned()
+    pub(crate) async fn select_outbound_async(&self, target: &Target, inbound_tag: &str) -> String {
+        self.router
+            .select_async(target, inbound_tag)
+            .await
+            .to_owned()
     }
 
     async fn vless_transport(
@@ -1596,7 +1599,11 @@ impl Instance {
                     };
                     if stale {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
-                        let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+                        let out_tag = self
+                            .router
+                            .select_async(&target, &inbound.tag)
+                            .await
+                            .to_owned();
                         let reporter = self.traffic_reporter(&inbound.tag, &out_tag, None);
                         let engine = self.clone();
                         let flow_target = target.clone();
@@ -1927,7 +1934,11 @@ impl Instance {
             };
             if stale {
                 let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
-                let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+                let out_tag = self
+                    .router
+                    .select_async(&target, &inbound.tag)
+                    .await
+                    .to_owned();
                 let reporter = self.traffic_reporter(&inbound.tag, &out_tag, email.clone());
                 let engine = self.clone();
                 let flow_target = target.clone();
@@ -2130,7 +2141,11 @@ impl Instance {
             self.log_accept(peer, "udp", &target, &inbound.tag, "", email.as_deref());
             return self.handle_inbound_trojan_udp(inbound, stream, email).await;
         }
-        let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+        let out_tag = self
+            .router
+            .select_async(&target, &inbound.tag)
+            .await
+            .to_owned();
         tracing::debug!(
             inbound = %inbound.tag,
             outbound = %out_tag,
@@ -2328,7 +2343,11 @@ impl Instance {
                     };
                     if stale {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
-                        let out_tag = self.router.select(&decoded.target, &inbound.tag).to_owned();
+                        let out_tag = self
+                            .router
+                            .select_async(&decoded.target, &inbound.tag)
+                            .await
+                            .to_owned();
                         self.log_accept(
                             Some(peer),
                             "udp",

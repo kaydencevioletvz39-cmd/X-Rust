@@ -61,15 +61,15 @@
 
 ### 路由
 
-`routing.rules` 中按顺序匹配的首条规则生效。支持：
+`routing.rules` 中按顺序匹配的首条带 `outboundTag` 的规则生效；`routing.domainStrategy` 支持 `AsIs`（默认）、`IPIfNonMatch`、`IPOnDemand`。支持：
 
-- `domain`：`domain:` / `full:` / `keyword:` / 裸域名
-- `ip`：CIDR 或单个 IP
+- `domain`：`domain:` / `full:` / `keyword:` / 裸域名 / `regexp:` / `dotless:` / `geosite:CODE[@attr...]`
+- `ip`：CIDR、单个 IP、`geoip:CODE`（`!` 前缀反转）
 - `port`：数字、`80,443,8000-9000`、数组
 - `network`：仅 tcp/raw
 - `inboundTag`、`outboundTag`
 
-不支持 `geosite:`、`geoip:`、`regexp:`、DNS 解析后 IP 匹配（`IPIfNonMatch`）等。
+`geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source` / `protocol` / `attrs` 等不支持的路由条件同样会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
 ## 快速开始
 
@@ -365,8 +365,8 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **110 passed** |
-| `cargo test --test integration` | **20 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数） |
+| `cargo test --lib` | **124 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量） |
+| `cargo test --test integration` | **22 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端） |
 | `cargo test --test control_plane` | **12 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数） |
 | `cargo test --test p1_security` | **3 passed** |
 | `cargo fmt --all --check` | 通过 |
@@ -413,7 +413,8 @@ src/
 ├── config.rs          Xray 风格 JSON 配置（serde）
 ├── address.rs         Address/Target；VMess/VLESS（1/2/3）与 SOCKS（1/3/4）两套地址编解码
 ├── stream.rs          BoxStream = AsyncRead + AsyncWrite + Send + Unpin
-├── router.rs          域名/IP/端口/入站标签路由
+├── router.rs          域名/IP/端口/入站标签路由，geosite/geoip/regexp 匹配，domainStrategy
+├── geodata.rs         geosite.dat / geoip.dat 解析（手写 protobuf）与资源查找
 ├── core.rs            实例构建、监听、入站握手、出站调度、双向转发、计数与 access 日志
 ├── accesslog.rs       Xray 兼容的 access/error 日志文件、时间戳、重开与轮转检测
 ├── stats.rs           计数器注册/查询/重置、policy 设置、转发路径的流量上报
@@ -490,7 +491,7 @@ scripts/
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door（只支持作为 `api` 入站提供 gRPC；端口转发、followRedirect、REDIRECT/TPROXY 均未实现，其它 `dokodemo-door` 入站在 `check` 阶段报错）、HTTP 透明代理。
 - **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、反向代理。没有 Routing、Commander、Observatory、Reflection 服务；`policy` 的 `handshake` / `uplinkOnly` / `downlinkOnly` 只解析不生效，`statsUserOnline` 与 `bufferSize` 不生效。
-- **路由**：geosite/geoip 数据文件、regexp、IPIfNonMatch 解析匹配、嗅探（sniffing）、fake DNS。
+- **路由**：嗅探（sniffing）、fake DNS、`source`/`protocol`/`attrs` 等路由条件、`ext:` 外部数据文件。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE（入站与出站）、freedom UDP、VLESS 直连 UDP、VMess UDP（command 2，逐记录一个数据报）、Trojan UDP（入站与出站，每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户/relay）、Mux.Cool/XUDP 子流上的 UDP；HTTP 代理的 UDP 不存在。
 
 ### 传输与安全
@@ -498,7 +499,7 @@ scripts/
 - **传输**：Hysteria2、MASQUE、xdrive、XTLS Vision 的 finalmask 扩展（`udp` 侧 mask、`header-custom` 的 `transform` 表达式、`sudoku`/`xmc`/`noise`/`salamander` 等）未实现；XHTTP 的 `xmux`、`downloadSettings`、HTTP/3 与自定义 `xPaddingObfsMode` 未实现，且仅支持 HTTP/1.1。
 - XHTTP `stream-up`/`stream-one` 目前只在 Xray 作为客户端（X-Rust 服务端）方向与 Xray 互通——Xray 服务端只在请求体与其 Go 客户端一并到达时持续读取上传流，X-Rust 客户端在这两个模式下连接 Xray 服务端会卡住，请使用默认的 `auto`/`packet-up`。
 - Xray v1.8.20 的 `splithttp` 服务端即使配置了 TLS 也只提供明文 HTTP（Xray 自身客户端也报 `server gave HTTP response to HTTPS client`），因此 XHTTP+TLS 的互通只在 Xray v26 上验证；`mKCP`/`QUIC`/`h2` 则只在 v1.8.20 上验证（v26 已移除 QUIC 与 h2，v26 的 mKCP 不带 header/seed）。
-- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端不支持 RSA 证书的 CertificateVerify（支持 ECDSA P-256/P-384 与 Ed25519）；REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端不协商 ALPN，且不回放目标 ServerHello 的握手记录长度，抗主动探测能力弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
+- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端不拨号/回放 dest 的 server flight（自造 ServerHello 与 EncryptedExtensions），抗主动探测能力弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
 
 ### 已知限制与注意事项
 
@@ -507,7 +508,7 @@ scripts/
 - **VLESS Encryption**：只实现 `native` 模式；只支持 1-RTT 与 0-RTT 票证恢复，不实现 xdrive（`testpre`）与 VLESS reverse；`encryption`/`decryption` 的 padding 规则、秒数、多公钥链（relay）按 Xray v26 语法解析。0-RTT 票证缓存在客户端实例内，服务端按票证记录已用 nonce（防重放）并在过期后清理。
 - **Shadowsocks**：经典多用户仅支持 AEAD-2017；legacy stream cipher 与 `none` 只支持单用户；2022 多用户入站仅支持 AES 两种方法（chacha20 多 PSK 不支持，与 Xray 一致）；2022 relay 服务端只支持 AES 两种方法，TCP 转发时会把客户端盐值与固定头合并为一次写入以满足下一跳的单次读取握手（SIP022 §3.1.3），UDP 转发时用下一跳 PSK 重新加密 16 字节包头并原样回传下一跳的响应；SIP003 插件只转发 TCP，UDP 会在配置阶段或拨号时明确报错，插件进程随 `Running` 存活并在退出时终止；2022 TCP 盐值防重放缓存保留 60 秒，2022 UDP 服务端按会话维护 2048 个包序号的滑动重放窗口。
 - **HTTP 入站**：普通 HTTP 请求按 `Content-Length` / `Transfer-Encoding: chunked` 帧边界转发，客户端 keep-alive 时对同一目标复用上游连接（目标变化时重新拨号）；`UntilClose` 响应（无长度、非 chunked）会在响应结束后关闭客户端连接。HTTPS 必须走 `CONNECT`；不支持 HTTP/2 入站，也不支持 `CONNECT` 之后的 HTTP/2。
-- **路由**：只对目标地址本身做匹配；不会为了 IP 规则提前解析域名。
+- **路由**：`AsIs`（默认）只对目标地址本身做匹配；`IPIfNonMatch` / `IPOnDemand` 会用系统解析器解析域名后再按 IP 规则匹配（解析失败按无匹配处理）。
 - **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
 - **安全审计**：未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速等抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
 - **clippy 基线**：`cargo clippy --all-targets -- -D warnings` 在 main 基线上有既有告警（`protocol/*`、`transport/ws.rs`、`router.rs`、`core.rs` 的枚举大小等）以及 `tests/integration.rs` 的 `let_unit_value`；CI 用 `-A` 列出这些 lint 使门禁只对新增告警生效，清理后应删除这些 `-A`。

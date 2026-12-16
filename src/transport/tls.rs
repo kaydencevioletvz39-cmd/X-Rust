@@ -31,20 +31,32 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -275,7 +287,21 @@ pub fn build_server_config(tls: &TlsSettings, default_alpn: &[&str]) -> Result<S
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
         .context("parse private key PEM")?
         .context("no private key found in keyFile")?;
-    let mut config = ServerConfig::builder()
+    // rustls 0.23.49 ranks P-384/P-521 above X25519 when choosing the key
+    // exchange group, so with the default provider a server picks P-384
+    // whenever the client lists it in supported_groups -- even if the client
+    // only sent an X25519 (or hybrid) key share, which forces a
+    // HelloRetryRequest (the fingerprint client does not implement HRR).
+    // Go/Xray servers pick the client's first key share instead; mirror that
+    // by preferring X25519 and not offering P-384 here.
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::ring::kx_group::X25519,
+        rustls::crypto::ring::kx_group::SECP256R1,
+    ];
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("TLS server protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("TLS certificate/key mismatch")?;

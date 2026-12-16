@@ -37,6 +37,7 @@ kem = "=0.3.0-pre.0"
 ml-kem = { version = "0.2", features = ["deterministic"] }
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+regex = "1"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

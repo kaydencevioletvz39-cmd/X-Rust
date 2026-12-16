@@ -705,7 +705,7 @@ pub async fn serve(
                     }
                     let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(64);
                     if network == NETWORK_UDP {
-                        let out_tag = engine.select_outbound(&target, &inbound_tag);
+                        let out_tag = engine.select_outbound_async(&target, &inbound_tag).await;
                         engine.log_accept(
                             peer,
                             "udp",
@@ -755,7 +755,7 @@ pub async fn serve(
                             },
                         );
                     } else {
-                        let out_tag = engine.select_outbound(&target, &inbound_tag);
+                        let out_tag = engine.select_outbound_async(&target, &inbound_tag).await;
                         engine.log_accept(
                             peer,
                             "tcp",

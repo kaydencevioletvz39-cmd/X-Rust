@@ -21,7 +21,10 @@ use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use ring::hmac;
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ED25519};
+use ring::signature::{
+    RsaPublicKeyComponents, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1,
+    ED25519, RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512,
+};
 use sha2::{Digest, Sha256, Sha384};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -967,6 +970,268 @@ fn extract_ecdsa_public_key(cert_der: &[u8], marker: &[u8], point_len: usize) ->
     cert_der.get(start..start + point_len).map(|v| v.to_vec())
 }
 
+// ---------------------------------------------------------------------------
+// RSA CertificateVerify (TLS 1.3)
+// ---------------------------------------------------------------------------
+
+/// DER OID contents (without tag/length) used by RSA SubjectPublicKeyInfos.
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
+/// Minimal DER reader: just enough to walk a certificate to its
+/// SubjectPublicKeyInfo. Rejects indefinite lengths and every truncation.
+struct DerReader<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DerReader<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn peek_tag(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    /// Reads one TLV and returns `(tag, content)`.
+    fn read(&mut self) -> Option<(u8, &'a [u8])> {
+        let tag = *self.input.get(self.pos)?;
+        let first = *self.input.get(self.pos + 1)?;
+        let (len, header) = if first < 0x80 {
+            (first as usize, 2)
+        } else {
+            let count = (first & 0x7f) as usize;
+            if count == 0 || count > 4 || self.input.len() < self.pos + 2 + count {
+                return None;
+            }
+            let mut len = 0usize;
+            for byte in &self.input[self.pos + 2..self.pos + 2 + count] {
+                len = (len << 8) | *byte as usize;
+            }
+            (len, 2 + count)
+        };
+        let start = self.pos.checked_add(header)?;
+        let end = start.checked_add(len)?;
+        let content = self.input.get(start..end)?;
+        self.pos = end;
+        Some((tag, content))
+    }
+}
+
+/// RSA public key extracted from a certificate's SubjectPublicKeyInfo.
+struct RsaSpki {
+    n: Vec<u8>,
+    e: Vec<u8>,
+    /// `true` when the SPKI algorithm is id-RSASSA-PSS (`rsa_pss_pss_*`).
+    pss_key: bool,
+    /// RSASSA-PSS-params content (inside its SEQUENCE), when present.
+    pss_params: Option<Vec<u8>>,
+}
+
+fn strip_positive_integer(raw: &[u8]) -> Result<&[u8]> {
+    if raw.first().is_some_and(|byte| *byte & 0x80 != 0) {
+        bail!("RSA integer is negative");
+    }
+    let value = match raw.first() {
+        Some(0x00) => &raw[1..],
+        _ => raw,
+    };
+    if value.is_empty() {
+        bail!("RSA integer is empty");
+    }
+    Ok(value)
+}
+
+/// Walks Certificate -> TBSCertificate -> SubjectPublicKeyInfo and returns the
+/// RSA modulus/exponent. Only `rsaEncryption` and `id-RSASSA-PSS` SPKIs are
+/// accepted; every length is bounds-checked.
+fn extract_rsa_spki(cert_der: &[u8]) -> Result<RsaSpki> {
+    let mut top = DerReader::new(cert_der);
+    let (tag, cert) = top.read().context("certificate is not valid DER")?;
+    if tag != 0x30 {
+        bail!("certificate is not a SEQUENCE");
+    }
+    let mut cert = DerReader::new(cert);
+    let (tag, tbs) = cert.read().context("certificate has no tbsCertificate")?;
+    if tag != 0x30 {
+        bail!("tbsCertificate is not a SEQUENCE");
+    }
+    let mut tbs = DerReader::new(tbs);
+    // Optional [0] EXPLICIT version.
+    if tbs.peek_tag() == Some(0xa0) {
+        let _ = tbs.read();
+    }
+    // serialNumber, signature, issuer, validity, subject.
+    for _ in 0..5 {
+        tbs.read().context("truncated tbsCertificate")?;
+    }
+    let (tag, spki) = tbs
+        .read()
+        .context("tbsCertificate has no subjectPublicKeyInfo")?;
+    if tag != 0x30 {
+        bail!("subjectPublicKeyInfo is not a SEQUENCE");
+    }
+    let mut spki = DerReader::new(spki);
+    let (tag, algorithm) = spki.read().context("SPKI has no algorithm")?;
+    if tag != 0x30 {
+        bail!("SPKI algorithm is not a SEQUENCE");
+    }
+    let mut algorithm = DerReader::new(algorithm);
+    let (tag, oid) = algorithm.read().context("SPKI algorithm has no OID")?;
+    if tag != 0x06 {
+        bail!("SPKI algorithm OID is not an OID");
+    }
+    let (pss_key, pss_params) = if oid == OID_RSA_ENCRYPTION {
+        (false, None)
+    } else if oid == OID_RSASSA_PSS {
+        let params = match algorithm.read() {
+            Some((0x30, body)) => Some(body.to_vec()),
+            Some(_) => bail!("RSASSA-PSS parameters are not a SEQUENCE"),
+            None => None,
+        };
+        (true, params)
+    } else {
+        bail!("certificate public key is not RSA");
+    };
+    let (tag, bits) = spki.read().context("SPKI has no subjectPublicKey")?;
+    if tag != 0x03 {
+        bail!("SPKI subjectPublicKey is not a BIT STRING");
+    }
+    let key = match bits.split_first() {
+        Some((&0, rest)) => rest,
+        Some((unused, _)) => bail!("SPKI subjectPublicKey has {unused} unused bits"),
+        None => bail!("SPKI subjectPublicKey is empty"),
+    };
+    let mut key = DerReader::new(key);
+    let (tag, key) = key.read().context("RSAPublicKey is not valid DER")?;
+    if tag != 0x30 {
+        bail!("RSAPublicKey is not a SEQUENCE");
+    }
+    let mut key = DerReader::new(key);
+    let (tag, n) = key.read().context("RSAPublicKey has no modulus")?;
+    if tag != 0x02 {
+        bail!("RSA modulus is not an INTEGER");
+    }
+    let (tag, e) = key.read().context("RSAPublicKey has no exponent")?;
+    if tag != 0x02 {
+        bail!("RSA exponent is not an INTEGER");
+    }
+    Ok(RsaSpki {
+        n: strip_positive_integer(n)?.to_vec(),
+        e: strip_positive_integer(e)?.to_vec(),
+        pss_key,
+        pss_params,
+    })
+}
+
+fn small_der_integer(raw: &[u8]) -> Option<u32> {
+    let value = match raw.first() {
+        Some(0x00) => &raw[1..],
+        _ => raw,
+    };
+    if value.is_empty() || value.len() > 4 {
+        return None;
+    }
+    let mut out = 0u32;
+    for byte in value {
+        out = (out << 8) | *byte as u32;
+    }
+    Some(out)
+}
+
+/// Checks that an id-RSASSA-PSS SPKI's parameters match the TLS 1.3 signature
+/// scheme: same hash for the signature and MGF1, salt length == digest length,
+/// trailer field 1. Absent fields fall back to the RFC 8017 defaults (SHA-1),
+/// which never match a TLS 1.3 PSS scheme.
+fn check_rsassa_pss_params(
+    params: Option<&[u8]>,
+    hash_oid: &[u8],
+    hash_len: usize,
+    label: &str,
+) -> Result<()> {
+    let Some(params) = params else {
+        bail!("{label}: the RSASSA-PSS key has no PSS parameters (defaults are SHA-1)");
+    };
+    let mut reader = DerReader::new(params);
+    let mut hash_ok = false;
+    let mut mgf_ok = false;
+    let mut salt_ok = false;
+    let mut trailer_ok = true;
+    while let Some(_tag) = reader.peek_tag() {
+        let (tag, body) = reader.read().context("invalid RSASSA-PSS parameters")?;
+        let mut inner = DerReader::new(body);
+        match tag {
+            0xa0 => {
+                // [0] hashAlgorithm AlgorithmIdentifier
+                let (t, alg) = inner.read().context("invalid PSS hashAlgorithm")?;
+                if t != 0x30 {
+                    bail!("PSS hashAlgorithm is not a SEQUENCE");
+                }
+                let mut alg = DerReader::new(alg);
+                let (t, oid) = alg.read().context("PSS hashAlgorithm has no OID")?;
+                if t != 0x06 {
+                    bail!("PSS hashAlgorithm OID is not an OID");
+                }
+                hash_ok = oid == hash_oid;
+            }
+            0xa1 => {
+                // [1] maskGenAlgorithm AlgorithmIdentifier { mgf1, hash AlgorithmIdentifier }
+                let (t, alg) = inner.read().context("invalid PSS maskGenAlgorithm")?;
+                if t != 0x30 {
+                    bail!("PSS maskGenAlgorithm is not a SEQUENCE");
+                }
+                let mut alg = DerReader::new(alg);
+                let (t, oid) = alg.read().context("PSS maskGenAlgorithm has no OID")?;
+                if t != 0x06 {
+                    bail!("PSS maskGenAlgorithm OID is not an OID");
+                }
+                if oid != OID_MGF1 {
+                    continue;
+                }
+                let (t, hash_alg) = alg.read().context("MGF1 has no parameters")?;
+                if t != 0x30 {
+                    bail!("MGF1 parameters are not a SEQUENCE");
+                }
+                let mut hash_alg = DerReader::new(hash_alg);
+                let (t, oid) = hash_alg.read().context("MGF1 hash has no OID")?;
+                if t != 0x06 {
+                    bail!("MGF1 hash OID is not an OID");
+                }
+                mgf_ok = oid == hash_oid;
+            }
+            0xa2 => {
+                // [2] saltLength INTEGER
+                let (t, value) = inner.read().context("invalid PSS saltLength")?;
+                if t != 0x02 {
+                    bail!("PSS saltLength is not an INTEGER");
+                }
+                salt_ok = small_der_integer(value) == Some(hash_len as u32);
+            }
+            0xa3 => {
+                // [3] trailerField INTEGER (only 1 is defined)
+                let (t, value) = inner.read().context("invalid PSS trailerField")?;
+                if t != 0x02 {
+                    bail!("PSS trailerField is not an INTEGER");
+                }
+                trailer_ok = small_der_integer(value) == Some(1);
+            }
+            _ => {}
+        }
+    }
+    if !hash_ok || !mgf_ok || !salt_ok || !trailer_ok {
+        bail!(
+            "{label}: RSASSA-PSS key parameters are not consistent with the signature scheme \
+             (hash, MGF1 hash and salt length must match)"
+        );
+    }
+    Ok(())
+}
+
 fn verify_certificate_verify(
     cert_der: &[u8],
     scheme: u16,
@@ -997,6 +1262,76 @@ fn verify_certificate_verify(
             UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, &pubkey)
                 .verify(&content, signature)
                 .map_err(|_| anyhow!("TLS CertificateVerify P-384 signature is invalid"))
+        }
+        0x0804 | 0x0805 | 0x0806 | 0x0809 | 0x080a | 0x080b => {
+            // TLS 1.3 RSA-PSS: 0x0804..=0x0806 are rsa_pss_rsae_* (the key is
+            // rsaEncryption), 0x0809..=0x080b are rsa_pss_pss_* (the key is
+            // id-RSASSA-PSS with matching PSS parameters).
+            let (pss_key, params, hash_oid, hash_len, label) = match scheme {
+                0x0804 => (
+                    false,
+                    &RSA_PSS_2048_8192_SHA256,
+                    OID_SHA256,
+                    32,
+                    "rsa_pss_rsae_sha256",
+                ),
+                0x0805 => (
+                    false,
+                    &RSA_PSS_2048_8192_SHA384,
+                    OID_SHA384,
+                    48,
+                    "rsa_pss_rsae_sha384",
+                ),
+                0x0806 => (
+                    false,
+                    &RSA_PSS_2048_8192_SHA512,
+                    OID_SHA512,
+                    64,
+                    "rsa_pss_rsae_sha512",
+                ),
+                0x0809 => (
+                    true,
+                    &RSA_PSS_2048_8192_SHA256,
+                    OID_SHA256,
+                    32,
+                    "rsa_pss_pss_sha256",
+                ),
+                0x080a => (
+                    true,
+                    &RSA_PSS_2048_8192_SHA384,
+                    OID_SHA384,
+                    48,
+                    "rsa_pss_pss_sha384",
+                ),
+                _ => (
+                    true,
+                    &RSA_PSS_2048_8192_SHA512,
+                    OID_SHA512,
+                    64,
+                    "rsa_pss_pss_sha512",
+                ),
+            };
+            let spki = extract_rsa_spki(cert_der)
+                .with_context(|| format!("TLS CertificateVerify {label}: certificate RSA key"))?;
+            if pss_key != spki.pss_key {
+                bail!(
+                    "TLS CertificateVerify {label} does not match the certificate key type ({})",
+                    if spki.pss_key {
+                        "id-RSASSA-PSS"
+                    } else {
+                        "rsaEncryption"
+                    }
+                );
+            }
+            if pss_key {
+                check_rsassa_pss_params(spki.pss_params.as_deref(), hash_oid, hash_len, label)?;
+            }
+            let key = RsaPublicKeyComponents {
+                n: spki.n.as_slice(),
+                e: spki.e.as_slice(),
+            };
+            key.verify(params, &content, signature)
+                .map_err(|_| anyhow!("TLS CertificateVerify {label} signature is invalid"))
         }
         other => bail!("TLS CertificateVerify uses unsupported signature scheme 0x{other:04x}"),
     }
@@ -1876,5 +2211,203 @@ mod tests {
             digest, "c01658c3200d2722f87b861392c2d2ba23638485c6252f0656bcc2ea10776e7b",
             "Firefox ClientHello layout changed"
         );
+    }
+
+    // ---- RSA CertificateVerify -------------------------------------------
+
+    // Fixed RSA-2048 vector generated with OpenSSL 3.5 (tmp/netsec/gen_rsa_vectors.py):
+    // modulus n, exponent e, and RSASSA-PSS signatures with salt length = digest
+    // length over b' ' * 64 + b"TLS 1.3, server CertificateVerify\0" + [0xAB; 32].
+    const RSA_N: &str = "\
+bb7b7ae31507487760cf9573e868b4579f98fe414b7c99abb070ce2c762eefe9df76c4785757787fea6ba72490b22bbc07649d103ecb47\
+d9e9efc8892ce9685e3097f08bf664f3c204bc938a6bcb297c9f864d6de6df45367ca898139011e75a952146742a868edfc01d22424a7e\
+9957e8c4189fc16c82bf7bfd80343f295c84589e8eb9ff2b0ebe200d841f5747afbf82ae1b15ae057d343fd157f4c99f552b3c864a460a\
+3ce743b63d1ccfb5638560a92ba6106aa582b964b6f4b3a1ff4c80b2e346204e9c2f6a9e07afa7fc10dab2ffe9ebae5f417ec0a75f840e\
+cc41835bd6f0d6b7771cf768121527f7a62a8f57b69bf10fe19eb290341a72cc32e9f389";
+    const RSA_E: &str = "010001";
+    const RSA_SIG256: &str = "\
+0983ce40148158c3225952bc0a3841e0e7a89a83717f70b464a5f0c19d0ee5ba7667c8c2aa60be8ade6f5519932e70a67540f3cb203e25\
+1ac937ba22d2a22c510bc14914b421a558b929f45062d22456a977f6d022a4edbdef81014a4b2305fc38702e735e152ed49f15aa68170e\
+2e35b301eea9465ceaefd9fffcb5db6c61060fc67d5d0249b39527e20f3f3432e2c153be1ca83c4ec7534a7e06a5f186b553a0ae25709f\
+feed6d6fcf5c3accf80d3fb3ff00683d4bb7f14dd8cf4aab4493b9e333c60a56d18ec4b5417fcb72ca9de6d8c3ee2dfa6912cc916756aa\
+45e810af08de4f68abcd1be9c8722ace6c80ba29f05fb0f9d2fa47949c80b52299fb6783";
+    const RSA_SIG384: &str = "\
+53e78d2ed059c8329cb9e105414ed96ad5f864ae9fbb8116484c895e32987b6aa4d8942168bbb2f3573d7a08ab4b79898e1956f6658fb6\
+e1e274b7b7d494cb0212743e8c6e33a1d8874d5973d1f19e7bc562d14efd2f05a69d629c717e1f0e17ee3298e85270d47b93823f7961ea\
+27441261597c010793cb47bb68d547b8700df8e4caaabbbc5ea88bffbf347ccb7590f956eb82ee8d3e7739d8bb57a409a9b638fa055eee\
+09c7231e2f3fbfe003bd40ba07579c4295b47a8c8f3a6860dc3c017546a4734af6e1fc74508c409968aa8013f601a5fc6c202278616dd6\
+0a4d1a590a2d0a716ddf4f996e3b7f56c0f68dd8a40c4eee12af94b5d6104afcc18594e2";
+    const RSA_SIG512: &str = "\
+50027c6d2764d3a0c9fdf914c5e692583326ed37baa36e442ef80ec0823c2184e5e7e7dd810d0a00785fae22a106abad1eaa3b287a21e3\
+9ea9a5608341ba49df3c33bb05bf1b58101a1d1a1012d6a52166055ae9df0267b77074ed4d7df5d0735b2774f686de84d4b860d50d1019\
+a69fcfeacdc34264c12a9d59879b9b226285271c6ff76b126da2994e6c47c9aeabbbf157ba1bd6ce210f84d05ae38f6b9d069886999985\
+c5aa95c536749120d2440803c2da399eb6322d65bdc973f01e5561df70b9f95cb85c28da974bf041cc58cea57b4714f9698bfbbe1bfe7d\
+43151262a950b20f35ed184d661378b4d8c23e1a24e85c734468550592b2d2c330509301";
+    const RSA_TRANSCRIPT: [u8; 32] = [0xAB; 32];
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else if content.len() <= 0xff {
+            out.push(0x81);
+            out.push(content.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((content.len() >> 8) as u8);
+            out.push(content.len() as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn oid(oid: &[u8]) -> Vec<u8> {
+        tlv(0x06, oid)
+    }
+
+    fn positive_int(hex_str: &str) -> Vec<u8> {
+        let mut bytes = hex::decode(hex_str).unwrap();
+        if bytes[0] & 0x80 != 0 {
+            bytes.insert(0, 0);
+        }
+        tlv(0x02, &bytes)
+    }
+
+    /// Builds an RSA SubjectPublicKeyInfo; `pss_hash` selects an id-RSASSA-PSS
+    /// key with consistent PSS parameters, `None` an rsaEncryption key.
+    fn rsa_spki(pss_hash: Option<(&[u8], u8)>) -> Vec<u8> {
+        let mut key = positive_int(RSA_N);
+        key.extend_from_slice(&positive_int(RSA_E));
+        let key = tlv(0x30, &key);
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(&key);
+        let bits = tlv(0x03, &bits);
+        let alg = match pss_hash {
+            None => {
+                let mut inner = oid(OID_RSA_ENCRYPTION);
+                inner.extend_from_slice(&tlv(0x05, &[]));
+                tlv(0x30, &inner)
+            }
+            Some((hash_oid, hash_len)) => {
+                let mut hash_alg = oid(hash_oid);
+                hash_alg.extend_from_slice(&tlv(0x05, &[]));
+                let hash_alg = tlv(0x30, &hash_alg);
+                let mut mgf = oid(OID_MGF1);
+                mgf.extend_from_slice(&hash_alg);
+                let mut params = tlv(0xa0, &hash_alg);
+                params.extend_from_slice(&tlv(0xa1, &tlv(0x30, &mgf)));
+                params.extend_from_slice(&tlv(0xa2, &tlv(0x02, &[hash_len])));
+                params.extend_from_slice(&tlv(0xa3, &tlv(0x02, &[0x01])));
+                let mut inner = oid(OID_RSASSA_PSS);
+                inner.extend_from_slice(&tlv(0x30, &params));
+                tlv(0x30, &inner)
+            }
+        };
+        let mut spki = alg;
+        spki.extend_from_slice(&bits);
+        tlv(0x30, &spki)
+    }
+
+    /// Minimal DER certificate: SEQUENCE { tbsCertificate, signatureAlgorithm,
+    /// signatureValue }. Only the SubjectPublicKeyInfo is meaningful.
+    fn synthetic_cert(spki: &[u8]) -> Vec<u8> {
+        let mut sig_alg_inner = oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+        sig_alg_inner.extend_from_slice(&tlv(0x05, &[]));
+        let sig_alg = tlv(0x30, &sig_alg_inner);
+        let name = tlv(0x30, &tlv(0x31, &tlv(0x30, &[])));
+        let mut validity = tlv(0x17, b"250101000000Z");
+        validity.extend_from_slice(&tlv(0x17, b"350101000000Z"));
+        let validity = tlv(0x30, &validity);
+        let mut tbs = positive_int("01");
+        tbs.extend_from_slice(&sig_alg);
+        tbs.extend_from_slice(&name);
+        tbs.extend_from_slice(&validity);
+        tbs.extend_from_slice(&name);
+        tbs.extend_from_slice(spki);
+        let tbs = tlv(0x30, &tbs);
+        let mut cert = tbs;
+        cert.extend_from_slice(&sig_alg);
+        cert.extend_from_slice(&tlv(0x03, &[0x00, 0x01]));
+        tlv(0x30, &cert)
+    }
+
+    fn rsa_pss_sig(hex_sig: &str) -> Vec<u8> {
+        hex::decode(hex_sig).unwrap()
+    }
+
+    #[test]
+    fn rsa_spki_extraction_parses_modulus_and_exponent() {
+        let cert = synthetic_cert(&rsa_spki(None));
+        let spki = extract_rsa_spki(&cert).unwrap();
+        assert_eq!(hex::encode(&spki.n), RSA_N);
+        assert_eq!(hex::encode(&spki.e), RSA_E);
+        assert!(!spki.pss_key);
+        assert!(spki.pss_params.is_none());
+        // A truncated certificate is rejected instead of panicking.
+        assert!(extract_rsa_spki(&cert[..cert.len() / 2]).is_err());
+        // An SPKI without an algorithm OID is not an RSA key.
+        assert!(extract_rsa_spki(&synthetic_cert(&tlv(0x30, &[]))).is_err());
+    }
+
+    #[test]
+    fn rsa_pss_rsae_certificate_verify() {
+        let cert = synthetic_cert(&rsa_spki(None));
+        for (scheme, sig) in [
+            (0x0804u16, RSA_SIG256),
+            (0x0805, RSA_SIG384),
+            (0x0806, RSA_SIG512),
+        ] {
+            verify_certificate_verify(&cert, scheme, &rsa_pss_sig(sig), &RSA_TRANSCRIPT)
+                .unwrap_or_else(|e| panic!("scheme 0x{scheme:04x}: {e:#}"));
+        }
+        // A tampered signature fails.
+        let mut bad = rsa_pss_sig(RSA_SIG256);
+        bad[10] ^= 0x01;
+        assert!(verify_certificate_verify(&cert, 0x0804, &bad, &RSA_TRANSCRIPT).is_err());
+        // A different transcript hash fails.
+        assert!(
+            verify_certificate_verify(&cert, 0x0804, &rsa_pss_sig(RSA_SIG256), &[0xAC; 32])
+                .is_err()
+        );
+        // rsa_pss_pss_* requires an id-RSASSA-PSS key.
+        assert!(verify_certificate_verify(
+            &cert,
+            0x0809,
+            &rsa_pss_sig(RSA_SIG256),
+            &RSA_TRANSCRIPT
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rsa_pss_pss_certificate_verify_checks_key_parameters() {
+        let cert256 = synthetic_cert(&rsa_spki(Some((OID_SHA256, 32))));
+        let spki = extract_rsa_spki(&cert256).unwrap();
+        assert!(spki.pss_key);
+        assert!(spki.pss_params.is_some());
+        verify_certificate_verify(&cert256, 0x0809, &rsa_pss_sig(RSA_SIG256), &RSA_TRANSCRIPT)
+            .unwrap();
+        let cert384 = synthetic_cert(&rsa_spki(Some((OID_SHA384, 48))));
+        verify_certificate_verify(&cert384, 0x080a, &rsa_pss_sig(RSA_SIG384), &RSA_TRANSCRIPT)
+            .unwrap();
+        let cert512 = synthetic_cert(&rsa_spki(Some((OID_SHA512, 64))));
+        verify_certificate_verify(&cert512, 0x080b, &rsa_pss_sig(RSA_SIG512), &RSA_TRANSCRIPT)
+            .unwrap();
+        // The scheme must match the key's declared hash / salt length.
+        assert!(verify_certificate_verify(
+            &cert256,
+            0x080a,
+            &rsa_pss_sig(RSA_SIG384),
+            &RSA_TRANSCRIPT
+        )
+        .is_err());
+        // rsa_pss_rsae_* requires an rsaEncryption key.
+        assert!(verify_certificate_verify(
+            &cert256,
+            0x0804,
+            &rsa_pss_sig(RSA_SIG256),
+            &RSA_TRANSCRIPT
+        )
+        .is_err());
     }
 }

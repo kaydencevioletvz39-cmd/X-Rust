@@ -111,6 +111,13 @@ pub struct RoutingRule {
     pub inbound_tag: Vec<String>,
     #[serde(default)]
     pub outbound_tag: Option<String>,
+    /// Any other fields from the rule object (`source`, `protocol`, `user`,
+    /// `attrs`, `balancerTag`, ...). `type` is accepted and ignored; the rest
+    /// are rejected by the router at build time instead of being silently
+    /// dropped (a rule with only unsupported conditions would otherwise match
+    /// all traffic).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
