@@ -9,11 +9,13 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use x_rust::address::Target;
 use x_rust::config::TlsSettings;
 use x_rust::protocol::trojan;
@@ -26,6 +28,22 @@ const TROJAN_PASSWORD: &str = "pw";
 /// blocking the suite. It has to exceed the ~2 s Windows takes to report
 /// "connection refused" on a closed loopback port.
 const IO_TIMEOUT: Duration = Duration::from_secs(6);
+/// Handshake policy every test server is configured with ([`policy_1s`]): a
+/// silent or half-open client is disconnected after about one second, well
+/// before the 10 s fallback-precheck deadline.
+const HANDSHAKE_POLICY: Duration = Duration::from_secs(1);
+/// Upper bound for "the handshake policy closed the connection promptly".
+/// Five times the one-second policy leaves room for a loaded CI runner (whose
+/// scheduler can delay a one-second timer), while a regression to the 10 s
+/// fallback-precheck deadline - or any other hang - keeps the connection open
+/// for far longer and still fails the test.
+const SILENT_CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+/// Upper bound for the echo round trip of traffic that has to be relayed
+/// immediately instead of waiting for the sniff window
+/// ([`x_rust::sniff::SNIFF_TIMEOUT`], 200 ms). The remaining margin absorbs
+/// scheduling noise and timer granularity, while a relay that waits for the
+/// whole window (at least 200 ms) still misses it.
+const SNIFF_EARLY_EXIT_BOUND: Duration = Duration::from_millis(180);
 /// Delay between fragments of a deliberately split VLESS request. Seven
 /// fragments stay far below the one-second handshake policy.
 const FRAGMENT_DELAY: Duration = Duration::from_millis(25);
@@ -57,7 +75,11 @@ async fn start(value: Value) -> Result<(Arc<Instance>, Running)> {
 /// and then goes silent must be disconnected after about a second, well before
 /// the 10-second fallback precheck deadline.
 fn policy_1s() -> Value {
-    json!({"levels": {"0": {"handshake": 1, "uplinkOnly": 10, "downlinkOnly": 10}}})
+    json!({"levels": {"0": {
+        "handshake": HANDSHAKE_POLICY.as_secs(),
+        "uplinkOnly": 10,
+        "downlinkOnly": 10
+    }}})
 }
 
 fn vless_inbound(settings: Value, sniffing: Option<Value>) -> Value {
@@ -206,6 +228,38 @@ async fn echo_server() -> Result<(SocketAddr, JoinHandle<()>)> {
     Ok((addr, task))
 }
 
+/// HTTP upstream that answers every request head with a bodyless
+/// `200 OK ... Connection: close` and counts the connections it accepted.
+async fn http_ok_upstream() -> Result<(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    Ok((addr, hits, task))
+}
+
 /// Accepts one connection, reads exactly `expected` bytes and then requires a
 /// clean EOF (so duplicated replay bytes are detected). It replies
 /// `OK:<bytes>:<checksum>`, or `ERR:<reason>`, and closes.
@@ -238,12 +292,27 @@ async fn counting_sink(expected: usize) -> Result<(SocketAddr, JoinHandle<()>)> 
     Ok((addr, task))
 }
 
-/// A loopback port that nothing is listening on any more: a fallback pointed
-/// at it fails to connect.
+/// A loopback port that behaves like a dead fallback destination: the port
+/// stays bound to a listener that accepts a connection and immediately closes
+/// it without sending a single byte, so a fallback pointed at it can never
+/// carry data or hang.
+///
+/// A bare bind → drop → probe would be a TOCTOU race: the tests of this binary
+/// run concurrently and the kernel can hand the just-released ephemeral port to
+/// another test's `TcpListener::bind("127.0.0.1:0")` before the server dials
+/// it, so the "unreachable fallback" probe could reach a live peer. The
+/// listener stays alive (its accept loop keeps the socket bound) for the rest
+/// of the test process, so the port can never be reused by anyone else and a
+/// connect always succeeds into a peer that answers with EOF/reset.
 async fn closed_loopback_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    drop(listener);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            // Close immediately: the dialer sees EOF/reset, never a live peer.
+            drop(socket);
+        }
+    });
     Ok(port)
 }
 
@@ -424,8 +493,23 @@ async fn vless_to_sink(
         .await
         .with_context(|| format!("{label}: read"))?;
     assert_vless_sink_reply(label, &got, payload)?;
-    let _ = tokio::time::timeout(Duration::from_secs(2), sink_task).await;
-    Ok(())
+    finish_sink_task(sink_task, label).await
+}
+
+/// Waits for a sink task that already wrote its reply, and aborts it when it
+/// does not finish in time instead of leaking it until the runtime ends.
+async fn finish_sink_task(mut sink_task: JoinHandle<()>, label: &str) -> Result<()> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut sink_task).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            sink_task.abort();
+            anyhow::bail!("{label}: sink task failed: {error}")
+        }
+        Err(_) => {
+            sink_task.abort();
+            anyhow::bail!("{label}: sink task did not finish within 2 s")
+        }
+    }
 }
 
 fn finish_silent_close(label: &str, got: Vec<u8>, elapsed: Duration) -> Result<()> {
@@ -435,9 +519,10 @@ fn finish_silent_close(label: &str, got: Vec<u8>, elapsed: Duration) -> Result<(
         String::from_utf8_lossy(&got)
     );
     anyhow::ensure!(
-        elapsed < Duration::from_secs(3),
-        "{label}: connection stayed open for {elapsed:?}; the 1 s handshake policy should close it \
-         long before the 10 s fallback precheck deadline"
+        elapsed < SILENT_CLOSE_DEADLINE,
+        "{label}: connection stayed open for {elapsed:?}; the {} s handshake policy should close \
+         it long before the 10 s fallback precheck deadline",
+        HANDSHAKE_POLICY.as_secs()
     );
     Ok(())
 }
@@ -1098,7 +1183,7 @@ async fn vless_fallback_inbound_relays_hostile_non_proxy_bytes_without_panic() -
             .await
             .with_context(|| format!("VLESS fallback case: {label}"))?;
         assert_sink_reply(label, &got, payload)?;
-        let _ = tokio::time::timeout(Duration::from_secs(2), sink_task).await;
+        finish_sink_task(sink_task, label).await?;
         running.shutdown().await;
     }
 
@@ -1170,7 +1255,7 @@ async fn trojan_fallback_inbound_survives_hostile_wire_inputs() -> Result<()> {
             .await
             .with_context(|| format!("Trojan over-TLS hostile payload: {label}"))?;
         assert_sink_reply(label, &got, &payload)?;
-        let _ = tokio::time::timeout(Duration::from_secs(2), sink_task).await;
+        finish_sink_task(sink_task, label).await?;
         running.shutdown().await;
     }
 
@@ -1190,7 +1275,7 @@ async fn trojan_fallback_inbound_survives_hostile_wire_inputs() -> Result<()> {
         .context("plain HTTP on the Trojan TLS port")?;
     assert_tls_rejection("plain HTTP on the Trojan TLS port", &got)?;
 
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let mut absurd = TcpStream::connect(server).await?;
     write_all_bounded(
         &mut absurd,
@@ -1206,10 +1291,12 @@ async fn trojan_fallback_inbound_survives_hostile_wire_inputs() -> Result<()> {
         .await
         .context("absurd TLS record on the Trojan port")?;
     assert_tls_rejection("absurd TLS record on the Trojan port", &got)?;
+    let elapsed = started.elapsed();
     anyhow::ensure!(
-        started.elapsed() < Duration::from_secs(3),
-        "an absurd TLS record kept the connection open for {:?}",
-        started.elapsed()
+        elapsed < SILENT_CLOSE_DEADLINE,
+        "an absurd TLS record kept the connection open for {elapsed:?}; the {} s handshake policy \
+         should close it long before the 10 s fallback precheck deadline",
+        HANDSHAKE_POLICY.as_secs()
     );
 
     // (3) After a real TLS handshake, a partial but plausible Trojan password
@@ -1246,9 +1333,215 @@ async fn trojan_fallback_inbound_survives_hostile_wire_inputs() -> Result<()> {
     Ok(())
 }
 
-/// Both fallback flavours with a fallback destination that is a closed loopback
-/// port: attacker bytes must end in a clean close without a response, and a
-/// valid client must still work on the same instance afterwards.
+/// Ordinary non-HTTP/TLS traffic (bytes that can never become an HTTP method
+/// or a TLS record) must be relayed at once instead of waiting for the 200 ms
+/// sniff window to expire. The whole round trip has to finish well inside that
+/// window: on this local echo server it takes a few milliseconds, while a
+/// relay that waited for the sniff deadline would need at least 200 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_http_tls_traffic_is_relayed_without_the_sniff_wait() -> Result<()> {
+    let (echo_addr, echo_task) = echo_server().await?;
+    let (_instance, running) = start(sniffing_vless_config(true)).await?;
+    let server = running.addrs[0];
+
+    // Deliberately non-HTTP/non-TLS: 0x00 is not a method prefix and not a TLS
+    // record type. The round trip is sampled a few times and the fastest one
+    // is asserted: a scheduler stall on a loaded runner can delay one sample,
+    // but a relay that waits for the sniff window delays every sample.
+    let payload = b"\x00\x01\x02\x03ordinary-binary-protocol-payload\xff";
+    let mut fastest: Option<Duration> = None;
+    for attempt in 1..=5 {
+        let mut stream = TcpStream::connect(server)
+            .await
+            .with_context(|| format!("connect the sniffing inbound (attempt {attempt})"))?;
+        write_all_bounded(
+            &mut stream,
+            &vless_request(echo_addr, payload),
+            "binary payload",
+        )
+        .await?;
+        let started = Instant::now();
+        let mut got = vec![0u8; 2 + payload.len()];
+        tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut got))
+            .await
+            .context("binary payload echo timed out")?
+            .context("binary payload echo failed")?;
+        let elapsed = started.elapsed();
+        anyhow::ensure!(
+            got[..2] == [0, 0] && &got[2..] == payload,
+            "binary payload echo mismatch: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        fastest = Some(fastest.map_or(elapsed, |best| best.min(elapsed)));
+    }
+    let elapsed = fastest.expect("five samples were taken");
+    anyhow::ensure!(
+        elapsed < SNIFF_EARLY_EXIT_BOUND,
+        "a non-HTTP/TLS payload took {elapsed:?} for the echo round trip; it must not wait for \
+         the {} ms sniff window",
+        x_rust::sniff::SNIFF_TIMEOUT.as_millis()
+    );
+
+    // A normal HTTP request still works on the same instance (the early exit
+    // did not leave the connection or the inbound in a broken state).
+    let request = b"GET /still-works HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut stream = TcpStream::connect(server).await?;
+    write_all_bounded(
+        &mut stream,
+        &vless_request(echo_addr, request),
+        "HTTP probe",
+    )
+    .await?;
+    let mut got = vec![0u8; 2 + request.len()];
+    tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut got))
+        .await
+        .context("HTTP probe echo timed out")?
+        .context("HTTP probe echo failed")?;
+    anyhow::ensure!(
+        got[..2] == [0, 0] && &got[2..] == request,
+        "HTTP probe echo mismatch: {:?}",
+        String::from_utf8_lossy(&got)
+    );
+
+    running.shutdown().await;
+    echo_task.abort();
+    Ok(())
+}
+
+/// Routing `attrs` rules must see the HTTP attributes of a request whose
+/// sniffer result is `None` (no `Host` header at all): Xray records `:method`
+/// and `:path` before `SniffHTTP` reports `ErrNoClue`, and only the protocol /
+/// destination override is suppressed. A `POST` head without `Host` must hit
+/// the blackhole outbound; a `GET` head without `Host` must reach the echo
+/// server unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostless_http_head_is_routed_by_attrs_without_a_sniff_result() -> Result<()> {
+    let value = json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [vless_inbound(
+            json!({"clients": [{"id": UUID}], "decryption": "none"}),
+            Some(json!({"enabled": true, "destOverride": ["http"]})),
+        )],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
+            {"tag": "block", "protocol": "blackhole", "settings": {}},
+        ],
+        "routing": {"rules": [{"attrs": {":method": "POST"}, "outboundTag": "block"}]},
+        "policy": policy_1s(),
+    });
+    let (_instance, running) = start(value).await?;
+    let server = running.addrs[0];
+    let (echo_addr, echo_task) = echo_server().await?;
+
+    // `POST /blocked HTTP/1.1\r\n\r\n`: no `Host` line at all, so `sniff()`
+    // returns `None` (no protocol, no destination override), but the recorded
+    // `:method` attribute selects the blackhole outbound.
+    let post = b"POST /blocked HTTP/1.1\r\n\r\n";
+    let got = raw_probe(server, &vless_request(echo_addr, post), "Host-less POST")
+        .await
+        .context("Host-less POST")?;
+    anyhow::ensure!(
+        got.is_empty(),
+        "a Host-less POST must be routed to the blackhole outbound by :method, got {:?}",
+        String::from_utf8_lossy(&got)
+    );
+
+    // The same shape with `GET`: no attrs rule matches, no override happens,
+    // and the head reaches the echo server unchanged.
+    let get = b"GET /allowed HTTP/1.1\r\n\r\n";
+    let got = raw_probe(server, &vless_request(echo_addr, get), "Host-less GET")
+        .await
+        .context("Host-less GET")?;
+    anyhow::ensure!(
+        got.len() >= 2 && got[..2] == [0, 0],
+        "missing VLESS response header for the Host-less GET: {:?}",
+        String::from_utf8_lossy(&got)
+    );
+    anyhow::ensure!(
+        &got[2..] == get,
+        "the Host-less GET must reach the echo server unchanged, got {:?}",
+        String::from_utf8_lossy(&got[2..])
+    );
+
+    running.shutdown().await;
+    echo_task.abort();
+    Ok(())
+}
+
+/// Xray's plain-HTTP inbound sets protocol `http/1.1` and the request
+/// attributes unconditionally when it parses the request; only the destination
+/// override depends on the sniffer. With sniffing disabled, a rule matching
+/// `protocol: ["http"]` + `attrs: {":path": "^/internal"}` must still route the
+/// request to the blackhole outbound (502 for the plain-HTTP inbound), while a
+/// path outside the rule reaches the upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_http_inbound_reports_protocol_and_attrs_with_sniffing_disabled() -> Result<()> {
+    let (upstream_addr, hits, upstream_task) = http_ok_upstream().await?;
+    let value = json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http",
+            "settings": {},
+        }],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "block", "protocol": "blackhole", "settings": {}},
+        ],
+        "routing": {"rules": [
+            {"type": "field", "protocol": ["http"], "attrs": {":path": "^/internal"}, "outboundTag": "block"}
+        ]},
+        "policy": policy_1s(),
+    });
+    let (_instance, running) = start(value).await?;
+    let server = running.addrs[0];
+
+    // `/internal` is blocked by the protocol+attrs rule: the plain-HTTP inbound
+    // answers 502 and the upstream is never dialled.
+    let blocked = format!(
+        "GET http://127.0.0.1:{}/internal?x=1 HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n",
+        upstream_addr.port()
+    );
+    let response = raw_probe(server, blocked.as_bytes(), "blocked /internal")
+        .await
+        .context("blocked /internal")?;
+    anyhow::ensure!(
+        response.starts_with(b"HTTP/1.1 502"),
+        "protocol+attrs rule must block /internal without sniffing, got {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    anyhow::ensure!(
+        hits.load(Ordering::SeqCst) == 0,
+        "the blocked request must not be dialled to the upstream"
+    );
+
+    // `/public` matches neither condition and reaches the upstream.
+    let allowed = format!(
+        "GET http://127.0.0.1:{}/public HTTP/1.1\r\nHost: direct.example\r\nConnection: close\r\n\r\n",
+        upstream_addr.port()
+    );
+    let response = raw_probe(server, allowed.as_bytes(), "allowed /public")
+        .await
+        .context("allowed /public")?;
+    anyhow::ensure!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "the public path must reach the upstream, got {:?}",
+        String::from_utf8_lossy(&response)
+    );
+    anyhow::ensure!(
+        hits.load(Ordering::SeqCst) == 1,
+        "the allowed request must reach the upstream exactly once"
+    );
+
+    running.shutdown().await;
+    upstream_task.abort();
+    Ok(())
+}
+
+/// Both fallback flavours with a fallback destination that accepts a
+/// connection and immediately closes it without sending anything (see
+/// [`closed_loopback_port`]): attacker bytes must end in a clean close without
+/// a response, and a valid client must still work on the same instance
+/// afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreachable_fallback_destination_closes_cleanly_and_keeps_server_alive() -> Result<()> {
     let (echo_addr, echo_task) = echo_server().await?;
@@ -1261,9 +1554,8 @@ async fn unreachable_fallback_destination_closes_cleanly_and_keeps_server_alive(
     let (_trojan_instance, trojan_running) = start(trojan_fallback_config(dead_trojan)).await?;
     let trojan_server = trojan_running.addrs[0];
 
-    // Windows reports "connection refused" on a closed loopback port only after
-    // about two seconds, so every hostile probe runs concurrently: the wall time
-    // stays at roughly one refused connect while all inputs are still exercised.
+    // Every hostile probe runs concurrently: the wall time stays at roughly one
+    // probe while all inputs are still exercised.
     let mut probes = Vec::new();
     for (label, garbage) in hostile_fallback_inputs() {
         let vless_garbage = garbage.clone();

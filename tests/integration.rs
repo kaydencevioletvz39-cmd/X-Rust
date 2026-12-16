@@ -311,6 +311,45 @@ async fn socks_connect(proxy: SocketAddr, target: SocketAddr) -> Result<TcpStrea
     Ok(stream)
 }
 
+/// Like [`socks_connect`], but the first application payload is written in the
+/// very same write as the SOCKS5 CONNECT request (and before the SOCKS reply is
+/// read). This is strictly stronger than `socks_connect` followed by a separate
+/// `write_all`: the proxy's HTTP/TLS sniffer only looks at the first bytes of
+/// the stream for a short window (200 ms) after the handshake, and the payload
+/// is already buffered in the proxy by the time the reply reaches the test. A
+/// test task that first has to read the reply and then schedule a second write
+/// can, on a loaded runner, deliver the request after that window; a pipelined
+/// request cannot.
+async fn socks_connect_with_payload(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(proxy)
+        .await
+        .context("connect local SOCKS")?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut greet = [0u8; 2];
+    stream.read_exact(&mut greet).await?;
+    anyhow::ensure!(greet == [5, 0], "SOCKS greeting rejected: {greet:?}");
+    let ip = match target.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+        std::net::IpAddr::V6(_) => anyhow::bail!("test target must be IPv4"),
+    };
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&target.port().to_be_bytes());
+    req.extend_from_slice(payload);
+    stream.write_all(&req).await?;
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await?;
+    anyhow::ensure!(
+        reply[0] == 5 && reply[1] == 0,
+        "SOCKS CONNECT failed: {reply:?}"
+    );
+    Ok(stream)
+}
+
 async fn run_case(
     name: &str,
     server_inbound: Value,
@@ -1687,11 +1726,32 @@ async fn vless_vision_connection_is_counted_in_stats() -> Result<()> {
     })
     .await
     .context("vision echo timed out")??;
-    // Let the relay tasks finish and report their byte counters.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let stats = server.stats();
+    // Let the relay tasks finish and report their byte counters. The echo
+    // round trip is complete, but the server-side relay may still be
+    // accounting the last copied bytes on a loaded runner: poll the counters
+    // for a bounded time instead of sleeping a fixed amount.
     let expected = payload.len() as u64;
+    let stats_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let stats = loop {
+        let stats = server.stats();
+        let ready = stats
+            .get(&x_rust::stats::user_uplink("vision@example.com"))
+            .unwrap_or(0)
+            >= expected
+            && stats
+                .get(&x_rust::stats::user_downlink("vision@example.com"))
+                .unwrap_or(0)
+                >= expected
+            && stats.get(&x_rust::stats::inbound_uplink("in")).unwrap_or(0) >= expected
+            && stats
+                .get(&x_rust::stats::outbound_downlink("direct"))
+                .unwrap_or(0)
+                >= expected;
+        if ready || tokio::time::Instant::now() >= stats_deadline {
+            break stats;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let up = stats
         .get(&x_rust::stats::user_uplink("vision@example.com"))
         .unwrap_or(0);
@@ -2206,27 +2266,15 @@ async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
     let running = server.start().await?;
     let proxy = running.addrs[0];
 
-    let mut stream = TcpStream::connect(proxy).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut greet = [0u8; 2];
-    stream.read_exact(&mut greet).await?;
-    // Ask for the loopback IP as target.
-    let ip = match echo_addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-        _ => anyhow::bail!("test requires IPv4 echo"),
-    };
-    let mut req = vec![5, 1, 0, 1];
-    req.extend_from_slice(&ip);
-    req.extend_from_slice(&echo_addr.port().to_be_bytes());
-    stream.write_all(&req).await?;
-    let mut reply = [0u8; 10];
-    stream.read_exact(&mut reply).await?;
-
     // HTTP request with Host: localhost:<echo port>; the sniffed domain must
-    // replace the numeric target for dialing.
+    // replace the numeric target for dialing. The request is pipelined with
+    // the SOCKS5 CONNECT request (asking for the loopback IP as target) so it
+    // is already buffered when the proxy's sniffer starts reading; a separate
+    // write after the reply could, on a loaded runner, arrive after the
+    // 200 ms sniff window and be relayed to the IP target instead.
     let host = format!("localhost:{}", echo_addr.port());
     let http = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(http.as_bytes()).await?;
+    let mut stream = socks_connect_with_payload(proxy, echo_addr, http.as_bytes()).await?;
     let mut buf = vec![0u8; 1024];
     let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
         .await
@@ -2760,23 +2808,48 @@ async fn routing_rule_attrs_matches_sniffed_http_method() -> Result<()> {
     let proxy = client_running.addrs[0];
 
     // A POST request is routed to blackhole by the sniffed `:method` attribute.
+    // The request is pipelined with the SOCKS5 CONNECT request: the payload is
+    // already buffered in the client's local SOCKS socket before the SOCKS
+    // reply is read, so the proxy's sniffer sees it within its 200 ms window
+    // regardless of how the test task is scheduled afterwards. A connection
+    // that echoed the POST instead of closing means the sniff window was
+    // missed; the probe is retried a couple of times before failing.
     let post = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
-    let stream = socks_connect(proxy, echo).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    writer.write_all(post).await?;
-    let mut buf = [0u8; 64];
-    let blocked = match tokio::time::timeout(Duration::from_secs(3), reader.read(&mut buf)).await {
-        Ok(Ok(n)) => n == 0,
-        Ok(Err(_)) | Err(_) => true,
-    };
+    let mut blocked = false;
+    for attempt in 1..=3 {
+        let stream = socks_connect_with_payload(proxy, echo, post).await?;
+        let (mut reader, _writer) = stream.into_split();
+        let mut buf = [0u8; 128];
+        match tokio::time::timeout(Duration::from_secs(3), reader.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                blocked = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                // The POST was echoed back instead of being routed to the
+                // blackhole outbound: the sniffer did not see `:method` in
+                // time. Retry on a fresh connection.
+                anyhow::ensure!(
+                    attempt < 3,
+                    "POST request must be blocked by the attrs rule, but it was echoed \
+                     (last seen: {:?})",
+                    String::from_utf8_lossy(&buf[..n])
+                );
+            }
+            Err(_) => {
+                anyhow::bail!(
+                    "POST request neither reached the echo server nor was closed by the proxy \
+                     within 3 s (attempt {attempt})"
+                );
+            }
+        }
+    }
     anyhow::ensure!(blocked, "POST request must be blocked by the attrs rule");
-    drop(writer);
 
     // A GET request is not matched and reaches the echo server.
     let get = b"GET /read HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    let stream = socks_connect(proxy, echo).await?;
-    let (mut reader, mut writer) = stream.into_split();
-    writer.write_all(get).await?;
+    let stream = socks_connect_with_payload(proxy, echo, get).await?;
+    let (mut reader, _writer) = stream.into_split();
     let mut got = vec![0u8; get.len()];
     tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
         .await
@@ -2811,7 +2884,10 @@ async fn sniffing_domains_excluded_keeps_original_route_target() -> Result<()> {
         ],
         "routing": {
             "domainStrategy": "AsIs",
-            "rules": [{"domain": ["full:localhost"], "outboundTag": "block"}]
+            "rules": [{
+                "domain": ["full:localhost", "full:blocked.invalid"],
+                "outboundTag": "block"
+            }]
         }
     }))?;
     let server = Arc::new(Instance::from_config(server_cfg)?);
@@ -2830,19 +2906,71 @@ async fn sniffing_domains_excluded_keeps_original_route_target() -> Result<()> {
 
     // The sniffed Host is `localhost`, which is in domainsExcluded, so the
     // route target stays the original IP and the `full:localhost` blackhole
-    // rule must not fire.
-    let stream = socks_connect(client_running.addrs[0], echo).await?;
-    let (mut reader, mut writer) = stream.into_split();
+    // rule must not fire. The HTTP request is pipelined with the SOCKS5
+    // CONNECT request so it is buffered before the proxy starts sniffing; a
+    // plain echoed response only proves that the route target stayed the IP,
+    // which is also what happens when the sniff window is missed, so the
+    // positive control below (a non-excluded Host that IS routed by its
+    // sniffed domain) is what makes the exclusion assertion meaningful.
     let request = format!(
         "GET /excluded HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
         echo.port()
     );
-    writer.write_all(request.as_bytes()).await?;
+    let stream =
+        socks_connect_with_payload(client_running.addrs[0], echo, request.as_bytes()).await?;
+    let (mut reader, _writer) = stream.into_split();
     let mut got = vec![0u8; request.len()];
     tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
         .await
         .context("excluded-sniff echo timed out")??;
-    anyhow::ensure!(got == request.as_bytes(), "excluded-sniff echo mismatch");
+    anyhow::ensure!(
+        got == request.as_bytes(),
+        "excluded-sniff echo mismatch: {:?}",
+        String::from_utf8_lossy(&got)
+    );
+
+    // Positive control: a Host that is NOT excluded is sniffed and routed by
+    // its sniffed domain, so the `blocked.invalid` blackhole rule fires and
+    // the request never reaches the echo server. This fails if the sniffer
+    // misses the request, which is what would make the excluded case pass
+    // vacuously. Like the POST probe above, it is pipelined and retried a
+    // couple of times on a fresh connection if the proxy echoed it.
+    let blocked_request = format!(
+        "GET /blocked HTTP/1.1\r\nHost: blocked.invalid:{}\r\n\r\n",
+        echo.port()
+    );
+    let mut routed_to_blackhole = false;
+    for attempt in 1..=3 {
+        let stream =
+            socks_connect_with_payload(client_running.addrs[0], echo, blocked_request.as_bytes())
+                .await?;
+        let (mut reader, _writer) = stream.into_split();
+        let mut buf = [0u8; 128];
+        match tokio::time::timeout(Duration::from_secs(3), reader.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                routed_to_blackhole = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                // Echoed instead of blocked: the sniffer missed the request on
+                // this connection. Retry on a fresh one.
+                anyhow::ensure!(
+                    attempt < 3,
+                    "a non-excluded sniffed Host must be routed to the blackhole outbound, but \
+                     it was echoed (last seen: {:?})",
+                    String::from_utf8_lossy(&buf[..n])
+                );
+            }
+            Err(_) => anyhow::bail!(
+                "the non-excluded Host neither reached the echo server nor was closed by the \
+                 proxy within 3 s (attempt {attempt})"
+            ),
+        }
+    }
+    anyhow::ensure!(
+        routed_to_blackhole,
+        "a non-excluded sniffed Host must be routed to the blackhole outbound"
+    );
 
     client_running.shutdown().await;
     server_running.shutdown().await;

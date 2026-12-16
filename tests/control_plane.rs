@@ -418,16 +418,19 @@ fn api_configuration_is_validated() -> Result<()> {
     }));
     assert!(err.contains("not dokodemo-door"), "{err}");
 
-    // Unknown services are rejected at check time.
-    let err = config_error(json!({
+    // Xray parity: service names are matched case-insensitively and known
+    // names this build does not implement (Routing/Reflection/Observatory)
+    // are accepted; unknown names are ignored instead of rejected.
+    let cfg: x_rust::Config = serde_json::from_value(json!({
         "log": {"loglevel": "warning"},
-        "api": {"tag": "api", "services": ["RoutingService"]},
+        "api": {"tag": "api", "services": ["RoutingService", "statsService", "NotAService"]},
         "inbounds": [
             {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {}}
         ],
         "outbounds": [{"tag": "direct", "protocol": "freedom"}]
-    }));
-    assert!(err.contains("RoutingService"), "{err}");
+    }))
+    .expect("config JSON");
+    Instance::from_config(cfg).expect("RoutingService/statsService/unknown API services must load");
 
     // api without an inbound carrying api.tag and without api.port is an error.
     let err = config_error(json!({
