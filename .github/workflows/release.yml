@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/x-rust dist/x-rust-linux-x86_64
+          tar -C dist -czf x-rust-linux-x86_64.tar.gz x-rust-linux-x86_64
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: x-rust-linux-x86_64.tar.gz
+          generate_release_notes: true
