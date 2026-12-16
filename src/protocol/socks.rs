@@ -1,4 +1,4 @@
-use crate::address::{read_target_socks, write_target_socks, Address, Target};
+use crate::address::{encode_target_socks, read_target_socks, write_target_socks, Address, Target};
 use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
 use anyhow::{bail, Context, Result};
@@ -150,11 +150,8 @@ impl Socks5Inbound {
     }
 }
 
-pub async fn connect(
-    mut stream: BoxStream,
-    target: &Target,
-    credentials: Option<(String, String)>,
-) -> Result<BoxStream> {
+/// SOCKS5 method negotiation and optional username/password authentication.
+async fn negotiate(stream: &mut BoxStream, credentials: Option<(String, String)>) -> Result<()> {
     match &credentials {
         Some(_) => stream.write_all(&[5, 1, 2]).await?,
         None => stream.write_all(&[5, 1, 0]).await?,
@@ -184,6 +181,15 @@ pub async fn connect(
     } else if method != 0 {
         bail!("SOCKS5 server selected unsupported method {method}");
     }
+    Ok(())
+}
+
+pub async fn connect(
+    mut stream: BoxStream,
+    target: &Target,
+    credentials: Option<(String, String)>,
+) -> Result<BoxStream> {
+    negotiate(&mut stream, credentials).await?;
     let mut req = vec![5, 1, 0];
     // Reuse the encoder through a small in-memory buffer.
     let mut addr = Vec::new();
@@ -201,4 +207,29 @@ pub async fn connect(
     }
     let _bound = read_target_socks(&mut stream).await?;
     Ok(stream)
+}
+
+/// Opens a SOCKS5 UDP association (`UDP ASSOCIATE`). Returns the TCP control
+/// connection (which must stay open for the association to live) and the
+/// relay endpoint the server reported.
+pub async fn connect_udp(
+    mut stream: BoxStream,
+    hint: &Target,
+    credentials: Option<(String, String)>,
+) -> Result<(BoxStream, Target)> {
+    negotiate(&mut stream, credentials).await?;
+    let mut req = vec![5, 3, 0];
+    req.extend_from_slice(&encode_target_socks(hint)?);
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+    let mut head = [0u8; 3];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 5 {
+        bail!("bad SOCKS5 reply version");
+    }
+    if head[1] != 0 {
+        bail!("SOCKS5 UDP ASSOCIATE failed with reply code {}", head[1]);
+    }
+    let relay = read_target_socks(&mut stream).await?;
+    Ok((stream, relay))
 }

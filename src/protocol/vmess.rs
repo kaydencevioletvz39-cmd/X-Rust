@@ -35,7 +35,12 @@ const OPTIONS_DEFAULT: u8 =
     OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTH_LENGTH;
 const SEC_AES128_GCM: u8 = 3;
 const SEC_CHACHA20_POLY1305: u8 = 4;
+/// Legacy Xray/VMess "none" body security (security type 5). Xray 1.8.x still
+/// accepts it; Xray 26 removed it.
+const SEC_NONE: u8 = 5;
 const CMD_TCP: u8 = 1;
+const CMD_UDP: u8 = 2;
+const CMD_MUX: u8 = 3;
 const MAX_PAYLOAD: usize = 8192 - 16 - 18 - 64;
 const UUID_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 
@@ -303,13 +308,16 @@ impl NonceCounter {
 }
 
 struct VmBodyCodec {
-    body: VmCipher,
-    body_nonce: NonceCounter,
+    security: u8,
+    body: Option<VmCipher>,
+    body_nonce: Option<NonceCounter>,
     length: Option<(VmCipher, NonceCounter)>,
     mask: Shake128Reader,
     masking: bool,
     padding: bool,
     auth_len: bool,
+    /// True for the VMess UDP command: padding applies per datagram.
+    datagram: bool,
 }
 
 impl VmBodyCodec {
@@ -323,9 +331,26 @@ impl VmBodyCodec {
     ) -> Result<Self> {
         let masking = options & OPT_CHUNK_MASKING != 0;
         let padding = options & OPT_GLOBAL_PADDING != 0;
-        let auth_len = options & OPT_AUTH_LENGTH != 0;
+        let mut auth_len = options & OPT_AUTH_LENGTH != 0;
         if padding && !masking {
             bail!("VMess global padding requires chunk masking");
+        }
+        let mut shake = Shake128::default();
+        shake.update(body_iv);
+        if security == SEC_NONE {
+            // No encryption and no authenticated length for security "none".
+            auth_len = false;
+            return Ok(Self {
+                security,
+                body: None,
+                body_nonce: None,
+                length: None,
+                mask: shake.finalize_xof(),
+                masking,
+                padding,
+                auth_len,
+                datagram: false,
+            });
         }
         let length = if auth_len {
             let key = kdf16(request_key, &[b"auth_len"]);
@@ -336,16 +361,16 @@ impl VmBodyCodec {
         } else {
             None
         };
-        let mut shake = Shake128::default();
-        shake.update(body_iv);
         Ok(Self {
-            body: VmCipher::new(security, body_key)?,
-            body_nonce: NonceCounter::new(body_iv),
+            security,
+            body: Some(VmCipher::new(security, body_key)?),
+            body_nonce: Some(NonceCounter::new(body_iv)),
             length,
             mask: shake.finalize_xof(),
             masking,
             padding,
             auth_len,
+            datagram: false,
         })
     }
 
@@ -372,6 +397,23 @@ impl VmBodyCodec {
     }
 
     fn decode_header(&mut self, header: &[u8]) -> Result<(usize, usize)> {
+        if self.security == SEC_NONE {
+            let padding = if self.padding && self.datagram {
+                self.next_padding()
+            } else {
+                0
+            };
+            let raw = u16::from_be_bytes([header[0], header[1]]) as usize;
+            let total = if self.masking {
+                raw ^ self.next_mask() as usize
+            } else {
+                raw
+            };
+            if total < padding || total > 65535 {
+                bail!("invalid VMess record length {total} (padding {padding})");
+            }
+            return Ok((total, padding));
+        }
         let padding = self.next_padding();
         let total = if self.auth_len {
             let (cipher, nonce) = self.length.as_mut().unwrap();
@@ -396,17 +438,48 @@ impl VmBodyCodec {
     }
 
     fn open_body(&mut self, body: &[u8], padding: usize) -> Result<Vec<u8>> {
+        if self.security == SEC_NONE {
+            let encrypted_len = body.len() - padding;
+            return Ok(body[..encrypted_len].to_vec());
+        }
         let encrypted_len = body.len() - padding;
         if encrypted_len < 16 {
             bail!("VMess record shorter than AEAD tag");
         }
-        let nonce = self.body_nonce.next()?;
-        self.body.open(&nonce, &body[..encrypted_len])
+        let nonce = self.body_nonce.as_mut().unwrap().next()?;
+        self.body
+            .as_ref()
+            .unwrap()
+            .open(&nonce, &body[..encrypted_len])
     }
 
     fn encode_record(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         if payload.len() > MAX_PAYLOAD {
             bail!("VMess payload chunk too large");
+        }
+        if self.security == SEC_NONE {
+            let padding = if self.padding && self.datagram {
+                self.next_padding()
+            } else {
+                0
+            };
+            let total = payload.len() + padding;
+            if total > 65535 {
+                bail!("VMess record overflows 16-bit length");
+            }
+            let mut out = Vec::with_capacity(2 + total);
+            let mut field = total as u16;
+            if self.masking {
+                field ^= self.next_mask();
+            }
+            out.extend_from_slice(&field.to_be_bytes());
+            out.extend_from_slice(payload);
+            if padding > 0 {
+                let start = out.len();
+                out.resize(start + padding, 0);
+                rand::rngs::OsRng.fill_bytes(&mut out[start..]);
+            }
+            return Ok(out);
         }
         let padding = self.next_padding();
         let total = payload.len() + 16 + padding;
@@ -428,8 +501,8 @@ impl VmBodyCodec {
             }
             out.extend_from_slice(&field.to_be_bytes());
         }
-        let n = self.body_nonce.next()?;
-        out.extend_from_slice(&self.body.seal(&n, payload)?);
+        let n = self.body_nonce.as_mut().unwrap().next()?;
+        out.extend_from_slice(&self.body.as_ref().unwrap().seal(&n, payload)?);
         let start = out.len();
         out.resize(start + padding, 0);
         rand::rngs::OsRng.fill_bytes(&mut out[start..]);
@@ -441,6 +514,9 @@ struct VmessStream {
     inner: BoxStream,
     read_codec: Option<VmBodyCodec>,
     write_codec: Option<VmBodyCodec>,
+    /// When true each AEAD record is one datagram (VMess UDP / command 2):
+    /// reads return at most one record and writes produce exactly one record.
+    datagram: bool,
     raw: Vec<u8>,
     raw_pos: usize,
     read_pending: Option<(usize, usize)>,
@@ -454,11 +530,19 @@ struct VmessStream {
 }
 
 impl VmessStream {
-    fn new(inner: BoxStream, read_codec: VmBodyCodec, write_codec: VmBodyCodec) -> Self {
+    fn new(
+        inner: BoxStream,
+        mut read_codec: VmBodyCodec,
+        mut write_codec: VmBodyCodec,
+        datagram: bool,
+    ) -> Self {
+        read_codec.datagram = datagram;
+        write_codec.datagram = datagram;
         Self {
             inner,
             read_codec: Some(read_codec),
             write_codec: Some(write_codec),
+            datagram,
             raw: Vec::new(),
             raw_pos: 0,
             read_pending: None,
@@ -530,6 +614,9 @@ impl VmessStream {
                 return Ok(progressed);
             }
             self.plain.extend_from_slice(&payload);
+            if self.datagram {
+                return Ok(progressed);
+            }
         }
     }
 
@@ -573,6 +660,17 @@ impl VmessStream {
             .write_codec
             .as_mut()
             .context("VMess write side closed")?;
+        if self.datagram {
+            if data.len() > MAX_PAYLOAD {
+                bail!(
+                    "VMess UDP datagram of {} bytes exceeds the {MAX_PAYLOAD}-byte record limit",
+                    data.len()
+                );
+            }
+            let rec = codec.encode_record(data)?;
+            self.pending.extend_from_slice(&rec);
+            return Ok(());
+        }
         let mut offset = 0;
         loop {
             let n = std::cmp::min(MAX_PAYLOAD, data.len() - offset);
@@ -704,6 +802,7 @@ struct ParsedRequest {
     options: u8,
     security: u8,
     target: Target,
+    udp: bool,
 }
 
 fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
@@ -745,7 +844,7 @@ fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
 }
 
 fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
-    if plain.len() < 38 + 7 + 4 {
+    if plain.len() < 38 + 4 {
         bail!("VMess request header too short");
     }
     if plain[0] != VERSION {
@@ -763,22 +862,27 @@ fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
         bail!("VMess reserved byte is non-zero");
     }
     let command = plain[37];
-    if command != CMD_TCP {
-        bail!("unsupported VMess command {command} (only TCP is implemented)");
-    }
     let body_end = plain.len() - 4;
     let expected = u32::from_be_bytes(plain[body_end..].try_into().unwrap());
     if fnv1a(&plain[..body_end]) != expected {
         bail!("VMess request header FNV1a checksum mismatch");
     }
-    let (target, consumed) = decode_target_slice(&plain[38..body_end])?;
+    let (target, consumed) = match command {
+        CMD_TCP | CMD_UDP => decode_target_slice(&plain[38..body_end])?,
+        CMD_MUX => (
+            // Xray's mux command carries no address: the target is implied.
+            Target::new(Address::Domain("v1.mux.cool".to_owned()), 0),
+            0,
+        ),
+        other => bail!("unsupported VMess command {other} (supported: TCP, UDP, Mux)"),
+    };
     if consumed + padding_len != body_end - 38 {
         bail!("VMess request padding mismatch");
     }
     if options & OPT_GLOBAL_PADDING != 0 && options & OPT_CHUNK_MASKING == 0 {
         bail!("VMess global padding without chunk masking");
     }
-    if security != SEC_AES128_GCM && security != SEC_CHACHA20_POLY1305 {
+    if security != SEC_AES128_GCM && security != SEC_CHACHA20_POLY1305 && security != SEC_NONE {
         bail!("unsupported VMess security type {security}");
     }
     Ok(ParsedRequest {
@@ -788,6 +892,7 @@ fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
         options,
         security,
         target,
+        udp: command == CMD_UDP,
     })
 }
 
@@ -980,30 +1085,75 @@ async fn write_response_header<W: AsyncWrite + Unpin>(
 }
 
 struct VmessUser {
+    id: [u8; 16],
     command_key: [u8; 16],
+    email: String,
 }
 
 pub struct VmessInbound {
-    users: Vec<VmessUser>,
+    users: std::sync::RwLock<Vec<VmessUser>>,
     replay: Mutex<HashMap<[u8; 16], Instant>>,
 }
 
 impl VmessInbound {
     pub fn new(ids: impl IntoIterator<Item = [u8; 16]>) -> Self {
+        let ids: Vec<[u8; 16]> = ids.into_iter().collect();
         Self {
-            users: ids
-                .into_iter()
-                .map(|id| VmessUser {
-                    command_key: command_key(&id),
-                })
-                .collect(),
+            users: std::sync::RwLock::new(
+                ids.iter()
+                    .map(|id| VmessUser {
+                        id: *id,
+                        command_key: command_key(id),
+                        email: String::new(),
+                    })
+                    .collect(),
+            ),
             replay: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Adds a dynamic user (P4 `HandlerService.AddUser`). `user.secret` is the
+    /// VMess UUID. Legacy (alterId) reception uses the same user table.
+    pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
+        if user.flow.as_deref().is_some_and(|f| !f.is_empty()) {
+            bail!("VMess does not support flow");
+        }
+        let id = crate::protocol::vless::parse_uuid(&user.secret)?;
+        let mut users = self.users.write().unwrap();
+        if users.iter().any(|u| u.id == id) {
+            bail!("VMess user already exists");
+        }
+        users.push(VmessUser {
+            id,
+            command_key: command_key(&id),
+            email: user.email.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_user(&self, _tag: &str, email: &str) -> Result<()> {
+        let mut users = self.users.write().unwrap();
+        let before = users.len();
+        users.retain(|u| u.email != email);
+        if users.len() == before {
+            bail!("VMess user \"{email}\" not found");
+        }
+        Ok(())
+    }
+
+    pub fn user_emails(&self, _tag: &str) -> Vec<String> {
+        self.users
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| u.email.clone())
+            .collect()
+    }
+
     fn match_user(&self, auth: &[u8; 16]) -> Option<[u8; 16]> {
         let now = now_secs();
-        for user in &self.users {
+        for user in self.users.read().unwrap().iter() {
             if let Some(t) = open_auth_id(&user.command_key, auth) {
                 let skew = if t > now { t - now } else { now - t };
                 if skew <= 120 {
@@ -1031,9 +1181,28 @@ impl VmessInbound {
             .read_exact(&mut auth)
             .await
             .context("read VMess auth id")?;
-        let command_key = self
-            .match_user(&auth)
-            .context("unknown VMess user or invalid timestamp")?;
+        let Some(command_key) = self.match_user(&auth) else {
+            // Not a VMessAEAD auth id: try the legacy (alterId) request format.
+            let legacy: Vec<crate::protocol::legacy_vmess::LegacyUser> = self
+                .users
+                .read()
+                .unwrap()
+                .iter()
+                .map(|u| crate::protocol::legacy_vmess::LegacyUser::new(u.id))
+                .collect();
+            if let Some(accepted) = crate::protocol::legacy_vmess::accept_legacy(
+                &mut stream,
+                &legacy,
+                &auth,
+                now_secs(),
+            )
+            .await
+            .context("legacy VMess request")?
+            {
+                return Ok(accepted);
+            }
+            bail!("unknown VMess user or invalid timestamp");
+        };
         if !self.check_replay(&auth) {
             bail!("replayed VMess request");
         }
@@ -1059,6 +1228,7 @@ impl VmessInbound {
             response_marker: req.response_marker,
             options: req.options,
             security: req.security,
+            udp: req.udp,
         };
         Ok(Accepted {
             target: req.target,
@@ -1077,9 +1247,16 @@ pub struct VmessServerSession {
     response_marker: u8,
     options: u8,
     security: u8,
+    udp: bool,
 }
 
 impl VmessServerSession {
+    /// True when the request used the VMess UDP command, so the session
+    /// stream is datagram-oriented rather than a byte stream.
+    pub fn is_udp(&self) -> bool {
+        self.udp
+    }
+
     /// Sends the encrypted response header and returns a stream that encrypts
     /// responses and decrypts requests.
     pub async fn complete(self, mut stream: BoxStream) -> Result<BoxStream> {
@@ -1106,7 +1283,12 @@ impl VmessServerSession {
             &self.request_iv,
             self.options,
         )?;
-        Ok(Box::new(VmessStream::new(stream, read_codec, write_codec)))
+        Ok(Box::new(VmessStream::new(
+            stream,
+            read_codec,
+            write_codec,
+            self.udp,
+        )))
     }
 }
 
@@ -1115,17 +1297,49 @@ fn security_from_name(name: &str) -> Result<u8> {
         "" | "auto" => Ok(SEC_AES128_GCM),
         "aes-128-gcm" => Ok(SEC_AES128_GCM),
         "chacha20-poly1305" => Ok(SEC_CHACHA20_POLY1305),
+        "none" => Ok(SEC_NONE),
         other => bail!(
-            "unsupported VMess security: {other} (supported: auto, aes-128-gcm, chacha20-poly1305)"
+            "unsupported VMess security: {other} (supported: auto, aes-128-gcm, chacha20-poly1305, none)"
         ),
     }
 }
 
 pub async fn connect(
-    mut stream: BoxStream,
+    stream: BoxStream,
     id: &[u8; 16],
     security_name: &str,
     target: &Target,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_TCP, Some(target)).await
+}
+
+/// Opens a VMess UDP stream (`command = 2`). Each write becomes one AEAD
+/// record and each read returns one datagram.
+pub async fn connect_udp(
+    stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+    target: &Target,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_UDP, Some(target)).await
+}
+
+/// Opens a VMess mux session (`command = 3`). The header carries no target
+/// address; Xray implies `v1.mux.cool`.
+pub async fn connect_mux(
+    stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_MUX, None).await
+}
+
+async fn connect_with(
+    mut stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+    command: u8,
+    target: Option<&Target>,
 ) -> Result<BoxStream> {
     let security = security_from_name(security_name)?;
     let command_key = command_key(id);
@@ -1147,8 +1361,10 @@ pub async fn connect(
     plain.push(OPTIONS_DEFAULT);
     plain.push(((padding_len as u8) << 4) | security);
     plain.push(0);
-    plain.push(CMD_TCP);
-    write_target_vmess(&mut plain, target).await?;
+    plain.push(command);
+    if let Some(target) = target {
+        write_target_vmess(&mut plain, target).await?;
+    }
     let pad_start = plain.len();
     plain.resize(pad_start + padding_len, 0);
     rng.fill_bytes(&mut plain[pad_start..]);
@@ -1197,6 +1413,7 @@ pub async fn connect(
         stripped,
         read_codec,
         write_codec,
+        command == CMD_UDP,
     )))
 }
 
@@ -1271,5 +1488,38 @@ mod tests {
                 assert_eq!(payload, unhex(chunk["payload"].as_str().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn none_security_masks_length_without_encryption() {
+        let key = [0u8; 16];
+        let iv = [0u8; 16];
+        let options = OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTH_LENGTH;
+        let mut encoder = VmBodyCodec::new(SEC_NONE, &key, &iv, &key, &iv, options).unwrap();
+        encoder.datagram = true;
+        let wire = encoder.encode_record(b"hello").unwrap();
+
+        // Padding is drawn from the SHAKE128(iv) mask stream before the
+        // masked length field.
+        let mut shake = Shake128::default();
+        shake.update(&iv);
+        let mut mask = shake.finalize_xof();
+        let mut b = [0u8; 2];
+        mask.read(&mut b);
+        let padding = (u16::from_be_bytes(b) % 64) as usize;
+        mask.read(&mut b);
+        let masked = u16::from_be_bytes(b);
+        let total = (u16::from_be_bytes([wire[0], wire[1]]) ^ masked) as usize;
+        assert_eq!(total, 5 + padding);
+        assert_eq!(&wire[2..7], b"hello");
+        assert_eq!(wire.len(), 2 + total);
+
+        let mut decoder = VmBodyCodec::new(SEC_NONE, &key, &iv, &key, &iv, options).unwrap();
+        decoder.datagram = true;
+        let (decoded_total, decoded_padding) = decoder.decode_header(&wire[..2]).unwrap();
+        assert_eq!(decoded_total, total);
+        assert_eq!(decoded_padding, padding);
+        let plain = decoder.open_body(&wire[2..], decoded_padding).unwrap();
+        assert_eq!(plain, b"hello");
     }
 }

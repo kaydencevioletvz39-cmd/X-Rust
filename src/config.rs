@@ -82,13 +82,20 @@ pub struct OutboundConfig {
     pub mux: Option<MuxConfig>,
 }
 
+/// Xray `MuxConfig` (`outbounds[].mux`). `concurrency < 0` disables mux,
+/// `xudpConcurrency < 0` sends UDP outside mux, and `xudpProxyUDP443`
+/// controls what happens to UDP/443 (`reject` by default).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MuxConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    pub concurrency: Option<u16>,
+    pub concurrency: i32,
+    #[serde(default)]
+    pub xudp_concurrency: i32,
+    #[serde(default, rename = "xudpProxyUDP443")]
+    pub xudp_proxy_udp443: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

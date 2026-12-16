@@ -797,5 +797,404 @@ def main():
     return p2_main()
 
 
+# --- P3 ---
+#
+# Protocol-layer scenarios: Mux.Cool/XUDP, VMess UDP, Shadowsocks 2022 relay
+# server, SIP003 (local only, not run here) and VLESS Encryption.
+
+import re
+
+
+def _xray_version_p3():
+    """Returns the Xray version tuple (major, minor) or None."""
+    try:
+        out = subprocess.check_output([str(XRAY), "version"], text=True, timeout=10, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    m = re.search(r"Xray\s+(\d+)\.(\d+)", out)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _xray_tls_pin_p3():
+    """Xray 26+ removed allowInsecure in favour of certificate pinning."""
+    v = _xray_version_p3()
+    return v is None or v[0] >= 26
+
+
+def run_pair_p3(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
+    configs = {server_kind: td / f"{server_kind}.json", client_kind: td / f"{client_kind}.json"}
+    if server_kind == "xray-server":
+        server_cfg["outbounds"][0]["settings"] = {"finalRules": [{"action": "allow"}]}
+    if client_kind == "xray-client":
+        stream = client_cfg.get("outbounds", [{}])[0].get("streamSettings", {})
+        if stream.get("security") == "tls":
+            tls = stream.setdefault("tlsSettings", {})
+            if _xray_tls_pin_p3():
+                tls.pop("allowInsecure", None)
+                tls["pinnedPeerCertSha256"] = CERT_SHA256
+            else:
+                tls["allowInsecure"] = True
+    procs = []
+    logs = []
+    try:
+        for kind, cfg in ((server_kind, server_cfg), (client_kind, client_cfg)):
+            path = configs[kind]
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            exe = XRAY if kind.startswith("xray") else XRUST
+            log = open(td / f"{kind}.log", "wb")
+            logs.append(log)
+            env = os.environ.copy()
+            if kind.startswith("xray"):
+                env["XRAY_CONE_DISABLED"] = "true"
+            procs.append(subprocess.Popen([str(exe), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env))
+        echo = Echo()
+        if not wait_port(client_port):
+            raise AssertionError("client SOCKS port did not open")
+        time.sleep(0.2)
+        if udp:
+            probe_udp(client_port, echo.udp_addr)
+        else:
+            probe(client_port, echo.addr)
+    except Exception as e:
+        for log in logs:
+            log.flush()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+        detail = ""
+        for kind in (server_kind, client_kind):
+            p = td / f"{kind}.log"
+            if p.exists():
+                detail += f"\n--- {kind} log ---\n" + p.read_text(errors="replace")[-3000:]
+        raise AssertionError(f"{name}: {e}{detail}")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+
+
+def case_p3(name, protocol, server_settings, client_settings, transport, mux=None, udp=None):
+    """Like case(), but both the x-rust and Xray clients can enable mux and
+    the Xray TLS trust settings follow the binary's version."""
+    if udp is None:
+        udp = "-udp" in name
+    srv_stream, cli_stream = stream_for(transport)
+    print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        }
+        outbound = {"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}
+        if mux:
+            outbound["mux"] = mux
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+            "outbounds": [outbound],
+        }
+        run_pair_p3(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, udp)
+    print("OK")
+    print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }
+        outbound = {"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}
+        if mux:
+            outbound["mux"] = mux
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}],
+            "outbounds": [outbound],
+        }
+        run_pair_p3(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, udp)
+    print("OK")
+
+
+def relay_case_p3(name, method, key_len, relay_is_xrust, udp=False):
+    """Shadowsocks 2022 relay server: Xray client -> relay -> final hop."""
+    relay_psk = base64.b64encode(os.urandom(key_len)).decode()
+    user_psk = base64.b64encode(os.urandom(key_len)).decode()
+    relay_port, final_port, cli_port = free_port(), free_port(), free_port()
+    relay_settings = {
+        "method": method, "password": relay_psk, "network": "tcp,udp",
+        "clients": [{"password": user_psk, "address": "127.0.0.1", "port": final_port, "email": "relay@example.com"}],
+    }
+    final_settings = {"method": method, "password": user_psk, "network": "tcp,udp"}
+    client_settings = {"servers": [{"address": "127.0.0.1", "port": relay_port, "method": method, "password": f"{relay_psk}:{user_psk}"}]}
+    label = "x-rust" if relay_is_xrust else "xray"
+    print(f"[{name}] Xray client -> {label} relay -> x-rust final ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        final_exe = XRUST
+        relay_exe = XRUST if relay_is_xrust else XRAY
+        procs, logs = [], []
+
+        def spawn(exe, cfg, kind):
+            path = td / f"{kind}.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            log = open(td / f"{kind}.log", "wb")
+            logs.append(log)
+            env = os.environ.copy()
+            env["XRAY_CONE_DISABLED"] = "true"
+            procs.append(subprocess.Popen([str(exe), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env))
+
+        spawn(final_exe, {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": final_port, "protocol": "shadowsocks", "settings": final_settings}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }, "final")
+        spawn(relay_exe, {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": relay_port, "protocol": "shadowsocks", "settings": relay_settings}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+        }, "relay")
+        spawn(XRAY, {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}],
+            "outbounds": [{"tag": "proxy", "protocol": "shadowsocks", "settings": client_settings}],
+        }, "client")
+        echo = Echo()
+        try:
+            if not wait_port(cli_port):
+                raise AssertionError("client SOCKS port did not open")
+            time.sleep(0.2)
+            if udp:
+                probe_udp(cli_port, echo.udp_addr)
+            else:
+                probe(cli_port, echo.addr)
+        except Exception as e:
+            detail = ""
+            for kind in ("final", "relay", "client"):
+                p = td / f"{kind}.log"
+                if p.exists():
+                    detail += f"\n--- {kind} log ---\n" + p.read_text(errors="replace")[-2000:]
+            raise AssertionError(f"{name}: {e}{detail}")
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for p in procs:
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for log in logs:
+                log.close()
+    print("OK")
+
+
+def vless_encryption_pairs_p3():
+    """Returns [(decryption, encryption)] pairs from `xray vlessenc`, or None
+    when the binary predates VLESS Encryption."""
+    try:
+        out = subprocess.check_output([str(XRAY), "vlessenc"], text=True, timeout=10, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    dec = re.findall(r'"decryption":\s*"([^"]+)"', out)
+    enc = re.findall(r'"encryption":\s*"([^"]+)"', out)
+    pairs = list(zip(dec, enc))
+    return pairs or None
+
+
+def vless_encryption_case_p3(name, decryption, encryption, tls=False):
+    """VLESS Encryption: both directions, two probes so the second connection
+    exercises 0-RTT ticket resumption."""
+    srv_stream, cli_stream = stream_for("tls" if tls else "tcp")
+    server_settings = {"clients": [{"id": UUID}], "decryption": decryption}
+    for direction in ("xray-server", "xray-client"):
+        print(f"[{name}] {direction} ... ", end="", flush=True)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            srv_port, cli_port = free_port(), free_port()
+            client_settings = {"vnext": [{"address": "127.0.0.1", "port": srv_port,
+                                          "users": [{"id": UUID, "encryption": encryption}]}]}
+            if direction == "xray-server":
+                server_kind, client_kind = "xray-server", "x-rust-client"
+                server_cfg = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": "vless", "settings": server_settings, "streamSettings": srv_stream}],
+                    "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+                }
+                client_cfg = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+                    "outbounds": [{"tag": "proxy", "protocol": "vless", "settings": client_settings, "streamSettings": cli_stream, "mux": {"enabled": False}}],
+                }
+            else:
+                server_kind, client_kind = "x-rust-server", "xray-client"
+                server_cfg = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": "vless", "settings": server_settings, "streamSettings": srv_stream}],
+                    "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+                }
+                client_cfg = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
+                    "outbounds": [{"tag": "proxy", "protocol": "vless", "settings": client_settings, "streamSettings": cli_stream, "mux": {"enabled": False}}],
+                }
+            procs, logs = [], []
+            try:
+                for kind, cfg in ((server_kind, server_cfg), (client_kind, client_cfg)):
+                    path = td / f"{kind}.json"
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    exe = XRAY if kind.startswith("xray") else XRUST
+                    log = open(td / f"{kind}.log", "wb")
+                    logs.append(log)
+                    env = os.environ.copy()
+                    env["XRAY_CONE_DISABLED"] = "true"
+                    procs.append(subprocess.Popen([str(exe), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env))
+                echo = Echo()
+                if not wait_port(cli_port):
+                    raise AssertionError("client SOCKS port did not open")
+                time.sleep(0.2)
+                probe(cli_port, echo.addr)
+                probe(cli_port, echo.addr)
+            except Exception as e:
+                detail = ""
+                for kind in (server_kind, client_kind):
+                    p = td / f"{kind}.log"
+                    if p.exists():
+                        detail += f"\n--- {kind} log ---\n" + p.read_text(errors="replace")[-3000:]
+                raise AssertionError(f"{name} ({direction}): {e}{detail}")
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                for p in procs:
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for log in logs:
+                    log.close()
+        print("OK")
+
+
+def main_p3():
+    if not XRAY.exists() or not XRUST.exists():
+        print(f"missing binary: XRAY_BIN={XRAY} XRUST_BIN={XRUST}")
+        return 2
+    vless_server = {"clients": [{"id": UUID}], "decryption": "none"}
+    vless_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "encryption": "none"}]}]}
+    vmess_server = {"clients": [{"id": UUID}]}
+    vmess_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "security": "auto"}]}]}
+    trojan_server = {"clients": [{"password": "interop-password"}]}
+    trojan_client = lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "password": "interop-password"}]}
+    mux = {"enabled": True, "concurrency": 8}
+    cases = [
+        ("mux-vless-tcp", "vless", vless_server, vless_client, "tcp", mux, False),
+        ("mux-vless-udp", "vless", vless_server, vless_client, "tcp", mux, True),
+        ("mux-vmess-tcp", "vmess", vmess_server, vmess_client, "tcp", mux, False),
+        ("mux-vmess-udp", "vmess", vmess_server, vmess_client, "tcp", mux, True),
+        ("mux-trojan-tcp", "trojan", trojan_server, trojan_client, "tls", mux, False),
+        ("mux-trojan-udp", "trojan", trojan_server, trojan_client, "tls", mux, True),
+        ("vmess-udp-tcp", "vmess", vmess_server, vmess_client, "tcp", None, True),
+        ("vmess-udp-ws-tls", "vmess", vmess_server, vmess_client, "ws-tls", None, True),
+    ]
+    filters = sys.argv[1:]
+    if filters:
+        cases = [c for c in cases if any(f in c[0] for f in filters)]
+    failures = []
+    for name, protocol, s, c, t, m, udp in cases:
+        try:
+            case_p3(name, protocol, s, c, t, mux=m, udp=udp)
+        except Exception as e:
+            failures.append((name, e))
+            print("FAIL")
+            print(e)
+
+    relay_cases = [
+        ("shadowsocks-2022-relay-tcp", "2022-blake3-aes-128-gcm", 16, True, False),
+        ("shadowsocks-2022-relay-udp", "2022-blake3-aes-128-gcm", 16, True, True),
+        ("shadowsocks-2022-relay-aes256-tcp", "2022-blake3-aes-256-gcm", 32, True, False),
+        ("shadowsocks-2022-relay-xray-server-tcp", "2022-blake3-aes-128-gcm", 16, False, False),
+    ]
+    for name, method, key_len, relay_is_xrust, udp in relay_cases:
+        if filters and not any(f in name for f in filters):
+            continue
+        try:
+            relay_case_p3(name, method, key_len, relay_is_xrust, udp)
+        except Exception as e:
+            failures.append((name, e))
+            print("FAIL")
+            print(e)
+
+    pairs = vless_encryption_pairs_p3()
+    if pairs:
+        for i, (decryption, encryption) in enumerate(pairs):
+            label = "x25519" if i == 0 else "mlkem768"
+            name = f"vless-encryption-{label}"
+            if filters and not any(f in name for f in filters):
+                continue
+            try:
+                vless_encryption_case_p3(name, decryption, encryption)
+            except Exception as e:
+                failures.append((name, e))
+                print("FAIL")
+                print(e)
+    else:
+        print("[vless-encryption] skipped: this Xray binary has no `vlessenc` command (v1.8.20 predates VLESS Encryption)")
+
+    # VMess security "none" was removed in Xray 26; only v1.8.x accepts it.
+    ver = _xray_version_p3()
+    if ver is not None and ver[0] < 26:
+        vmess_none_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p,
+                                                  "users": [{"id": UUID, "security": "none"}]}]}
+        none_cases = [
+            ("vmess-none-tcp", False),
+            ("vmess-none-udp", True),
+        ]
+        for name, udp in none_cases:
+            if filters and not any(f in name for f in filters):
+                continue
+            try:
+                case_p3(name, "vmess", vmess_server, vmess_none_client, "tcp", mux=None, udp=udp)
+            except Exception as e:
+                failures.append((name, e))
+                print("FAIL")
+                print(e)
+    else:
+        print("[vmess-none] skipped: Xray 26 removed VMess security \"none\"")
+
+    if failures:
+        print(f"\n{len(failures)} P3 failure(s): {', '.join(n for n, _ in failures)}")
+        return 1
+    print("\nAll P3 interop cases passed.")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    # The original run_pair() always switches an Xray TLS client to
+    # pinnedPeerCertSha256 (Xray 26+). Xray 1.8.20 only understands
+    # allowInsecure, so the version-aware runner from the P3 block above
+    # replaces it at runtime (the original definition is left untouched).
+    run_pair = run_pair_p3
+    rc = main()
+    if rc == 0:
+        rc = main_p3()
+    sys.exit(rc)

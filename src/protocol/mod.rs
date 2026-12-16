@@ -2,10 +2,15 @@ use crate::address::Target;
 use crate::stream::BoxStream;
 
 pub mod http;
+pub mod legacy_vmess;
+pub mod mux;
 pub mod shadowsocks;
 pub mod socks;
+pub mod ss_plugin;
 pub mod trojan;
+pub mod users;
 pub mod vless;
+pub mod vless_enc;
 pub mod vmess;
 
 /// What the inbound protocol needs to do once an outbound has accepted the target.

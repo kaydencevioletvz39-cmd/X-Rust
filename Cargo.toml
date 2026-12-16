@@ -34,7 +34,7 @@ hkdf = "0.12"
 http = "1"
 md-5 = "0.10"
 kem = "=0.3.0-pre.0"
-ml-kem = "0.2"
+ml-kem = { version = "0.2", features = ["deterministic"] }
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17"

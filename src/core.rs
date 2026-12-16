@@ -2,11 +2,14 @@ use crate::address::{encode_target_socks, parse_target_socks, Address, Target};
 use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
 };
-use crate::protocol::http::HttpInbound;
+use crate::protocol::http::{self, HttpInbound};
+use crate::protocol::mux;
 use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdpReply};
 use crate::protocol::socks::{self, Socks5Inbound};
+use crate::protocol::ss_plugin;
 use crate::protocol::trojan::{self, TrojanInbound};
 use crate::protocol::vless::{self, VlessInbound};
+use crate::protocol::vless_enc;
 use crate::protocol::vmess::{self, VmessInbound};
 use crate::protocol::{Accepted, InboundSession};
 use crate::router::Router;
@@ -84,6 +87,14 @@ struct Inbound {
     stream: Option<StreamSettings>,
     tcp_enabled: bool,
     udp_enabled: bool,
+    /// VLESS user ids, kept next to the handler so the mux request parser in
+    /// `protocol::mux` can authenticate the VLESS `mux` command without
+    /// touching `vless.rs`.
+    vless_ids: Vec<[u8; 16]>,
+    /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
+    vless_enc: Option<Arc<vless_enc::ServerInstance>>,
+    /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
+    ss_plugin: Option<(String, String)>,
 }
 
 enum OutboundKind {
@@ -93,6 +104,7 @@ enum OutboundKind {
         server: Target,
         id: [u8; 16],
         flow: String,
+        encryption: Option<Arc<vless_enc::ClientInstance>>,
     },
     Vmess {
         server: Target,
@@ -107,6 +119,7 @@ enum OutboundKind {
         server: Target,
         method: SsMethod,
         password: String,
+        plugin: Option<ss_plugin::SsPluginClient>,
     },
     Socks5 {
         server: Target,
@@ -122,9 +135,26 @@ struct Outbound {
     tag: String,
     kind: OutboundKind,
     stream: Option<StreamSettings>,
+    mux: Option<MuxOutbound>,
 }
 
-enum UdpTunnel {
+/// Mux client settings and the pool of live mux connections for one outbound.
+struct MuxOutbound {
+    concurrency: usize,
+    xudp_concurrency: i32,
+    udp443: Udp443Mode,
+    tcp: tokio::sync::Mutex<Vec<Arc<mux::MuxClient>>>,
+    udp: tokio::sync::Mutex<Vec<Arc<mux::MuxClient>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Udp443Mode {
+    Reject,
+    Allow,
+    Skip,
+}
+
+pub(crate) enum UdpTunnel {
     Direct(UdpSocket),
     Vless {
         reader: ReadHalf<BoxStream>,
@@ -138,14 +168,32 @@ enum UdpTunnel {
         reader: ReadHalf<BoxStream>,
         writer: WriteHalf<BoxStream>,
     },
+    /// A datagram-oriented byte stream: one `read`/`write` is one datagram.
+    /// Used for Mux.Cool UDP sub-streams and VMess UDP (command 2).
+    Datagram {
+        reader: ReadHalf<BoxStream>,
+        writer: WriteHalf<BoxStream>,
+    },
+    /// SOCKS5 UDP ASSOCIATE outbound: datagrams carry the destination header
+    /// and go over a relay UDP socket while the TCP control link stays open.
+    Socks5Udp {
+        socket: UdpSocket,
+        _control: BoxStream,
+        target: Target,
+    },
 }
 
-enum UdpResponseSink {
+pub(crate) enum UdpResponseSink {
     Channel(mpsc::Sender<(Target, Vec<u8>)>),
     Shadowsocks {
         reply: SsUdpReply,
         peer: SocketAddr,
         socket: Arc<UdpSocket>,
+    },
+    /// Replies framed as Mux.Cool `keep` frames for the mux server.
+    Mux {
+        tx: mpsc::Sender<Vec<u8>>,
+        session_id: u16,
     },
 }
 
@@ -162,13 +210,17 @@ impl UdpResponseSink {
                 socket.send_to(&packet, *peer).await?;
                 Ok(true)
             }
+            Self::Mux { tx, session_id } => {
+                let frame = mux::keep_udp_frame(*session_id, target, payload)?;
+                Ok(tx.send(frame).await.is_ok())
+            }
         }
     }
 }
 
 /// Pumps one connected UDP flow: queued application datagrams go to the
 /// tunnel, datagrams coming back are tagged with the flow's destination.
-async fn run_udp_flow(
+pub(crate) async fn run_udp_flow(
     mut tunnel: UdpTunnel,
     target: Target,
     mut requests: mpsc::Receiver<Vec<u8>>,
@@ -253,6 +305,60 @@ async fn run_udp_flow(
                 result = receive => result?,
             }
         }
+        UdpTunnel::Datagram { reader, writer } => {
+            let send = async {
+                while let Some(data) = requests.recv().await {
+                    mux::write_udp_packet(writer, &target, &data).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            let receive = async {
+                loop {
+                    let data = mux::read_udp_packet(reader).await?;
+                    if !responses.send(&target, &data).await? {
+                        break;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                result = send => result?,
+                result = receive => result?,
+            }
+        }
+        UdpTunnel::Socks5Udp {
+            socket,
+            _control,
+            target: udp_target,
+        } => {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                tokio::select! {
+                    request = requests.recv() => match request {
+                        Some(data) => {
+                            let mut packet = vec![0, 0, 0];
+                            packet.extend_from_slice(&encode_target_socks(udp_target)?);
+                            packet.extend_from_slice(&data);
+                            socket.send(&packet).await?;
+                        }
+                        None => break,
+                    },
+                    result = socket.recv(&mut buf) => {
+                        let n = result?;
+                        if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                            continue;
+                        }
+                        let Ok((source, used)) = parse_target_socks(&buf[3..n]) else {
+                            continue;
+                        };
+                        let payload = buf[3 + used..n].to_vec();
+                        if !responses.send(&source, &payload).await? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -313,7 +419,31 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
             if method.is_2022() {
                 if !users.is_empty() {
                     if users.iter().any(|u| u.get("address").is_some()) {
-                        bail!("Shadowsocks 2022 relay mode (clients[].address) is not supported");
+                        let master = top_password
+                            .context("Shadowsocks 2022 relay requires server \"password\"")?;
+                        let mut destinations = Vec::with_capacity(users.len());
+                        for user in users {
+                            if json_str(user, "method").is_some() {
+                                bail!("Shadowsocks 2022 relay clients must have an empty method");
+                            }
+                            let address = json_str(user, "address")
+                                .context("Shadowsocks 2022 relay client is missing \"address\"")?;
+                            let port = json_u16(user, "port").context(
+                                "Shadowsocks 2022 relay client is missing a valid \"port\"",
+                            )?;
+                            if port == 0 {
+                                bail!("Shadowsocks 2022 relay client port must not be zero");
+                            }
+                            let password = json_str(user, "password")
+                                .context("Shadowsocks 2022 relay client is missing \"password\"")?;
+                            let email = json_str(user, "email").unwrap_or("").to_owned();
+                            destinations.push((
+                                password.to_owned(),
+                                Target::from_host_port(address, port),
+                                email,
+                            ));
+                        }
+                        return SsInbound::new_2022_relay(method, master, &destinations);
                     }
                     let master = top_password
                         .context("Shadowsocks 2022 multi-user requires server \"password\"")?;
@@ -352,6 +482,28 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
     SsInbound::new(SsMethod::parse(method_name)?, password)
 }
 
+/// Parses a SIP003 plugin declaration (`plugin` and `plugin_opts` /
+/// `pluginOpts`). A `name;options` plugin string (SIP002 style) is accepted.
+fn parse_plugin(obj: &Value) -> Option<(String, String)> {
+    let raw = json_str(obj, "plugin")?;
+    let (name, inline_opts) = match raw.split_once(';') {
+        Some((n, o)) => (n.to_owned(), o.to_owned()),
+        None => (raw.to_owned(), String::new()),
+    };
+    let opts = json_str(obj, "plugin_opts")
+        .or_else(|| json_str(obj, "pluginOpts"))
+        .unwrap_or("")
+        .to_owned();
+    let opts = if inline_opts.is_empty() {
+        opts
+    } else if opts.is_empty() {
+        inline_opts
+    } else {
+        format!("{inline_opts};{opts}")
+    };
+    Some((name, opts))
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     if let Some(s) = &cfg.stream_settings {
@@ -377,6 +529,9 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let settings = &cfg.settings;
     let mut tcp_enabled = true;
     let mut udp_enabled = false;
+    let mut vless_ids: Vec<[u8; 16]> = Vec::new();
+    let mut vless_enc = None;
+    let mut ss_plugin = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
             let users = users_from_accounts(settings)?;
@@ -389,7 +544,10 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         "vless" => {
             let decryption = json_str(settings, "decryption").unwrap_or("none");
             if !decryption.eq_ignore_ascii_case("none") {
-                bail!("VLESS encryption/decryption is not supported by this build");
+                vless_enc = Some(Arc::new(
+                    vless_enc::ServerInstance::parse(decryption)
+                        .context("VLESS inbound \"decryption\"")?,
+                ));
             }
             let security = cfg
                 .stream_settings
@@ -401,6 +559,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                 .as_ref()
                 .map(|s| s.network().to_owned())
                 .unwrap_or_else(|| "tcp".to_owned());
+            let mut ids = Vec::new();
             let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let id = json_str(client, "id").context("VLESS client is missing \"id\"")?;
@@ -409,8 +568,10 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                     flow, &security, &network,
                 )?;
                 let email = json_str(client, "email").unwrap_or("").to_owned();
+                let parsed = vless::parse_uuid(id)?;
+                ids.push(parsed);
                 users.push((
-                    vless::parse_uuid(id)?,
+                    parsed,
                     email,
                     crate::transport::vision::normalize_flow(flow)?.to_owned(),
                 ));
@@ -418,6 +579,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             if users.is_empty() {
                 bail!("VLESS inbound requires at least one client");
             }
+            vless_ids = ids;
             InboundKind::Vless(Arc::new(VlessInbound::new_with_users(users)))
         }
         "vmess" => {
@@ -452,6 +614,14 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             let (tcp, udp) = network_flags(settings)?;
             tcp_enabled = tcp;
             udp_enabled = udp;
+            if let Some((plugin, opts)) = parse_plugin(settings) {
+                if udp_enabled {
+                    bail!(
+                        "Shadowsocks SIP003 plugin \"{plugin}\" only forwards TCP; set settings.network to \"tcp\""
+                    );
+                }
+                ss_plugin = Some((plugin, opts));
+            }
             InboundKind::Shadowsocks(Arc::new(handler))
         }
         other => bail!(
@@ -466,7 +636,44 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         stream: cfg.stream_settings.clone(),
         tcp_enabled,
         udp_enabled,
+        vless_ids,
+        vless_enc,
+        ss_plugin,
     })
+}
+
+fn build_mux(cfg: &OutboundConfig) -> Result<Option<MuxOutbound>> {
+    let Some(m) = &cfg.mux else {
+        return Ok(None);
+    };
+    let udp443 = match m.xudp_proxy_udp443.as_str() {
+        "" | "reject" => Udp443Mode::Reject,
+        "allow" => Udp443Mode::Allow,
+        "skip" => Udp443Mode::Skip,
+        other => bail!("unknown \"xudpProxyUDP443\": {other} (supported: reject, allow, skip)"),
+    };
+    if !m.enabled || m.concurrency < 0 {
+        return Ok(None);
+    }
+    let protocol = cfg.protocol.to_ascii_lowercase();
+    if !matches!(protocol.as_str(), "vless" | "vmess" | "trojan") {
+        bail!(
+            "mux is not supported by this build for outbound protocol \"{}\" (supported: vless, vmess, trojan)",
+            cfg.protocol
+        );
+    }
+    let concurrency = if m.concurrency == 0 {
+        8
+    } else {
+        m.concurrency as usize
+    };
+    Ok(Some(MuxOutbound {
+        concurrency,
+        xudp_concurrency: m.xudp_concurrency,
+        udp443,
+        tcp: tokio::sync::Mutex::new(Vec::new()),
+        udp: tokio::sync::Mutex::new(Vec::new()),
+    }))
 }
 
 fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
@@ -521,10 +728,20 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             crate::transport::vision::validate_flow_combination(flow, &security, &network)?;
             let flow = crate::transport::vision::normalize_flow(flow)?.to_owned();
             let enc = json_str(user, "encryption").unwrap_or("none");
-            if !enc.eq_ignore_ascii_case("none") {
-                bail!("VLESS encryption \"{enc}\" is not supported by this build");
+            let encryption = if enc.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(Arc::new(
+                    vless_enc::ClientInstance::parse(enc)
+                        .context("VLESS outbound user \"encryption\"")?,
+                ))
+            };
+            OutboundKind::Vless {
+                server: target,
+                id,
+                flow,
+                encryption,
             }
-            OutboundKind::Vless { server: target, id, flow }
         }
         "vmess" => {
             let server = first_server(settings).context("VMess outbound requires servers/vnext")?;
@@ -557,7 +774,15 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             let password = json_str(server, "password")
                 .context("Shadowsocks server is missing \"password\"")?
                 .to_owned();
-            OutboundKind::Shadowsocks { server: target, method, password }
+            let plugin = parse_plugin(server)
+                .or_else(|| parse_plugin(settings))
+                .map(|(name, opts)| ss_plugin::SsPluginClient::new(&name, &opts));
+            OutboundKind::Shadowsocks {
+                server: target,
+                method,
+                password,
+                plugin,
+            }
         }
         "socks" | "socks5" => {
             let server = first_server(settings).context("SOCKS outbound requires servers")?;
@@ -579,6 +804,7 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
         tag,
         kind,
         stream: cfg.stream_settings.clone(),
+        mux: build_mux(cfg)?,
     })
 }
 
@@ -641,12 +867,89 @@ impl Instance {
         self.outbounds.iter().map(|o| o.tag.as_str()).collect()
     }
 
-    async fn dial(&self, tag: &str, target: &Target) -> Result<BoxStream> {
+    pub(crate) fn select_outbound(&self, target: &Target, inbound_tag: &str) -> String {
+        self.router.select(target, inbound_tag).to_owned()
+    }
+
+    async fn vless_transport(
+        &self,
+        server: &Target,
+        stream_cfg: Option<&StreamSettings>,
+        encryption: &Option<Arc<vless_enc::ClientInstance>>,
+    ) -> Result<BoxStream> {
+        let stream = transport::connect(server, stream_cfg).await?;
+        match encryption {
+            Some(enc) => vless_enc::client_handshake(stream, enc).await,
+            None => Ok(stream),
+        }
+    }
+
+    async fn dial_mux_session(&self, outbound: &Outbound) -> Result<BoxStream> {
+        let stream_cfg = outbound.stream.as_ref();
+        let target = Target::new(Address::Domain(mux::MUX_ADDRESS.to_owned()), mux::MUX_PORT);
+        match &outbound.kind {
+            OutboundKind::Vless {
+                server,
+                id,
+                flow,
+                encryption,
+            } => {
+                if !flow.is_empty() {
+                    bail!("VLESS flow \"{flow}\" cannot be combined with mux");
+                }
+                let stream = self.vless_transport(server, stream_cfg, encryption).await?;
+                mux::connect_vless_mux(stream, *id).await
+            }
+            OutboundKind::Vmess {
+                server,
+                id,
+                security,
+            } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                vmess::connect_mux(stream, id, security).await
+            }
+            OutboundKind::Trojan { server, password } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                trojan::connect(stream, password, &target).await
+            }
+            _ => bail!("mux is only supported for vless, vmess and trojan outbounds"),
+        }
+    }
+
+    async fn mux_client(&self, outbound: &Outbound, udp: bool) -> Result<Arc<mux::MuxClient>> {
+        let settings = outbound.mux.as_ref().context("mux is not configured")?;
+        let (pool, concurrency) = if udp && settings.xudp_concurrency > 0 {
+            (&settings.udp, settings.xudp_concurrency as usize)
+        } else {
+            (&settings.tcp, settings.concurrency)
+        };
+        let mut clients = pool.lock().await;
+        clients.retain(|client| client.is_usable());
+        if let Some(client) = clients
+            .iter()
+            .find(|client| client.has_capacity(concurrency))
+        {
+            return Ok(client.clone());
+        }
+        let stream = self
+            .dial_mux_session(outbound)
+            .await
+            .with_context(|| format!("dial mux session for outbound \"{}\"", outbound.tag))?;
+        let client = mux::MuxClient::new(stream);
+        clients.push(client.clone());
+        Ok(client)
+    }
+
+    pub(crate) async fn dial(&self, tag: &str, target: &Target) -> Result<BoxStream> {
         let outbound = self
             .outbounds
             .iter()
             .find(|o| o.tag == tag)
             .with_context(|| format!("outbound \"{tag}\" not found"))?;
+        if outbound.mux.is_some() && !mux::is_mux_target(target) {
+            let client = self.mux_client(outbound, false).await?;
+            return client.open_stream(target).await;
+        }
         let stream_cfg = outbound.stream.as_ref();
         match &outbound.kind {
             OutboundKind::Freedom => {
@@ -658,8 +961,13 @@ impl Instance {
                 Ok(boxed(tcp))
             }
             OutboundKind::Blackhole => bail!("connection blocked by blackhole outbound \"{tag}\""),
-            OutboundKind::Vless { server, id, flow } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+            OutboundKind::Vless {
+                server,
+                id,
+                flow,
+                encryption,
+            } => {
+                let stream = self.vless_transport(server, stream_cfg, encryption).await?;
                 vless::connect_with_flow(stream, *id, flow, target).await
             }
             OutboundKind::Vmess {
@@ -678,8 +986,16 @@ impl Instance {
                 server,
                 method,
                 password,
+                plugin,
             } => {
-                let stream = transport::connect(server, stream_cfg).await?;
+                let stream = match plugin {
+                    Some(plugin) => {
+                        let local = plugin.endpoint(&server.address.to_string(), server.port)?;
+                        let local_target = Target::new(Address::Ip(local.ip()), local.port());
+                        transport::connect(&local_target, None).await?
+                    }
+                    None => transport::connect(server, stream_cfg).await?,
+                };
                 shadowsocks::connect(stream, *method, password, target).await
             }
             OutboundKind::Socks5 {
@@ -699,12 +1015,33 @@ impl Instance {
         }
     }
 
-    async fn dial_udp(&self, tag: &str, target: &Target) -> Result<UdpTunnel> {
+    pub(crate) async fn dial_udp(&self, tag: &str, target: &Target) -> Result<UdpTunnel> {
         let outbound = self
             .outbounds
             .iter()
             .find(|o| o.tag == tag)
             .with_context(|| format!("outbound \"{tag}\" not found"))?;
+        if let Some(settings) = &outbound.mux {
+            let mode = if target.port == 443 {
+                settings.udp443
+            } else {
+                Udp443Mode::Allow
+            };
+            match mode {
+                Udp443Mode::Reject => bail!(
+                    "mux rejected UDP/443 traffic (set mux.xudpProxyUDP443 to \"allow\" or \"skip\")"
+                ),
+                Udp443Mode::Skip => {}
+                Udp443Mode::Allow => {
+                    if settings.xudp_concurrency >= 0 {
+                        let client = self.mux_client(outbound, true).await?;
+                        let stream = client.open_udp(target).await?;
+                        let (reader, writer) = tokio::io::split(stream);
+                        return Ok(UdpTunnel::Datagram { reader, writer });
+                    }
+                }
+            }
+        }
         let stream_cfg = outbound.stream.as_ref();
         match &outbound.kind {
             OutboundKind::Freedom => {
@@ -724,11 +1061,18 @@ impl Instance {
             OutboundKind::Blackhole => {
                 bail!("datagram blocked by blackhole outbound \"{tag}\"")
             }
-            OutboundKind::Vless { server, id, flow } => {
+            OutboundKind::Vless {
+                server,
+                id,
+                flow,
+                encryption,
+            } => {
                 if !flow.is_empty() {
                     bail!("VLESS flow \"{flow}\" does not support UDP");
                 }
-                let stream = transport::connect(server, stream_cfg).await?;
+                let stream = self
+                    .vless_transport(server, stream_cfg, encryption)
+                    .await?;
                 let stream = vless::connect_udp(stream, *id, target).await?;
                 let (reader, writer) = tokio::io::split(stream);
                 Ok(UdpTunnel::Vless { reader, writer })
@@ -737,7 +1081,14 @@ impl Instance {
                 server,
                 method,
                 password,
+                plugin,
             } => {
+                if let Some(plugin) = plugin {
+                    let _ = plugin;
+                    bail!(
+                        "Shadowsocks outbound \"{tag}\" uses a SIP003 plugin, which only forwards TCP; UDP is not available"
+                    );
+                }
                 let addr = server.resolve().await?;
                 let bind = if addr.is_ipv4() {
                     "0.0.0.0:0"
@@ -758,8 +1109,45 @@ impl Instance {
                 let (reader, writer) = tokio::io::split(stream);
                 Ok(UdpTunnel::Trojan { reader, writer })
             }
+            OutboundKind::Vmess {
+                server,
+                id,
+                security,
+            } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                let stream = vmess::connect_udp(stream, id, security, target).await?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok(UdpTunnel::Datagram { reader, writer })
+            }
+            OutboundKind::Socks5 {
+                server,
+                credentials,
+            } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                let (control, relay) =
+                    socks::connect_udp(stream, target, credentials.clone()).await?;
+                let addr = relay
+                    .resolve()
+                    .await
+                    .context("resolve SOCKS5 UDP relay address")?;
+                let bind = if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                let socket = UdpSocket::bind(bind).await?;
+                socket
+                    .connect(addr)
+                    .await
+                    .with_context(|| format!("connect SOCKS5 UDP relay {addr}"))?;
+                Ok(UdpTunnel::Socks5Udp {
+                    socket,
+                    _control: control,
+                    target: target.clone(),
+                })
+            }
             _ => bail!(
-                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, shadowsocks, trojan)"
+                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, vmess, shadowsocks, trojan, socks5)"
             ),
         }
     }
@@ -930,6 +1318,168 @@ impl Instance {
             UdpTunnel::Trojan { .. } => {
                 unreachable!("VLESS UDP sessions never use a Trojan tunnel")
             }
+            UdpTunnel::Datagram { .. } => {
+                unreachable!("VLESS UDP sessions never use a datagram tunnel")
+            }
+            UdpTunnel::Socks5Udp {
+                socket,
+                _control,
+                target: udp_target,
+            } => {
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    tokio::select! {
+                        request = vless::read_udp_packet(&mut inbound_read) => {
+                            let Ok(packet) = request else { break };
+                            let mut pkt = vec![0, 0, 0];
+                            pkt.extend_from_slice(&encode_target_socks(udp_target)?);
+                            pkt.extend_from_slice(&packet);
+                            socket.send(&pkt).await?;
+                        }
+                        response = socket.recv(&mut buf) => {
+                            let n = response?;
+                            if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                                continue;
+                            }
+                            let Ok((_source, used)) = parse_target_socks(&buf[3..n]) else {
+                                continue;
+                            };
+                            vless::write_udp_packet(&mut inbound_write, &buf[3 + used..n]).await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serves a VMess UDP request (command 2). The VMess stream is
+    /// datagram-oriented: each AEAD record is one datagram.
+    async fn handle_inbound_vmess_udp(
+        self: Arc<Self>,
+        accepted: Accepted,
+        out_tag: String,
+    ) -> Result<()> {
+        let Accepted {
+            target,
+            stream,
+            session,
+            ..
+        } = accepted;
+        let InboundSession::Vmess(session) = session else {
+            bail!("VMess UDP handler called with a non-VMess session");
+        };
+        let mut inbound = session
+            .complete(stream)
+            .await
+            .context("VMess response header")?;
+        let tunnel = self.dial_udp(&out_tag, &target).await?;
+        let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (response_tx, mut response_rx) = mpsc::channel::<(Target, Vec<u8>)>(256);
+        let flow_target = target.clone();
+        let flow = tokio::spawn(async move {
+            run_udp_flow(
+                tunnel,
+                flow_target,
+                request_rx,
+                UdpResponseSink::Channel(response_tx),
+            )
+            .await
+        });
+        let (mut inbound_read, mut inbound_write) = tokio::io::split(&mut inbound);
+        let mut buf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                read = inbound_read.read(&mut buf) => {
+                    match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if request_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                response = response_rx.recv() => {
+                    let Some((_source, payload)) = response else { break };
+                    inbound_write.write_all(&payload).await?;
+                    inbound_write.flush().await?;
+                }
+            }
+        }
+        drop(request_tx);
+        flow.abort();
+        Ok(())
+    }
+
+    /// Serves plain (non-CONNECT) HTTP proxy requests on a persistent client
+    /// connection. Request and response bodies are delimited by their HTTP
+    /// framing, so the upstream connection can be reused for subsequent
+    /// requests to the same target.
+    async fn serve_http_plain(
+        self: Arc<Self>,
+        handler: Arc<HttpInbound>,
+        mut client: BoxStream,
+        first_target: Target,
+        out_tag: String,
+        first_head: Vec<u8>,
+    ) -> Result<()> {
+        let mut upstream: Option<BoxStream> = None;
+        let mut upstream_target: Option<Target> = None;
+        let mut pending = Some((first_target, first_head));
+        while let Some((target, head)) = pending.take() {
+            if upstream_target.as_ref() != Some(&target) {
+                upstream = None;
+                upstream_target = Some(target.clone());
+            }
+            if upstream.is_none() {
+                match self.dial(&out_tag, &target).await {
+                    Ok(stream) => upstream = Some(stream),
+                    Err(e) => {
+                        tracing::debug!(target = %target, outbound = %out_tag, error = %format!("{e:#}"), "HTTP upstream dial failed");
+                        let _ = client
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        break;
+                    }
+                }
+            }
+            let up = upstream.as_mut().unwrap();
+            if up.write_all(&head).await.is_err() {
+                break;
+            }
+            let request_framing = http::request_framing(&head);
+            if !http::copy_body(&mut client, up, request_framing)
+                .await
+                .unwrap_or(false)
+            {
+                break;
+            }
+            if up.flush().await.is_err() {
+                break;
+            }
+            let resp_head = match http::read_head(up, 64 * 1024).await {
+                Ok(h) => h,
+                Err(_) => break,
+            };
+            if client.write_all(&resp_head).await.is_err() {
+                break;
+            }
+            let response_framing = http::response_framing(&resp_head);
+            let complete = http::copy_body(up, &mut client, response_framing)
+                .await
+                .unwrap_or(false);
+            let _ = client.flush().await;
+            if !complete
+                || !http::response_allows_keep_alive(&resp_head)
+                || !http::request_wants_keep_alive(&head)
+            {
+                break;
+            }
+            match handler.next_request(&mut client).await {
+                Ok(Some(next)) => pending = Some(next),
+                _ => break,
+            }
         }
         Ok(())
     }
@@ -1058,6 +1608,31 @@ impl Instance {
         tracing::debug!("inbound request rejected: {why}");
     }
 
+    /// Serves an inbound connection whose requested target is `v1.mux.cool`:
+    /// finishes the protocol response header and then runs the Mux.Cool
+    /// session loop over the same stream.
+    async fn handle_mux_session(
+        self: Arc<Self>,
+        inbound: Arc<Inbound>,
+        mut stream: BoxStream,
+        session: InboundSession,
+    ) -> Result<()> {
+        let stream: BoxStream = match session {
+            InboundSession::Vless => {
+                vless::send_response(&mut stream).await?;
+                stream
+            }
+            InboundSession::Vmess(session) => session
+                .complete(stream)
+                .await
+                .context("VMess response header")?,
+            InboundSession::Plain => stream,
+            _ => bail!("mux sessions are only supported over VLESS, VMess and Trojan"),
+        };
+        tracing::debug!(inbound = %inbound.tag, "mux session opened");
+        mux::serve(stream, self, inbound.tag.clone()).await
+    }
+
     async fn handle_connection(
         self: Arc<Self>,
         inbound: Arc<Inbound>,
@@ -1089,10 +1664,17 @@ impl Instance {
         inbound: Arc<Inbound>,
         stream: BoxStream,
     ) -> Result<()> {
+        let stream = if let Some(enc) = &inbound.vless_enc {
+            vless_enc::server_handshake(stream, enc)
+                .await
+                .context("inbound VLESS encryption handshake")?
+        } else {
+            stream
+        };
         let accepted = match &inbound.kind {
             InboundKind::Socks(h) => h.accept(stream).await,
             InboundKind::Http(h) => h.accept(stream).await,
-            InboundKind::Vless(h) => h.accept(stream).await,
+            InboundKind::Vless(h) => mux::accept_vless(stream, &inbound.vless_ids, h).await,
             InboundKind::Vmess(h) => h.accept(stream).await,
             InboundKind::Trojan(h) => h.accept(stream).await,
             InboundKind::Shadowsocks(h) => h.accept(stream).await,
@@ -1105,6 +1687,9 @@ impl Instance {
             session,
             early_data,
         } = accepted;
+        if mux::is_mux_target(&target) {
+            return self.handle_mux_session(inbound, stream, session).await;
+        }
         if matches!(&session, InboundSession::Socks5Udp { .. }) {
             let InboundSession::Socks5Udp { hint } = session else {
                 unreachable!()
@@ -1132,6 +1717,27 @@ impl Instance {
                     },
                     out_tag,
                 )
+                .await;
+        }
+        if matches!(&session, InboundSession::Vmess(s) if s.is_udp()) {
+            return self
+                .handle_inbound_vmess_udp(
+                    Accepted {
+                        target,
+                        stream,
+                        session,
+                        early_data,
+                    },
+                    out_tag,
+                )
+                .await;
+        }
+        if matches!(&session, InboundSession::Http { reply: false }) {
+            let InboundKind::Http(handler) = &inbound.kind else {
+                bail!("plain HTTP session on a non-HTTP inbound");
+            };
+            return self
+                .serve_http_plain(handler.clone(), stream, target, out_tag, early_data)
                 .await;
         }
         let outbound = match self.dial(&out_tag, &target).await {
@@ -1284,6 +1890,7 @@ impl Instance {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut addrs = Vec::new();
+        let mut plugins = Vec::new();
         for inbound in &self.inbounds {
             let stream_cfg = inbound.stream.as_ref();
             if transport::is_datagram_transport(stream_cfg)
@@ -1330,18 +1937,50 @@ impl Instance {
             let local: SocketAddr;
             let mut tcp_listener: Option<TcpListener> = None;
             let mut udp_socket: Option<Arc<UdpSocket>> = None;
+            // SIP003: the plugin owns the public endpoint and forwards to a
+            // loopback port that this process listens on.
+            let mut bind_listen = inbound.listen.clone();
+            let mut bind_port = inbound.port;
+            let mut public_local: Option<SocketAddr> = None;
+            if let Some((plugin, opts)) = &inbound.ss_plugin {
+                let public_port = if inbound.port == 0 {
+                    let probe = std::net::TcpListener::bind((inbound.listen.as_str(), 0))
+                        .with_context(|| {
+                            format!(
+                                "reserve a port for SIP003 plugin inbound \"{}\" on {}",
+                                inbound.tag, inbound.listen
+                            )
+                        })?;
+                    probe.local_addr()?.port()
+                } else {
+                    inbound.port
+                };
+                let (process, internal_port) =
+                    ss_plugin::start_server(plugin, opts, &inbound.listen, public_port)
+                        .with_context(|| {
+                            format!("start SIP003 plugin for inbound \"{}\"", inbound.tag)
+                        })?;
+                plugins.push(process);
+                bind_listen = "127.0.0.1".to_owned();
+                bind_port = internal_port;
+                let ip: IpAddr = inbound
+                    .listen
+                    .parse()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                public_local = Some(SocketAddr::new(ip, public_port));
+            }
 
             if inbound.tcp_enabled {
-                let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port))
+                let listener = TcpListener::bind((bind_listen.as_str(), bind_port))
                     .await
                     .with_context(|| {
                         format!(
                             "bind TCP inbound \"{}\" on {}:{}",
-                            inbound.tag, inbound.listen, inbound.port
+                            inbound.tag, bind_listen, bind_port
                         )
                     })?;
                 let addr = listener.local_addr()?;
-                local = addr;
+                local = public_local.unwrap_or(addr);
                 if inbound.udp_enabled {
                     let udp = UdpSocket::bind((inbound.listen.as_str(), addr.port()))
                         .await
@@ -1357,12 +1996,12 @@ impl Instance {
                 }
                 tcp_listener = Some(listener);
             } else if inbound.udp_enabled {
-                let udp = UdpSocket::bind((inbound.listen.as_str(), inbound.port))
+                let udp = UdpSocket::bind((bind_listen.as_str(), bind_port))
                     .await
                     .with_context(|| {
                         format!(
                             "bind UDP inbound \"{}\" on {}:{}",
-                            inbound.tag, inbound.listen, inbound.port
+                            inbound.tag, bind_listen, bind_port
                         )
                     })?;
                 local = udp.local_addr()?;
@@ -1430,6 +2069,7 @@ impl Instance {
             addrs,
             shutdown_tx,
             tasks,
+            _plugins: plugins,
             _private: (),
         })
     }
@@ -1471,6 +2111,7 @@ pub struct Running {
     pub addrs: Vec<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    _plugins: Vec<ss_plugin::PluginProcess>,
     _private: (),
 }
 

@@ -57,7 +57,7 @@
 - uTLS 指纹模拟（Chrome/Firefox/Safari/iOS/Android/Edge/随机等）
 - REALITY（客户端与服务端；shortId、spiderX、target/dest，跟进基线版本新增的后量子校验字段）
 - XTLS Vision（padding、splice；Linux 下零拷贝）
-- VLESS Encryption
+- VLESS Encryption（native 模式已实现，见 `src/protocol/vless_enc.rs`；xorpub/random 与 xdrive 未实现）
 - none
 
 **P1 当前实现状态（2026-12-16）**：
@@ -74,7 +74,7 @@
 - 均衡器：roundRobin、leastPing、leastLoad；Observatory / BurstObservatory
 - DNS：UDP/TCP/DoH/DoQ、hosts、查询策略、fallback、缓存、tag、FakeDNS
 - Sniffing：HTTP、TLS、QUIC；routeOnly、override
-- Mux.Cool / XUDP
+- Mux.Cool / XUDP（已实现，见 `src/protocol/mux.rs`）
 - Fallbacks
 - sockopt：mark、interface、TFO、拥塞控制、Happy Eyeballs、MPTCP、transparent（tproxy）、acceptProxyProtocol 等
 - Policy / levels

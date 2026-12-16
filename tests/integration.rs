@@ -852,3 +852,466 @@ async fn trojan_udp_association_routes_each_packet_target() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+// --- P3: mux/XUDP, VMess UDP, Shadowsocks 2022 relay, SIP003 plugin ---
+
+fn with_mux(mut outbound: Value) -> Value {
+    outbound
+        .as_object_mut()
+        .unwrap()
+        .insert("mux".into(), json!({"enabled": true, "concurrency": 8}));
+    outbound
+}
+
+fn vmess_server_inbound(stream: Value) -> Value {
+    json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vmess",
+        "settings": {"clients": [{"id": UUID}]},
+        "streamSettings": stream
+    })
+}
+
+fn vmess_client_outbound(port: u16, security: &str, stream: Value) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "vmess",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+            "users": [{"id": UUID, "security": security}]}]},
+        "streamSettings": stream
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_cool_tcp_and_udp_over_vless_vmess_trojan() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let tcp = json!({"network": "tcp"});
+
+    // VLESS over mux: TCP and XUDP.
+    run_case("mux-vless-tcp", vless_server(tcp.clone()), |p| {
+        with_mux(vless_client(p, tcp.clone()))
+    })
+    .await?;
+    run_udp_case("mux-vless-udp", vless_server(tcp.clone()), |p| {
+        with_mux(vless_client(p, tcp.clone()))
+    })
+    .await?;
+
+    // VMess over mux: TCP and XUDP.
+    run_case("mux-vmess-tcp", vmess_server_inbound(tcp.clone()), |p| {
+        with_mux(vmess_client_outbound(p, "aes-128-gcm", tcp.clone()))
+    })
+    .await?;
+    run_udp_case("mux-vmess-udp", vmess_server_inbound(tcp.clone()), |p| {
+        with_mux(vmess_client_outbound(p, "aes-128-gcm", tcp.clone()))
+    })
+    .await?;
+
+    // Trojan over mux (TLS): TCP and XUDP.
+    let trojan_server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [{"password": "mux-password"}]},
+        "streamSettings": with_network(tls_server(&cert, &key), "tcp", json!({}))
+    });
+    let trojan_client = |p: u16| {
+        with_mux(json!({
+            "tag": "proxy", "protocol": "trojan",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p, "password": "mux-password"}]},
+            "streamSettings": with_network(tls_client(), "tcp", json!({}))
+        }))
+    };
+    run_case("mux-trojan-tcp", trojan_server.clone(), trojan_client).await?;
+    run_udp_case("mux-trojan-udp", trojan_server, trojan_client).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vmess_direct_udp_and_mux_config_validation() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    run_udp_case(
+        "vmess-udp-tcp",
+        vmess_server_inbound(json!({"network": "tcp"})),
+        |p| vmess_client_outbound(p, "aes-128-gcm", json!({"network": "tcp"})),
+    )
+    .await?;
+    run_udp_case(
+        "vmess-udp-ws-tls",
+        vmess_server_inbound(with_network(
+            tls_server(&cert, &key),
+            "ws",
+            json!({"wsSettings": {"path": "/vm"}}),
+        )),
+        |p| {
+            vmess_client_outbound(
+                p,
+                "chacha20-poly1305",
+                with_network(tls_client(), "ws", json!({"wsSettings": {"path": "/vm"}})),
+            )
+        },
+    )
+    .await?;
+
+    // mux with an unsupported protocol is rejected at configuration time.
+    let bad: Config = serde_json::from_value(json!({
+        "outbounds": [{
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": 8388,
+                "method": "aes-128-gcm", "password": "p"}]},
+            "mux": {"enabled": true}
+        }]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("mux must be rejected for Shadowsocks outbounds"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("mux"),
+        "unexpected error: {err:#}"
+    );
+
+    let bad_udp443: Config = serde_json::from_value(json!({
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                "users": [{"id": UUID, "encryption": "none"}]}]},
+            "mux": {"enabled": true, "xudpProxyUDP443": "bogus"}
+        }]
+    }))?;
+    assert!(Instance::from_config(bad_udp443).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadowsocks_2022_relay_tcp_and_udp() -> Result<()> {
+    init_logging();
+    // Final hop: a single-user Shadowsocks 2022 server.
+    let final_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "final", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": "2022-blake3-aes-128-gcm",
+                "password": "EBESExQVFhcYGRobHB0eHw==", "network": "tcp,udp"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let final_server = Arc::new(Instance::from_config(final_cfg)?);
+    let final_running = final_server.start().await?;
+    let final_port = final_running.addrs[0].port();
+
+    // Relay server: client entries name the next hop.
+    let relay_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "relay", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==",
+                "clients": [{
+                    "password": "EBESExQVFhcYGRobHB0eHw==",
+                    "address": "127.0.0.1", "port": final_port, "email": "relay@example.com"
+                }],
+                "network": "tcp,udp"
+            }
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let relay_server = Arc::new(Instance::from_config(relay_cfg)?);
+    let relay_running = relay_server.start().await?;
+    let relay_port = relay_running.addrs[0].port();
+
+    let client_outbound = |p: u16| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "AAECAwQFBgcICQoLDA0ODw==:EBESExQVFhcYGRobHB0eHw=="}]}
+        })
+    };
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(relay_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    let proxy_addr = client_running.addrs[0];
+
+    // TCP echo through relay -> final.
+    let tcp_echo = echo_server().await?.0;
+    let payload: Vec<u8> = (0..50_000u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stream = socks_connect(proxy_addr, tcp_echo).await?;
+        let (mut reader, mut writer) = stream.into_split();
+        let sent = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&sent).await?;
+            writer.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let mut received = vec![0u8; payload.len()];
+        reader.read_exact(&mut received).await?;
+        writer_task.await??;
+        anyhow::ensure!(received == payload, "relay TCP payload differs");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("relay TCP timed out")??;
+
+    // UDP echo through relay -> final.
+    let udp_echo = udp_echo_server().await?.0;
+    let udp_payload: Vec<u8> = (0..137u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        socks_udp_echo(proxy_addr, udp_echo, &udp_payload),
+    )
+    .await
+    .context("relay UDP timed out")??;
+
+    client_running.shutdown().await;
+    relay_running.shutdown().await;
+    final_running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sip003_plugin_forwards_shadowsocks() -> Result<()> {
+    let plugin = env!("CARGO_BIN_EXE_sip003-test-plugin");
+    // Both ends XOR with the same key, so the Shadowsocks payload is restored
+    // and the test only passes if both plugins are in the path.
+    let server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {"method": "aes-128-gcm", "password": "plugin-password",
+            "network": "tcp", "plugin": plugin, "plugin_opts": "xor=5a"}
+    });
+    let client = |p: u16| {
+        json!({
+            "tag": "proxy", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p,
+                "method": "aes-128-gcm", "password": "plugin-password",
+                "plugin": plugin, "pluginOpts": "xor=5a"}]}
+        })
+    };
+    run_case("sip003-plugin-tcp", server, client).await?;
+
+    // SIP003 only forwards TCP: a plugin inbound with UDP enabled is rejected.
+    let bad: Config = serde_json::from_value(json!({
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+            "settings": {"method": "aes-128-gcm", "password": "p",
+                "network": "tcp,udp", "plugin": plugin}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("SIP003 inbound with UDP must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("SIP003"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn vless_encryption_config_is_validated() -> Result<()> {
+    let bad: Config = serde_json::from_value(json!({
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 443, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID}], "decryption": "mlkem768x25519plus.random.600s.AAAA"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("unsupported VLESS encryption mode must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("VLESS"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    loop {
+        let b = stream.read_u8().await?;
+        head.push(b);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(head);
+        }
+        anyhow::ensure!(head.len() < 64 * 1024, "HTTP head too large");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_inbound_reuses_upstream_connection() -> Result<()> {
+    init_logging();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = listener.local_addr()?;
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let body = b"keep-alive-body";
+                loop {
+                    let mut head = Vec::new();
+                    loop {
+                        let Ok(b) = socket.read_u8().await else {
+                            return;
+                        };
+                        head.push(b);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if socket.write_all(resp.as_bytes()).await.is_err()
+                        || socket.write_all(body).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.start().await?;
+    let proxy = running.addrs[0];
+
+    let mut client = TcpStream::connect(proxy).await?;
+    for i in 0..2 {
+        let req = format!(
+            "GET http://127.0.0.1:{}/path-{i} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            upstream_addr.port(),
+            upstream_addr.port()
+        );
+        client.write_all(req.as_bytes()).await?;
+        let head = read_http_head(&mut client).await?;
+        let text = String::from_utf8_lossy(&head);
+        anyhow::ensure!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected upstream response: {text}"
+        );
+        let mut body = [0u8; 15];
+        client.read_exact(&mut body).await?;
+        anyhow::ensure!(&body == b"keep-alive-body", "unexpected body");
+    }
+    anyhow::ensure!(
+        connections.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "upstream connection was not reused ({} connections)",
+        connections.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    drop(client);
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks5_outbound_udp_associate() -> Result<()> {
+    let server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}
+    });
+    run_udp_case("socks5-outbound-udp", server, |p| {
+        json!({
+            "tag": "proxy", "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p, "users": []}]}
+        })
+    })
+    .await
+}
+
+#[test]
+fn dynamic_users_vmess_trojan_and_shadowsocks() -> Result<()> {
+    use x_rust::protocol::shadowsocks::{SsInbound, SsMethod};
+    use x_rust::protocol::trojan::TrojanInbound;
+    use x_rust::protocol::users::DynamicUser;
+    use x_rust::protocol::vmess::VmessInbound;
+
+    let vmess = VmessInbound::new([[1u8; 16]]);
+    vmess.add_user(
+        "in",
+        &DynamicUser {
+            email: "v@example.com".into(),
+            secret: UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert_eq!(vmess.user_emails("in"), vec!["v@example.com".to_string()]);
+    vmess.remove_user("in", "v@example.com")?;
+    assert!(vmess.user_emails("in").is_empty());
+
+    let trojan = TrojanInbound::new(vec!["initial-password".to_string()]);
+    trojan.add_user(
+        "in",
+        &DynamicUser {
+            email: "t@example.com".into(),
+            secret: "dynamic-password".into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert_eq!(trojan.user_emails("in"), vec!["t@example.com".to_string()]);
+    trojan.remove_user("in", "t@example.com")?;
+    assert!(trojan.user_emails("in").is_empty());
+
+    let classic = SsInbound::new_multi(&[(SsMethod::Aes128Gcm, "initial".to_string())])?;
+    classic.add_user(
+        "in",
+        &DynamicUser {
+            email: "s@example.com".into(),
+            secret: "dynamic-aead-password".into(),
+            flow: None,
+            method: Some("aes-256-gcm".into()),
+        },
+    )?;
+    assert_eq!(classic.user_emails("in"), vec!["s@example.com".to_string()]);
+    classic.remove_user("in", "s@example.com")?;
+    assert!(classic.user_emails("in").is_empty());
+    assert!(classic
+        .add_user(
+            "in",
+            &DynamicUser {
+                email: "bad@example.com".into(),
+                secret: "x".into(),
+                flow: None,
+                method: Some("aes-128-cfb".into()),
+            },
+        )
+        .is_err());
+
+    let multi_2022 = SsInbound::new_2022_multi(
+        SsMethod::Ss2022Aes128Gcm,
+        "AAECAwQFBgcICQoLDA0ODw==",
+        &["EBESExQVFhcYGRobHB0eHw==".to_string()],
+    )?;
+    multi_2022.add_user(
+        "in",
+        &DynamicUser {
+            email: "p@example.com".into(),
+            secret: "ICEiIyQlJicoKSorLC0uLw==".into(),
+            flow: None,
+            method: Some("2022-blake3-aes-128-gcm".into()),
+        },
+    )?;
+    assert_eq!(
+        multi_2022.user_emails("in"),
+        vec!["p@example.com".to_string()]
+    );
+    multi_2022.remove_user("in", "p@example.com")?;
+    assert!(multi_2022.user_emails("in").is_empty());
+    Ok(())
+}
