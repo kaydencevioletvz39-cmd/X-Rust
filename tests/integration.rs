@@ -2680,3 +2680,68 @@ async fn routing_rule_user_matches_authenticated_email() -> Result<()> {
     server_running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routing_rule_attrs_matches_sniffed_http_method() -> Result<()> {
+    init_logging();
+    let echo = echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "srv", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": [{"id": UUID}], "decryption": "none"},
+            "streamSettings": {"network": "tcp", "security": "none"},
+            "sniffing": {"enabled": true, "destOverride": []}
+        }],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "block", "protocol": "blackhole"}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{"attrs": {":method": "POST"}, "outboundTag": "block"}]
+        }
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server.start().await?;
+    let port = server_running.addrs[0].port();
+
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                "users": [{"id": UUID, "encryption": "none"}]}]}}]
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    let proxy = client_running.addrs[0];
+
+    // A POST request is routed to blackhole by the sniffed `:method` attribute.
+    let post = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
+    let stream = socks_connect(proxy, echo).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    writer.write_all(post).await?;
+    let mut buf = [0u8; 64];
+    let blocked = match tokio::time::timeout(Duration::from_secs(3), reader.read(&mut buf)).await {
+        Ok(Ok(n)) => n == 0,
+        Ok(Err(_)) | Err(_) => true,
+    };
+    anyhow::ensure!(blocked, "POST request must be blocked by the attrs rule");
+    drop(writer);
+
+    // A GET request is not matched and reaches the echo server.
+    let get = b"GET /read HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let stream = socks_connect(proxy, echo).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    writer.write_all(get).await?;
+    let mut got = vec![0u8; get.len()];
+    tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
+        .await
+        .context("GET echo timed out")??;
+    anyhow::ensure!(got == get, "GET echo mismatch");
+
+    client_running.shutdown().await;
+    server_running.shutdown().await;
+    Ok(())
+}

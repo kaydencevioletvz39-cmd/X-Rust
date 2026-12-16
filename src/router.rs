@@ -2,8 +2,9 @@ use crate::address::Target;
 use crate::config::{RoutingConfig, RoutingRule};
 use crate::geodata::{GeoData, GeoIpEntry, GeoSite, SiteDomain, SiteType};
 use anyhow::{bail, Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -138,6 +139,25 @@ fn compile_regex(pattern: &str, rule: &str) -> Result<Regex> {
         .unicode(false)
         .build()
         .with_context(|| format!("invalid regexp in domain rule \"{rule}\": {pattern}"))
+}
+
+/// Xray compiles every `attrs` value as a regular expression (anchoring is up
+/// to the user), keys are lowercased when matched against the context.
+fn compile_attr_regex(pattern: &str, key: &str) -> Result<Regex> {
+    RegexBuilder::new(pattern)
+        .unicode(false)
+        .build()
+        .with_context(|| format!("invalid regexp in attrs rule for \"{key}\": {pattern}"))
+}
+
+/// Compiles an `attrs` expression: a bare value or `regexp:PATTERN`, matching
+/// Xray's common inline matcher syntax used elsewhere in this router.
+fn compile_attr_matcher(raw: &str, key: &str) -> Result<Regex> {
+    let pattern = match raw.strip_prefix("regexp:") {
+        Some(pattern) => pattern,
+        None => raw,
+    };
+    compile_attr_regex(pattern, key)
 }
 
 /// Compiles one `geosite.dat` domain entry. Invalid regexes (and entries with
@@ -307,6 +327,10 @@ struct CompiledRule {
     users: Vec<String>,
     user_regexps: Vec<Regex>,
     user_field: bool,
+    /// Xray `attrs`: every configured key must be present and its value must
+    /// match the configured regular expression.
+    attrs: BTreeMap<String, Regex>,
+    attrs_field: bool,
     source_ports: Vec<(u16, u16)>,
     source_port_field: bool,
     local_ips: Vec<IpMatcher>,
@@ -332,6 +356,8 @@ pub struct RouteContext {
     pub protocol: Option<&'static str>,
     /// Authenticated user's email, when the inbound reported one.
     pub user: Option<String>,
+    /// Extra routing attributes (HTTP method/path/headers when sniffing).
+    pub attrs: Option<BTreeMap<String, String>>,
 }
 
 fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
@@ -390,6 +416,7 @@ impl CompiledRule {
         let source_raw = extra.remove("source").or_else(|| extra.remove("sourceIP"));
         let protocol_raw = extra.remove("protocol");
         let user_raw = extra.remove("user");
+        let attrs_raw = extra.remove("attrs");
         let source_port_raw = extra.remove("sourcePort");
         let local_ip_raw = extra.remove("localIP");
         let local_port_raw = extra.remove("localPort");
@@ -400,7 +427,7 @@ impl CompiledRule {
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, port, network, inboundTag, outboundTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network, inboundTag, outboundTag)",
                 unsupported.join(", ")
             );
         }
@@ -464,6 +491,26 @@ impl CompiledRule {
             }
         }
         let user_field = !users.is_empty() || !user_regexps.is_empty();
+        let mut attrs = BTreeMap::new();
+        if let Some(raw) = attrs_raw {
+            let Value::Object(map) = raw else {
+                bail!("attrs must be an object mapping keys to regex values");
+            };
+            for (key, value) in map {
+                let expression = value
+                    .as_str()
+                    .with_context(|| format!("attrs value for \"{key}\" must be a string"))?;
+                let normalized = key.trim().to_ascii_lowercase();
+                if normalized.is_empty() {
+                    bail!("attrs rule must not contain an empty key");
+                }
+                attrs.insert(
+                    normalized.clone(),
+                    compile_attr_matcher(expression, &normalized)?,
+                );
+            }
+        }
+        let attrs_field = !attrs.is_empty();
         let source_port_field = source_port_raw.is_some();
         let source_ports = match &source_port_raw {
             Some(v) => parse_port_ranges(v)?,
@@ -497,12 +544,13 @@ impl CompiledRule {
             && !source_field
             && !protocol_field
             && !user_field
+            && !attrs_field
             && !source_port_field
             && !local_ip_field
             && !local_port_field
         {
             bail!(
-                "routing rule has no supported condition (domain, ip, source, sourcePort, localIP, localPort, protocol, user, port, network or inboundTag); \
+                "routing rule has no supported condition (domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network or inboundTag); \
                  a rule without conditions would match all traffic"
             );
         }
@@ -533,6 +581,8 @@ impl CompiledRule {
             users,
             user_regexps,
             user_field,
+            attrs,
+            attrs_field,
             source_ports,
             source_port_field,
             local_ips,
@@ -625,6 +675,23 @@ impl CompiledRule {
                 && !self.user_regexps.iter().any(|re| re.is_match(user))
             {
                 return false;
+            }
+        }
+        if self.attrs_field {
+            // Xray lowercases context keys before matching, so header names
+            // are case-insensitive here. Without attributes no match.
+            let Some(attributes) = ctx.attrs.as_ref() else {
+                return false;
+            };
+            let lowered: BTreeMap<String, &str> = attributes
+                .iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.as_str()))
+                .collect();
+            for (key, regex) in &self.attrs {
+                match lowered.get(key) {
+                    Some(value) if regex.is_match(value) => {}
+                    _ => return false,
+                }
             }
         }
         if !self.network.is_empty()
@@ -981,6 +1048,7 @@ mod tests {
             protocol: None,
             user: None,
             local: None,
+            attrs: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -992,6 +1060,7 @@ mod tests {
             protocol: None,
             user: None,
             local: None,
+            attrs: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &other)
@@ -1019,6 +1088,7 @@ mod tests {
             protocol: Some("http1"),
             user: None,
             local: None,
+            attrs: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -1036,6 +1106,7 @@ mod tests {
             protocol: Some("tls"),
             user: None,
             local: None,
+            attrs: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &tls)
@@ -1337,6 +1408,7 @@ mod tests {
             protocol: None,
             user: email.map(str::to_owned),
             local: None,
+            attrs: None,
         };
         for email in ["alice@example.com", "bob@example.org"] {
             assert_eq!(
@@ -1371,6 +1443,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attrs_rules_match_xray_style_regular_expressions() {
+        let mut rule = RoutingRule {
+            outbound_tag: Some("block".into()),
+            ..Default::default()
+        };
+        rule.extra.insert(
+            "attrs".into(),
+            json!({":method": "POST", ":path": "^/api/v[0-9]+/", "X-Custom": "peach"}),
+        );
+        let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
+        let ctx = |method: &str, path: &str, header: &str| RouteContext {
+            source: None,
+            local: None,
+            protocol: None,
+            user: None,
+            attrs: Some(BTreeMap::from([
+                (":method".to_owned(), method.to_owned()),
+                (":path".to_owned(), path.to_owned()),
+                ("x-custom".to_owned(), header.to_owned()),
+            ])),
+        };
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx("POST", "/api/v2/users", "peach")
+            )
+            .await,
+            "block"
+        );
+        // Every configured key must be present and match; Xray regexps are
+        // unanchored by default, so "POSTED" also matches "POST".
+        for bad in [
+            ctx("GET", "/api/v2/users", "peach"),
+            ctx("POST", "/other", "peach"),
+            ctx("POST", "/api/v2/users", "pear"),
+        ] {
+            assert_eq!(
+                r.select_async_with(&target("example.com", 80), "in", &bad)
+                    .await,
+                "proxy"
+            );
+        }
+        // No attributes in context never matches an attrs-only rule.
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &RouteContext::default())
+                .await,
+            "proxy"
+        );
+
+        // `regexp:` is accepted as an explicit inline prefix.
+        let mut explicit = RoutingRule {
+            outbound_tag: Some("explicit".into()),
+            ..Default::default()
+        };
+        explicit
+            .extra
+            .insert("attrs".into(), json!({":path": "regexp:/download$"}));
+        let r = Router::new(&routing("AsIs", vec![explicit]), "proxy".into()).unwrap();
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx("GET", "/download", "none")
+            )
+            .await,
+            "explicit"
+        );
+    }
+
+    #[test]
+    fn invalid_attrs_rules_are_errors() {
+        let bad = |value: serde_json::Value| {
+            let mut rule = RoutingRule {
+                outbound_tag: Some("x".into()),
+                ..Default::default()
+            };
+            rule.extra.insert("attrs".into(), value);
+            Router::new(&routing("AsIs", vec![rule]), "proxy".into())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad(json!("value")).contains("attrs must be an object"));
+        assert!(bad(json!({":path": 123})).contains("must be a string"));
+        assert!(bad(json!({":path": "("})).contains("invalid regexp in attrs"));
+    }
+
+    #[tokio::test]
     async fn source_port_and_local_address_rules_match() {
         let make = |key: &str, value: serde_json::Value| -> Router {
             let mut rule = RoutingRule {
@@ -1385,6 +1545,7 @@ mod tests {
             local: local.map(|s| s.parse().unwrap()),
             protocol: None,
             user: None,
+            attrs: None,
         };
         let src = Some("1.2.3.4:1500");
         let loc = Some("192.168.1.20:8443");

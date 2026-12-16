@@ -735,6 +735,7 @@ pub async fn serve(
                                 protocol: None,
                                 user: email.clone(),
                                 local: None,
+                                attrs: None,
                             },
                             )
                             .await;
@@ -796,6 +797,7 @@ pub async fn serve(
                                 protocol: None,
                                 user: email.clone(),
                                 local: None,
+                                attrs: None,
                             },
                             )
                             .await;

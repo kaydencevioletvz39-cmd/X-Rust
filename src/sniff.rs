@@ -9,6 +9,7 @@
 use crate::address::{Address, Target};
 use crate::config::SniffingConfig;
 use crate::router::Cidr;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -39,31 +40,73 @@ pub struct SniffResult {
     /// Lowercased, trailing-dot-trimmed host name (or IP string).
     pub domain: String,
     pub port: Option<u16>,
+    /// Xray-style routing attributes from the sniffed request. HTTP exposes
+    /// `:method`, `:path` (request target, including any query), `:host`, and
+    /// every request header under its lowercased name. TLS exposes none.
+    pub attrs: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+struct HttpHead {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+}
+
+impl HttpHead {
+    fn attrs(&self) -> BTreeMap<String, String> {
+        let mut attrs = self.headers.clone();
+        attrs.insert(":method".to_owned(), self.method.to_ascii_uppercase());
+        attrs.insert(":path".to_owned(), self.target.clone());
+        if let Some(host) = self.headers.get("host") {
+            attrs.insert(":host".to_owned(), host.clone());
+        }
+        attrs
+    }
 }
 
 /// Parses an HTTP/1.x request head when it is complete in `data`.
 ///
-/// Recognises the common methods; requires a `Host` header. Returns `None`
-/// when the data is not (yet) recognisably HTTP or is incomplete.
-pub fn sniff_http(data: &[u8]) -> Option<SniffResult> {
+/// Recognises the common methods. Returns `None` when the data is not (yet)
+/// recognisably HTTP or is incomplete. A `Host` header is not required here
+/// so [`sniff_attrs`] can still expose method/path for partial heads.
+fn parse_http_head(data: &[u8]) -> Option<HttpHead> {
     let end = data.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let head = &data[..end];
     let first_line = head.split(|&b| b == b'\n').next()?;
-    let mut parts = first_line.split(|&b| b == b' ');
-    let method = parts.next()?;
+    let mut parts = first_line.split(|&b| b == b' ').filter(|p| !p.is_empty());
+    let method = String::from_utf8_lossy(parts.next()?).into_owned();
     if !["GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "CONNECT"]
         .iter()
-        .any(|m| method.eq_ignore_ascii_case(m.as_bytes()))
+        .any(|m| method.eq_ignore_ascii_case(m))
     {
         return None;
     }
+    let target = String::from_utf8_lossy(parts.next()?).into_owned();
     let text = String::from_utf8_lossy(head);
-    let host = text.lines().skip(1).find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case("Host")
-            .then(|| v.trim().to_owned())
-    })?;
+    let mut headers = BTreeMap::new();
+    for line in text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                headers.insert(key, v.trim().to_owned());
+            }
+        }
+    }
+    Some(HttpHead {
+        method,
+        target,
+        headers,
+    })
+}
+
+/// Parses an HTTP/1.x request head when it is complete in `data`.
+///
+/// Recognises the common methods and requires a `Host` header. Returns `None`
+/// when the data is not (yet) recognisably HTTP or is incomplete.
+pub fn sniff_http(data: &[u8]) -> Option<SniffResult> {
+    let head = parse_http_head(data)?;
+    let host = head.headers.get("host")?.clone();
     if host.is_empty() {
         return None;
     }
@@ -83,7 +126,22 @@ pub fn sniff_http(data: &[u8]) -> Option<SniffResult> {
         protocol: SniffProtocol::Http,
         domain,
         port,
+        attrs: head.attrs(),
     })
+}
+
+/// Extracts Xray-style routing attributes from a sniffed first packet.
+///
+/// For HTTP the map contains `:method` (uppercased), `:path` (request target,
+/// including any query), `:host`, and every request header with a lowercased
+/// key. TLS carries no attributes and yields an empty map.
+pub fn sniff_attrs(protocol: SniffProtocol, data: &[u8]) -> BTreeMap<String, String> {
+    match protocol {
+        SniffProtocol::Http => parse_http_head(data)
+            .map(|head| head.attrs())
+            .unwrap_or_default(),
+        SniffProtocol::Tls => BTreeMap::new(),
+    }
 }
 
 /// Parses a TLS ClientHello record (type 0x16, legacy version 0x03xx) from
@@ -155,6 +213,7 @@ pub fn sniff_tls(data: &[u8]) -> Option<SniffResult> {
                 protocol: SniffProtocol::Tls,
                 domain,
                 port: None,
+                attrs: BTreeMap::new(),
             });
         }
         p = end;
@@ -305,6 +364,16 @@ mod tests {
         assert_eq!(r.protocol, SniffProtocol::Http);
         assert_eq!(r.domain, "example.com");
         assert_eq!(r.port, Some(8080));
+        assert_eq!(r.attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(r.attrs.get(":path").map(String::as_str), Some("/path"));
+        assert_eq!(
+            r.attrs.get(":host").map(String::as_str),
+            Some("Example.COM:8080")
+        );
+        assert_eq!(
+            r.attrs.get("host").map(String::as_str),
+            Some("Example.COM:8080")
+        );
 
         let head = b"POST / HTTP/1.1\r\nHost: example.com.\r\n\r\n";
         let r = sniff_http(head).unwrap();
@@ -312,6 +381,28 @@ mod tests {
         assert_eq!(r.port, None);
         assert!(sniff_http(b"NOTAHTTP / HTTP/1.1\r\nHost: x\r\n\r\n").is_none());
         assert!(sniff_http(b"GET / HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn sniff_attrs_exposes_xray_http_attributes() {
+        let head = b"post /search?q=x%20y HTTP/1.1\r\nHost: example.com\r\nX-Custom: Value\r\n\r\n";
+        let attrs = sniff_attrs(SniffProtocol::Http, head);
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("POST"));
+        assert_eq!(
+            attrs.get(":path").map(String::as_str),
+            Some("/search?q=x%20y")
+        );
+        assert_eq!(attrs.get(":host").map(String::as_str), Some("example.com"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("Value"));
+
+        // Xray's sniffer still supplies attributes when no Host header exists
+        // (plain-HTTP inbound routing); `sniff_http` itself keeps requiring one.
+        let no_host = b"GET /only-path HTTP/1.1\r\n\r\n";
+        let attrs = sniff_attrs(SniffProtocol::Http, no_host);
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/only-path"));
+        assert!(!attrs.contains_key(":host"));
+        assert!(sniff_attrs(SniffProtocol::Http, b"garbage").is_empty());
+        assert!(sniff_attrs(SniffProtocol::Tls, head).is_empty());
     }
 
     fn tls_hello_with_sni(sni: &[u8]) -> Vec<u8> {

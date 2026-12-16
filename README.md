@@ -38,6 +38,7 @@
 | SOCKS5 / SOCKS4 / SOCKS4a | ✅ | ✅（SOCKS5） | CONNECT 与 SOCKS5 `UDP ASSOCIATE` 双向通过；SOCKS5 出站 UDP 支持 freedom / VLESS / VMess / Trojan / Mux |
 | HTTP 代理（CONNECT + 明文 HTTP 转发，可选 Basic 认证） | ✅ | ✅（CONNECT） | 双向通过；明文转发按 HTTP 帧边界处理，支持客户端 keep-alive 与上游连接复用 |
 | freedom / blackhole 出站 | — | ✅ | freedom 支持 `settings.domainStrategy`（AsIs/UseIP/UseIPv4/UseIPv6/UseIPv4v6/UseIPv6v4 及 Force* 变体，按策略过滤/排序系统解析结果并依次尝试连接，未知值报错）与出站 `sendThrough`（绑定源 IP；空/`0.0.0.0`/`::` 视为不绑定；非 freedom 出站使用 `sendThrough` 报错）；blackhole 已实现但无独立用例 |
+| selector / fallback / load-balance 出站 | — | ✅ | 委托到同实例内其它出站 tag：`selector`（可选 `default`，默认取第一项）、`fallback`（TCP dial 按顺序尝试候选项直至成功）、`load-balance`（`loadbalance` 别名，轮询）；校验空列表、重复/未知/自引用 tag，委托链有深度上限防环；UDP/非 dial 场景取首个候选（无 URLTest 延迟探测） |
 
 ### 传输与安全
 
@@ -70,13 +71,14 @@
 - `localIP` / `localPort`：入站监听侧地址与端口，语法分别与 `ip` / `port` 相同
 - `protocol`：嗅探出的内容协议前缀（`http` 可命中 `http1`，`tls` 命中 TLS；需开启 sniffing）
 - `user`：已认证用户的 email（精确匹配或 `regexp:` 正则；无认证用户时不命中）
+- `attrs`：嗅探出的 HTTP 属性对象（键小写；值为正则，兼容 `regexp:` 前缀；每个键都必须存在且匹配，如 `{":method": "POST"}`；无嗅探属性时不命中）
 - `port`：数字、`80,443,8000-9000`、数组
 - `network`：`tcp` / `raw` / `udp`
 - `inboundTag`、`outboundTag`
 
 入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名可按 `destOverride` 覆盖路由目标（拨号目标按 `routeOnly` 决定），首包通过 replay 流完整回注，不丢数据。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
 
-`geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
+`geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（`:method` / `:path` / `:host` 与小写 header 名）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
 ## 快速开始
 
@@ -377,8 +379,8 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **150 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
-| `cargo test --test integration` | **37 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由） |
+| `cargo test --lib` | **158 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --test integration` | **38 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
 | `cargo fmt --all --check` | 通过 |
@@ -502,8 +504,8 @@ scripts/
 - **Shadowsocks**：2022 relay 服务端已实现（`clients[].address` / `port`，TCP 与 UDP；只支持 AES 两种方法，与 Xray 一致）；SIP003 外部插件（`plugin` / `plugin_opts`）已实现，仅转发 TCP。legacy stream 与 `none` 仍只支持单用户（Xray v26 已不接受这些方法）。
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door（只支持作为 `api` 入站提供 gRPC；端口转发、followRedirect、REDIRECT/TPROXY 均未实现，其它 `dokodemo-door` 入站在 `check` 阶段报错）、HTTP 透明代理。
-- **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、反向代理。没有 Routing、Commander、Observatory、Reflection 服务；`statsUserOnline` 不生效（`handshake` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已生效）。
-- **路由**：fake DNS、`attrs` 等路由条件、`ext:` 外部数据文件；sniffing 仅支持 TCP 首包 HTTP Host / TLS SNI（无 QUIC/BT/FakeDNS），因此 `protocol` matcher 仅能识别 `http` / `tls`。
+- **出站/控制面**：DNS 出站与 DNS 服务、loopback、URLTest（延迟探测）、observatory、反向代理。selector / fallback / load-balance 已实现基础委托（fallback 仅在 TCP dial 顺序尝试，UDP 取首个候选；selector 无 API 动态切换）。没有 Routing、Commander、Observatory、Reflection 服务；`statsUserOnline` 不生效（`handshake` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已生效）。
+- **路由**：fake DNS、`ext:` 外部数据文件、`vlessRoute` / `process` / `localOS` / `webhook` 条件；sniffing 仅支持 TCP 首包 HTTP Host / TLS SNI（无 QUIC/BT/FakeDNS），因此 `protocol` matcher 仅能识别 `http` / `tls`，`attrs` 仅提供 HTTP 属性（`:method` / `:path` / `:host` 与请求头）。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE（入站与出站）、freedom UDP、VLESS 直连 UDP、VMess UDP（command 2，逐记录一个数据报）、Trojan UDP（入站与出站，每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户/relay）、Mux.Cool/XUDP 子流上的 UDP；HTTP 代理的 UDP 不存在。
 
 ### 传输与安全
@@ -511,7 +513,7 @@ scripts/
 - **传输**：Hysteria2、MASQUE、xdrive、XTLS Vision 的 finalmask 扩展（`udp` 侧 mask、`header-custom` 的 `transform` 表达式、`sudoku`/`xmc`/`noise`/`salamander` 等）未实现；XHTTP 的 `xmux`、`downloadSettings`、HTTP/3 与自定义 `xPaddingObfsMode` 未实现，且仅支持 HTTP/1.1。
 - XHTTP `stream-up`/`stream-one` 已与 Xray 26.11.9 **双向互通**：X-Rust 客户端在每个 XHTTP 请求上带 `Connection: close`（与 Xray 客户端一致），Xray 服务端因此会持续读取上传流。Xray 1.8.20 的 `splithttp` 没有 `mode` 字段，所以这两个模式只在 Xray 26+ 上验证。
 - Xray v1.8.20 的 `splithttp` 服务端即使配置了 TLS 也只提供明文 HTTP（Xray 自身客户端也报 `server gave HTTP response to HTTPS client`），因此 XHTTP+TLS 的互通只在 Xray v26 上验证；`mKCP`/`QUIC`/`h2` 则只在 v1.8.20 上验证（v26 已移除 QUIC 与 h2，v26 的 mKCP 不带 header/seed）。
-- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端不拨号/回放 dest 的 server flight（自造 ServerHello 与 EncryptedExtensions），抗主动探测能力弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
+- **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端的未认证/probe fallback 已改为连接 dest 并流式回放真实 server flight；已认证的 REALITY 客户端仍使用自造 server flight（未实现抓取并改写 dest flight），抗主动探测能力仍弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
 
 ### 已知限制与注意事项
 

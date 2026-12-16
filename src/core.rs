@@ -23,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -152,6 +152,56 @@ enum OutboundKind {
         server: Target,
         credentials: Option<(String, String)>,
     },
+    /// Xray-style selector: one outbound tag is active at a time.
+    Selector {
+        outbounds: Vec<String>,
+        default: Option<String>,
+    },
+    /// Ordered TCP failover across sibling outbound tags.
+    Fallback {
+        outbounds: Vec<String>,
+    },
+    /// Round-robin delegation across sibling outbound tags.
+    LoadBalance {
+        outbounds: Vec<String>,
+        counter: AtomicUsize,
+    },
+}
+
+impl OutboundKind {
+    /// Tags this outbound delegates to, plus the selector's configured
+    /// default tag (which is required to be one of the listed tags).
+    fn delegate_candidates(&self) -> Option<(&[String], Option<&str>)> {
+        match self {
+            Self::Selector { outbounds, default } => Some((outbounds, default.as_deref())),
+            Self::Fallback { outbounds } | Self::LoadBalance { outbounds, .. } => {
+                Some((outbounds, None))
+            }
+            _ => None,
+        }
+    }
+
+    fn select_delegate(&self) -> Option<&str> {
+        match self {
+            Self::Selector { outbounds, default } => {
+                Some(default.as_deref().unwrap_or_else(|| outbounds[0].as_str()))
+            }
+            Self::Fallback { outbounds } => Some(outbounds[0].as_str()),
+            Self::LoadBalance { outbounds, counter } => {
+                let index = counter.fetch_add(1, Ordering::Relaxed) % outbounds.len();
+                Some(outbounds[index].as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Fallback outbound candidates, used for ordered TCP failover.
+fn fallback_candidates(kind: &OutboundKind) -> Option<&[String]> {
+    match kind {
+        OutboundKind::Fallback { outbounds } => Some(outbounds),
+        _ => None,
+    }
 }
 
 /// Xray freedom outbound `domainStrategy` (system resolver only: Force*
@@ -1127,6 +1177,77 @@ fn fallback_proxy_header(
     }
 }
 
+/// Shared settings parser for the selector, fallback and load-balance
+/// outbounds. Every candidate must be a non-empty string; duplicate tags are
+/// rejected so that selection stays deterministic. Runtime tag existence is
+/// checked after all outbounds have been built.
+fn delegate_outbound_tags(
+    settings: &Value,
+    protocol: &str,
+    tag: &str,
+    allow_default: bool,
+) -> Result<(Vec<String>, Option<String>)> {
+    let raw = json_array(settings, "outbounds");
+    if raw.is_empty() {
+        bail!("{protocol} outbound \"{tag}\" requires a non-empty \"outbounds\" array");
+    }
+    let mut outbounds = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for (idx, item) in raw.iter().enumerate() {
+        let name = item.as_str().map(str::trim).unwrap_or("");
+        if name.is_empty() {
+            bail!("{protocol} outbound \"{tag}\" has an empty outbounds[{idx}] tag");
+        }
+        if !seen.insert(name) {
+            bail!("{protocol} outbound \"{tag}\" lists duplicate outbound tag \"{name}\"");
+        }
+        outbounds.push(name.to_owned());
+    }
+    let default = match settings.get("default") {
+        Some(Value::String(s)) if allow_default => {
+            let s = s.trim();
+            if s.is_empty() {
+                None
+            } else if !seen.contains(s) {
+                bail!("selector outbound \"{tag}\" default \"{s}\" is not listed in outbounds");
+            } else {
+                Some(s.to_owned())
+            }
+        }
+        Some(Value::Null) | None => None,
+        Some(Value::String(s)) => {
+            bail!("outbound \"{tag}\" default \"{s}\" is only valid on selector outbounds")
+        }
+        Some(_) => bail!("outbound \"{tag}\" default must be a string"),
+    };
+    Ok((outbounds, default))
+}
+
+/// Picks one delegate tag for selector / fallback / load-balance outbounds.
+/// Delegation is bounded by the number of configured outbounds; the selected
+/// sibling outbound owns its own mux pool and its own fallback chain.
+fn resolve_outbound_delegation<'a>(
+    outbounds: &'a [Outbound],
+    tag: &'a str,
+) -> Result<(&'a Outbound, &'a str)> {
+    let mut outbound = outbounds
+        .iter()
+        .find(|o| o.tag == tag)
+        .with_context(|| format!("outbound \"{tag}\" not found"))?;
+    let mut current_tag = tag;
+    for _ in 0..outbounds.len() {
+        let Some(next_tag) = outbound.kind.select_delegate() else {
+            return Ok((outbound, current_tag));
+        };
+        current_tag = next_tag;
+        outbound = outbounds
+            .iter()
+            .find(|o| o.tag == current_tag)
+            .with_context(|| format!("outbound \"{current_tag}\" not found"))?;
+    }
+    bail!("outbound delegation cycle detected at \"{current_tag}\"")
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     validate_sniffing(cfg.sniffing.as_ref())?;
@@ -1486,8 +1607,24 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             let credentials = first_credential(json_array(server, "users"));
             OutboundKind::Http { server: target, credentials }
         }
+        "selector" => {
+            let (outbounds, default) = delegate_outbound_tags(settings, "selector", &tag, true)?;
+            OutboundKind::Selector { outbounds, default }
+        }
+        "fallback" => {
+            let (outbounds, _) = delegate_outbound_tags(settings, "fallback", &tag, false)?;
+            OutboundKind::Fallback { outbounds }
+        }
+        "load-balance" | "loadbalance" => {
+            let (outbounds, _) =
+                delegate_outbound_tags(settings, "load-balance", &tag, false)?;
+            OutboundKind::LoadBalance {
+                outbounds,
+                counter: AtomicUsize::new(0),
+            }
+        }
         other => bail!(
-            "outbound protocol \"{other}\" is not supported by this build (supported: freedom, blackhole, vless, vmess, trojan, shadowsocks, socks, http)"
+            "outbound protocol \"{other}\" is not supported by this build (supported: freedom, blackhole, vless, vmess, trojan, shadowsocks, socks, http, selector, fallback, load-balance)"
         ),
     };
     let send_through = parse_send_through(cfg.send_through.as_deref())?;
@@ -1519,6 +1656,29 @@ impl Instance {
         }
         if outbounds.is_empty() {
             bail!("configuration needs at least one outbound");
+        }
+        for outbound in &outbounds {
+            if let Some((candidates, default)) = outbound.kind.delegate_candidates() {
+                for candidate in candidates {
+                    if candidate == &outbound.tag {
+                        bail!("outbound \"{}\" cannot delegate to itself", outbound.tag);
+                    }
+                    if !tags.contains(candidate) {
+                        bail!(
+                            "outbound \"{}\" references unknown outbound tag \"{candidate}\"",
+                            outbound.tag
+                        );
+                    }
+                }
+                if let Some(default) = default {
+                    if !candidates.iter().any(|tag| tag == default) {
+                        bail!(
+                            "outbound \"{}\" default \"{default}\" is not in outbounds",
+                            outbound.tag
+                        );
+                    }
+                }
+            }
         }
         let default_outbound = outbounds[0].tag.clone();
         // Xray serves the API through an outbound named after `api.tag` and a
@@ -1931,12 +2091,43 @@ impl Instance {
         self.logs.log_access(&line);
     }
 
-    pub(crate) async fn dial(&self, tag: &str, target: &Target) -> Result<BoxStream> {
-        let outbound = self
-            .outbounds
-            .iter()
-            .find(|o| o.tag == tag)
-            .with_context(|| format!("outbound \"{tag}\" not found"))?;
+    pub(crate) fn dial<'a>(
+        &'a self,
+        tag: &'a str,
+        target: &'a Target,
+    ) -> impl std::future::Future<Output = Result<BoxStream>> + 'a {
+        Box::pin(async move { self.dial_inner(tag, target).await })
+    }
+
+    fn dial_inner<'a>(
+        &'a self,
+        tag: &'a str,
+        target: &'a Target,
+    ) -> impl std::future::Future<Output = Result<BoxStream>> + 'a {
+        Box::pin(async move { self.dial_inner_step(tag, target).await })
+    }
+
+    async fn dial_inner_step(&self, tag: &str, target: &Target) -> Result<BoxStream> {
+        let (outbound, tag) = resolve_outbound_delegation(&self.outbounds, tag)?;
+        if let Some(candidates) = fallback_candidates(&outbound.kind) {
+            let mut last_error: Option<anyhow::Error> = None;
+            for candidate in candidates {
+                match self.dial_inner(candidate, target).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => {
+                        tracing::debug!(
+                            outbound = %tag,
+                            candidate = %candidate,
+                            error = %format!("{error:#}"),
+                            "fallback candidate dial failed"
+                        );
+                        last_error = Some(error);
+                    }
+                }
+            }
+            return Err(last_error
+                .unwrap_or_else(|| anyhow!("fallback outbound \"{tag}\" has no candidates")));
+        }
         if outbound.mux.is_some() && !mux::is_mux_target(target) {
             let client = self.mux_client(outbound, false).await?;
             return client.open_stream(target).await;
@@ -2026,15 +2217,16 @@ impl Instance {
                 let stream = transport::connect(server, stream_cfg).await?;
                 crate::protocol::http::connect(stream, target, credentials.clone()).await
             }
+            OutboundKind::Selector { .. }
+            | OutboundKind::Fallback { .. }
+            | OutboundKind::LoadBalance { .. } => {
+                unreachable!("delegating outbounds are resolved before dispatch")
+            }
         }
     }
 
     pub(crate) async fn dial_udp(&self, tag: &str, target: &Target) -> Result<UdpTunnel> {
-        let outbound = self
-            .outbounds
-            .iter()
-            .find(|o| o.tag == tag)
-            .with_context(|| format!("outbound \"{tag}\" not found"))?;
+        let (outbound, tag) = resolve_outbound_delegation(&self.outbounds, tag)?;
         if let Some(settings) = &outbound.mux {
             let mode = if target.port == 443 {
                 settings.udp443
@@ -2175,9 +2367,14 @@ impl Instance {
                     target: target.clone(),
                 })
             }
-            _ => bail!(
+            OutboundKind::Http { .. } => bail!(
                 "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, vmess, shadowsocks, trojan, socks5)"
             ),
+            OutboundKind::Selector { .. }
+            | OutboundKind::Fallback { .. }
+            | OutboundKind::LoadBalance { .. } => {
+                unreachable!("delegating outbounds are resolved before dispatch")
+            }
         }
     }
 
@@ -2277,11 +2474,12 @@ impl Instance {
                                 &target,
                                 &inbound.tag,
                                 &crate::router::RouteContext {
-                                source: Some(peer),
-                                protocol: None,
-                                user: None,
-                                local: None,
-                            },
+                                    source: Some(peer),
+                                    protocol: None,
+                                    user: None,
+                                    local: None,
+                                    attrs: None,
+                                },
                             )
                             .await
                             .to_owned();
@@ -2625,6 +2823,7 @@ impl Instance {
                             protocol: None,
                             user: email.clone(),
                             local: None,
+                            attrs: None,
                         },
                     )
                     .await
@@ -2945,7 +3144,8 @@ impl Instance {
         } else {
             (target, stream, None)
         };
-        let sniff_protocol = sniff_result.map(|r| r.protocol.as_str());
+        let sniff_protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
+        let sniff_attrs = sniff_result.map(|r| r.attrs);
         let out_tag = self
             .router
             .select_async_with(
@@ -2956,6 +3156,7 @@ impl Instance {
                     protocol: sniff_protocol,
                     user: email.clone(),
                     local,
+                    attrs: sniff_attrs,
                 },
             )
             .await
@@ -3167,6 +3368,7 @@ impl Instance {
                                     protocol: None,
                                     user: decoded.email.clone(),
                                     local: None,
+                                    attrs: None,
                                 },
                             )
                             .await
@@ -3807,5 +4009,161 @@ mod tests {
             FreedomResolve::PreferV6
         );
         assert!(FreedomResolve::parse("Bogus").is_err());
+    }
+
+    fn instance_with_outbounds(outbounds: Value) -> Arc<Instance> {
+        let config: Config = serde_json::from_value(json!({
+            "inbounds": [],
+            "outbounds": outbounds,
+        }))
+        .unwrap();
+        Arc::new(Instance::from_config(config).unwrap())
+    }
+
+    #[test]
+    fn delegate_outbounds_are_validated_after_build() {
+        let ok = instance_with_outbounds(json!([
+            {
+                "tag": "selector", "protocol": "selector",
+                "settings": {"outbounds": ["b", "a"], "default": "a"}
+            },
+            {"tag": "a", "protocol": "blackhole", "settings": {}},
+            {"tag": "b", "protocol": "blackhole", "settings": {}},
+            {
+                "tag": "fallback", "protocol": "fallback",
+                "settings": {"outbounds": ["a", "b"]}
+            },
+            {
+                "tag": "lb", "protocol": "load-balance",
+                "settings": {"outbounds": ["a", "b"]}
+            },
+            {
+                "tag": "lb-alias", "protocol": "loadbalance",
+                "settings": {"outbounds": ["a", "b"]}
+            },
+        ]));
+        assert_eq!(
+            ok.outbound_tags(),
+            vec!["selector", "a", "b", "fallback", "lb", "lb-alias"]
+        );
+
+        let config = |outbounds: Value| -> serde_json::Result<Config> {
+            serde_json::from_value(json!({
+                "inbounds": [],
+                "outbounds": [
+                    {"tag": "a", "protocol": "blackhole", "settings": {}},
+                    outbounds,
+                ],
+            }))
+        };
+        let from = |outbounds: Value| {
+            Instance::from_config(config(outbounds).unwrap())
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        assert!(from(json!({
+            "tag": "sel", "protocol": "selector",
+            "settings": {"outbounds": ["a"], "default": "missing"}
+        }))
+        .unwrap()
+        .contains("default"));
+        assert!(from(json!({
+            "tag": "sel", "protocol": "selector",
+            "settings": {"outbounds": ["missing"]}
+        }))
+        .unwrap()
+        .contains("unknown outbound tag"));
+        assert!(from(json!({
+            "tag": "sel", "protocol": "selector",
+            "settings": {"outbounds": ["sel"]}
+        }))
+        .unwrap()
+        .contains("itself"));
+        assert!(from(json!({
+            "tag": "sel", "protocol": "selector",
+            "settings": {"outbounds": []}
+        }))
+        .unwrap()
+        .contains("non-empty"));
+        assert!(from(json!({
+            "tag": "sel", "protocol": "selector",
+            "settings": {"outbounds": ["a", "a"]}
+        }))
+        .unwrap()
+        .contains("duplicate"));
+        assert!(from(json!({
+            "tag": "lb", "protocol": "load-balance",
+            "settings": {"outbounds": ["a"], "default": "a"}
+        }))
+        .unwrap()
+        .contains("only valid on selector"));
+    }
+
+    #[test]
+    fn load_balance_selects_candidates_in_round_robin_order() {
+        let instance = instance_with_outbounds(json!([
+            {
+                "tag": "lb", "protocol": "loadbalance",
+                "settings": {"outbounds": ["a", "b", "c"]}
+            },
+            {"tag": "a", "protocol": "blackhole", "settings": {}},
+            {"tag": "b", "protocol": "blackhole", "settings": {}},
+            {"tag": "c", "protocol": "blackhole", "settings": {}},
+        ]));
+        let lb = instance.outbounds.iter().find(|o| o.tag == "lb").unwrap();
+        let selected: Vec<&str> = (0..5).map(|_| lb.kind.select_delegate().unwrap()).collect();
+        assert_eq!(selected, ["a", "b", "c", "a", "b"]);
+        let selector = instance_with_outbounds(json!([
+            {
+                "tag": "sel", "protocol": "selector",
+                "settings": {"outbounds": ["a", "b"], "default": "b"}
+            },
+            {"tag": "a", "protocol": "blackhole", "settings": {}},
+            {"tag": "b", "protocol": "blackhole", "settings": {}},
+        ]));
+        let sel = selector.outbounds.iter().find(|o| o.tag == "sel").unwrap();
+        assert_eq!(sel.kind.select_delegate(), Some("b"));
+        let fallback = instance_with_outbounds(json!([
+            {
+                "tag": "fb", "protocol": "fallback",
+                "settings": {"outbounds": ["a", "b"]}
+            },
+            {"tag": "a", "protocol": "blackhole", "settings": {}},
+            {"tag": "b", "protocol": "blackhole", "settings": {}},
+        ]));
+        let fb = fallback.outbounds.iter().find(|o| o.tag == "fb").unwrap();
+        assert_eq!(fb.kind.select_delegate(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn delegating_outbounds_dial_the_selected_outbound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::from_host_port("127.0.0.1", listener.local_addr().unwrap().port());
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let instance = instance_with_outbounds(json!([
+            {
+                "tag": "sel", "protocol": "selector",
+                "settings": {"outbounds": ["direct", "blocked"], "default": "direct"}
+            },
+            {
+                "tag": "lb", "protocol": "load-balance",
+                "settings": {"outbounds": ["blocked", "direct"]}
+            },
+            {
+                "tag": "fb", "protocol": "fallback",
+                "settings": {"outbounds": ["blocked", "direct"]}
+            },
+            {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "blocked", "protocol": "blackhole", "settings": {}},
+        ]));
+        let stream = instance.dial("sel", &target).await.unwrap();
+        drop(stream);
+        let _ = accept.await;
+
+        assert!(instance.dial("lb", &target).await.is_err());
+        assert!(instance.dial_udp("lb", &target).await.is_ok());
+        assert!(instance.dial_udp("fb", &target).await.is_err());
     }
 }
