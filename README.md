@@ -66,8 +66,10 @@
 - `domain`：`domain:` / `full:` / `keyword:` / 裸域名 / `regexp:` / `dotless:` / `geosite:CODE[@attr...]`
 - `ip`：CIDR、单个 IP、`geoip:CODE`（`!` 前缀反转）
 - `port`：数字、`80,443,8000-9000`、数组
-- `network`：仅 tcp/raw
+- `network`：`tcp` / `raw` / `udp`
 - `inboundTag`、`outboundTag`
+
+入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名可按 `destOverride` 覆盖路由目标（拨号目标按 `routeOnly` 决定），首包通过 replay 流完整回注，不丢数据。`metadataOnly` 配置被接受但无效果（未实现 FakeDNS），QUIC / BitTorrent sniffing 仍未实现。
 
 `geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` / `attrs` 等需要内容嗅探或不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
@@ -369,8 +371,8 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **143 passed**（含 geosite/geoip 解析、source 路由、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户与动态 flow 校验单测） |
-| `cargo test --test integration` | **29 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites） |
+| `cargo test --lib` | **146 passed**（含 geosite/geoip 解析、source 路由、domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户与动态 flow 校验单测） |
+| `cargo test --test integration` | **30 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **4 passed**（含 TLS 兼容字段接受/不支持项报错校验） |
 | `cargo fmt --all --check` | 通过 |
@@ -495,7 +497,7 @@ scripts/
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door（只支持作为 `api` 入站提供 gRPC；端口转发、followRedirect、REDIRECT/TPROXY 均未实现，其它 `dokodemo-door` 入站在 `check` 阶段报错）、HTTP 透明代理。
 - **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、反向代理。没有 Routing、Commander、Observatory、Reflection 服务；`statsUserOnline` 不生效（`handshake` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已生效）。
-- **路由**：嗅探（sniffing）、fake DNS、`protocol`/`attrs` 等路由条件、`ext:` 外部数据文件。
+- **路由**：fake DNS、`protocol`/`attrs` 等路由条件、`ext:` 外部数据文件；sniffing 仅支持 TCP 首包 HTTP Host / TLS SNI（无 QUIC/BT/FakeDNS）。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE（入站与出站）、freedom UDP、VLESS 直连 UDP、VMess UDP（command 2，逐记录一个数据报）、Trojan UDP（入站与出站，每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户/relay）、Mux.Cool/XUDP 子流上的 UDP；HTTP 代理的 UDP 不存在。
 
 ### 传输与安全
