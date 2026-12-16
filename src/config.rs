@@ -91,6 +91,8 @@ pub struct StreamSettings {
     #[serde(default)]
     pub tls_settings: Option<TlsSettings>,
     #[serde(default)]
+    pub reality_settings: Option<RealitySettings>,
+    #[serde(default)]
     pub ws_settings: Option<WsSettings>,
     #[serde(default)]
     pub httpupgrade_settings: Option<HttpUpgradeSettings>,
@@ -126,7 +128,66 @@ pub struct TlsSettings {
     pub alpn: Vec<String>,
     #[serde(default)]
     pub certificates: Vec<Certificate>,
+    /// uTLS ClientHello profile: chrome / firefox / ios / android / safari /
+    /// randomized. Empty keeps the rustls ClientHello.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// `pinnedPeerCertSha256` (hex, comma-separated leaf SHA-256 hashes).
+    #[serde(default)]
+    pub pinned_peer_cert_sha256: String,
+    /// Xray's ECH object. This build does not implement ECH and rejects a
+    /// non-empty value at configuration validation time.
+    #[serde(default)]
+    pub ech: Option<Value>,
+    /// Unknown TLS fields are recorded so validation can reject them instead
+    /// of silently ignoring security-relevant options.
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
 }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RealitySettings {
+    // Client side fields.
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub spider_x: String,
+    // Server side fields.
+    #[serde(default)]
+    pub dest: Option<Value>,
+    #[serde(default)]
+    pub target: Option<Value>,
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
+    pub short_ids: Vec<String>,
+    #[serde(default)]
+    pub max_time_diff: u64,
+    #[serde(default)]
+    pub min_client_ver: String,
+    #[serde(default)]
+    pub max_client_ver: String,
+    #[serde(default)]
+    pub xver: u64,
+    #[serde(default)]
+    pub show: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+pub type RealityClientSettings = RealitySettings;
+pub type RealityServerSettings = RealitySettings;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +196,8 @@ pub struct Certificate {
     pub certificate_file: String,
     #[serde(default)]
     pub key_file: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

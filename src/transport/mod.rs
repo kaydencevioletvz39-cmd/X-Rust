@@ -1,6 +1,10 @@
+pub mod ech;
+pub mod fingerprint;
 pub mod grpc;
 pub mod httpupgrade;
+pub mod reality;
 pub mod tls;
+pub mod vision;
 pub mod ws;
 
 use crate::address::Target;
@@ -23,6 +27,44 @@ pub async fn connect(server: &Target, settings: Option<&StreamSettings>) -> Resu
     let s = settings.unwrap_or(&defaults);
     let network = s.network();
     let security = s.security();
+
+    if security == "reality" {
+        let reality_settings = s
+            .reality_settings
+            .as_ref()
+            .context("stream security \"reality\" requires realitySettings")?;
+        let stream = reality::connect(server, reality_settings).await?;
+        let tls_sni = if reality_settings.server_name.is_empty() {
+            server.address.to_string()
+        } else {
+            reality_settings.server_name.clone()
+        };
+        let server_host = server.address.to_string();
+        return match network {
+            "tcp" | "raw" => Ok(stream),
+            "ws" => ws::connect(stream, s.ws_settings.as_ref(), &tls_sni, &server_host).await,
+            "httpupgrade" => {
+                httpupgrade::connect(
+                    stream,
+                    s.httpupgrade_settings.as_ref(),
+                    &tls_sni,
+                    &server_host,
+                )
+                .await
+            }
+            "grpc" => {
+                grpc::connect(
+                    stream,
+                    s.grpc_settings.as_ref(),
+                    &tls_sni,
+                    &server_host,
+                    true,
+                )
+                .await
+            }
+            other => bail!("transport network \"{other}\" is not supported by this build"),
+        };
+    }
 
     let addr = server.resolve().await?;
     let tcp = TcpStream::connect(addr)
@@ -77,7 +119,13 @@ pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Res
     let network = s.network();
     let security = s.security();
     let mut stream = stream;
-    if security == "tls" {
+    if security == "reality" {
+        let reality_settings = s
+            .reality_settings
+            .as_ref()
+            .context("stream security \"reality\" requires realitySettings")?;
+        stream = reality::accept(stream, reality_settings).await?;
+    } else if security == "tls" {
         let tls = s.tls_settings.clone().unwrap_or_default();
         let config = tls::build_server_config(&tls, alpn_for(network))?;
         stream = tls::accept(stream, Arc::new(config)).await?;

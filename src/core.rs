@@ -71,10 +71,16 @@ fn validate_stream(stream: &Option<StreamSettings>) -> Result<()> {
         ),
     }
     match s.security() {
-        "none" | "tls" => {}
+        "none" | "tls" | "reality" => {}
         other => bail!(
-            "stream security \"{other}\" is not supported by this build (supported: none, tls)"
+            "stream security \"{other}\" is not supported by this build (supported: none, tls, reality)"
         ),
+    }
+    if s.security() == "reality" && s.tls_settings.is_some() {
+        bail!("stream security \"reality\" cannot be combined with tlsSettings");
+    }
+    if s.security() == "tls" && s.reality_settings.is_some() {
+        bail!("stream security \"tls\" cannot be combined with realitySettings");
     }
     if s.network() == "grpc"
         && s.grpc_settings
@@ -112,6 +118,7 @@ enum OutboundKind {
     Vless {
         server: Target,
         id: [u8; 16],
+        flow: String,
     },
     Vmess {
         server: Target,
@@ -373,6 +380,22 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
 
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
+    if let Some(s) = &cfg.stream_settings {
+        match s.security() {
+            "tls" => {
+                let tls = s.tls_settings.clone().unwrap_or_default();
+                crate::transport::tls::validate_server(&tls)?;
+            }
+            "reality" => {
+                let rs = s
+                    .reality_settings
+                    .as_ref()
+                    .context("stream security \"reality\" requires realitySettings")?;
+                crate::transport::reality::validate_server(rs)?;
+            }
+            _ => {}
+        }
+    }
     let tag = cfg
         .tag
         .clone()
@@ -394,18 +417,34 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             if !decryption.eq_ignore_ascii_case("none") {
                 bail!("VLESS encryption/decryption is not supported by this build");
             }
-            let mut ids = Vec::new();
+            let security = cfg
+                .stream_settings
+                .as_ref()
+                .map(|s| s.security().to_owned())
+                .unwrap_or_else(|| "none".to_owned());
+            let network = cfg
+                .stream_settings
+                .as_ref()
+                .map(|s| s.network().to_owned())
+                .unwrap_or_else(|| "tcp".to_owned());
+            let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let id = json_str(client, "id").context("VLESS client is missing \"id\"")?;
-                if let Some(flow) = json_str(client, "flow") {
-                    bail!("VLESS client flow \"{flow}\" is not supported by this build (no XTLS Vision)");
-                }
-                ids.push(vless::parse_uuid(id)?);
+                let flow = json_str(client, "flow").unwrap_or("");
+                crate::transport::vision::validate_flow_combination(
+                    flow, &security, &network,
+                )?;
+                let email = json_str(client, "email").unwrap_or("").to_owned();
+                users.push((
+                    vless::parse_uuid(id)?,
+                    email,
+                    crate::transport::vision::normalize_flow(flow)?.to_owned(),
+                ));
             }
-            if ids.is_empty() {
+            if users.is_empty() {
                 bail!("VLESS inbound requires at least one client");
             }
-            InboundKind::Vless(Arc::new(VlessInbound::new(ids)))
+            InboundKind::Vless(Arc::new(VlessInbound::new_with_users(users)))
         }
         "vmess" => {
             let mut ids = Vec::new();
@@ -458,6 +497,22 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
 
 fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
     validate_stream(&cfg.stream_settings)?;
+    if let Some(s) = &cfg.stream_settings {
+        match s.security() {
+            "tls" => {
+                let tls = s.tls_settings.clone().unwrap_or_default();
+                crate::transport::tls::validate_client(&tls)?;
+            }
+            "reality" => {
+                let rs = s
+                    .reality_settings
+                    .as_ref()
+                    .context("stream security \"reality\" requires realitySettings")?;
+                crate::transport::reality::validate_client(rs)?;
+            }
+            _ => {}
+        }
+    }
     let tag = cfg
         .tag
         .clone()
@@ -478,14 +533,24 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
                 .first()
                 .context("VLESS outbound server requires users")?;
             let id = vless::parse_uuid(json_str(user, "id").context("VLESS user is missing \"id\"")?)?;
-            if let Some(flow) = json_str(user, "flow") {
-                bail!("VLESS flow \"{flow}\" is not supported by this build (no XTLS Vision)");
-            }
+            let flow = json_str(user, "flow").unwrap_or("");
+            let security = cfg
+                .stream_settings
+                .as_ref()
+                .map(|s| s.security().to_owned())
+                .unwrap_or_else(|| "none".to_owned());
+            let network = cfg
+                .stream_settings
+                .as_ref()
+                .map(|s| s.network().to_owned())
+                .unwrap_or_else(|| "tcp".to_owned());
+            crate::transport::vision::validate_flow_combination(flow, &security, &network)?;
+            let flow = crate::transport::vision::normalize_flow(flow)?.to_owned();
             let enc = json_str(user, "encryption").unwrap_or("none");
             if !enc.eq_ignore_ascii_case("none") {
                 bail!("VLESS encryption \"{enc}\" is not supported by this build");
             }
-            OutboundKind::Vless { server: target, id }
+            OutboundKind::Vless { server: target, id, flow }
         }
         "vmess" => {
             let server = first_server(settings).context("VMess outbound requires servers/vnext")?;
@@ -619,9 +684,9 @@ impl Instance {
                 Ok(boxed(tcp))
             }
             OutboundKind::Blackhole => bail!("connection blocked by blackhole outbound \"{tag}\""),
-            OutboundKind::Vless { server, id } => {
+            OutboundKind::Vless { server, id, flow } => {
                 let stream = transport::connect(server, stream_cfg).await?;
-                vless::connect(stream, *id, target).await
+                vless::connect_with_flow(stream, *id, flow, target).await
             }
             OutboundKind::Vmess {
                 server,
@@ -685,7 +750,10 @@ impl Instance {
             OutboundKind::Blackhole => {
                 bail!("datagram blocked by blackhole outbound \"{tag}\"")
             }
-            OutboundKind::Vless { server, id } => {
+            OutboundKind::Vless { server, id, flow } => {
+                if !flow.is_empty() {
+                    bail!("VLESS flow \"{flow}\" does not support UDP");
+                }
                 let stream = transport::connect(server, stream_cfg).await?;
                 let stream = vless::connect_udp(stream, *id, target).await?;
                 let (reader, writer) = tokio::io::split(stream);
@@ -1090,6 +1158,11 @@ impl Instance {
             InboundSession::Vless => {
                 vless::send_response(&mut stream).await?;
                 relay(stream, outbound).await?
+            }
+            InboundSession::VlessVision { user_id } => {
+                vless::send_response(&mut stream).await?;
+                let vision = vless::wrap_vision_server(stream, user_id);
+                relay(vision, outbound).await?
             }
             InboundSession::VlessUdp
             | InboundSession::Socks5Udp { .. }

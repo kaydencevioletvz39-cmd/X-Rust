@@ -250,10 +250,15 @@ def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port
     if client_kind == "xray-client":
         stream = client_cfg.get("outbounds", [{}])[0].get("streamSettings", {})
         if stream.get("security") == "tls":
-            # Xray 26 removed allowInsecure in favour of certificate pinning.
             tls = stream.setdefault("tlsSettings", {})
-            tls.pop("allowInsecure", None)
-            tls["pinnedPeerCertSha256"] = CERT_SHA256
+            if _p1_xray_major_version() < 26:
+                # Xray 1.8.x still accepts allowInsecure.
+                tls.pop("pinnedPeerCertSha256", None)
+                tls["allowInsecure"] = True
+            else:
+                # Xray 26 removed allowInsecure in favour of certificate pinning.
+                tls.pop("allowInsecure", None)
+                tls["pinnedPeerCertSha256"] = CERT_SHA256
     procs = []
     logs = []
     try:
@@ -436,5 +441,106 @@ def main():
     return 0
 
 
+# --- P1 ---
+def _p1_xray_major_version():
+    try:
+        output = subprocess.check_output([str(XRAY), "version"], stderr=subprocess.STDOUT, timeout=5)
+        import re
+        match = re.search(r"Xray (\d+)\.", output.decode(errors="replace"))
+        return int(match.group(1)) if match else 0
+    except Exception:
+        return 0
+
+
+def p1_case(name, protocol, server_settings, client_settings, srv_stream, cli_stream):
+    print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+        }
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
+        }
+        run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, False)
+    print("OK")
+    print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth"}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
+        }
+        run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, False)
+    print("OK")
+
+
+def run_p1_cases():
+    tls_srv = {"network": "tcp", "security": "tls", "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
+    tls_cli = {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True}}
+    reality_srv = {
+        "network": "tcp", "security": "reality",
+        "realitySettings": {
+            "show": False, "dest": "www.apple.com:443", "xver": 0,
+            "serverNames": ["www.apple.com"],
+            "privateKey": "MPn-F49EvywkMPyeyRcScR_eAFROajJ4n4PuFzWKVFk",
+            "shortIds": ["0123456789abcdef"],
+        },
+    }
+    reality_cli = {
+        "network": "tcp", "security": "reality",
+        "realitySettings": {
+            "show": False, "fingerprint": "chrome", "serverName": "www.apple.com",
+            "publicKey": "JX8RMOZJu5hSO_y2FYHsqZnw1lumZrCuo5JUES8Sd3Y",
+            "shortId": "0123456789abcdef", "spiderX": "/",
+        },
+    }
+    vision_srv = {"clients": [{"id": UUID, "flow": "xtls-rprx-vision"}], "decryption": "none"}
+    vision_cli = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]}
+    plain_srv = {"clients": [{"id": UUID}], "decryption": "none"}
+    plain_cli = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "encryption": "none"}]}]}
+    trojan_srv = {"clients": [{"password": "p1-interop-password"}]}
+    trojan_cli = lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "password": "p1-interop-password"}]}
+
+    p1_cases = [
+        ("p1-vless-vision-tls", "vless", vision_srv, vision_cli, tls_srv, tls_cli),
+        ("p1-vless-vision-reality", "vless", vision_srv, vision_cli, reality_srv, reality_cli),
+        ("p1-trojan-reality", "trojan", trojan_srv, trojan_cli, reality_srv, reality_cli),
+        ("p1-fingerprint-chrome", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "chrome"}}),
+        ("p1-fingerprint-firefox", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "firefox"}}),
+    ]
+    filters = sys.argv[1:]
+    if filters:
+        p1_cases = [c for c in p1_cases if any(f in c[0] for f in filters)]
+    failures = []
+    for name, protocol, s, c, srv_stream, cli_stream in p1_cases:
+        try:
+            p1_case(name, protocol, s, c, srv_stream, cli_stream)
+        except Exception as e:
+            failures.append((name, e))
+            print("FAIL")
+            print(e)
+    if failures:
+        print(f"\n{len(failures)} P1 failure(s): {', '.join(n for n, _ in failures)}")
+        return 1
+    print(f"\nAll {len(p1_cases)} P1 Xray interop cases passed in both directions.")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    if rc == 0:
+        rc = run_p1_cases()
+    sys.exit(rc)
