@@ -279,7 +279,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - `finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会报错。
 - Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 - VLESS 的 `flow` 必须是 `xtls-rprx-vision`（或其 `-udp443` 后缀），且只能与 `tls`/`reality` + `tcp`/`raw` 组合。
-- VLESS 入站的 `settings.fallbacks` 支持默认项与按 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`，`xver` 必须为 0）；非 VLESS 首字节会按匹配项转发到 fallback 目标并回注首包。`name`（SNI）/`alpn` 匹配与 `xver` 1/2（PROXY protocol）在 `check` 阶段明确报错；Trojan 的 `settings.fallbacks` 仍明确报错。
+- VLESS 入站的 `settings.fallbacks` 支持默认项与按 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`，`xver` 必须为 0）；非 VLESS 首字节或未知 UUID 的请求会按匹配项转发到 fallback 目标并回注首包。`name`（SNI）/`alpn` 匹配与 `xver` 1/2（PROXY protocol）在 `check` 阶段明确报错；Trojan 的 `settings.fallbacks` 仍明确报错。
 
 ## 控制面：日志、统计与 gRPC API
 

@@ -2273,6 +2273,19 @@ async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Resu
     anyhow::ensure!(&buf[..] == request, "fallback echo mismatch");
     drop(raw);
 
+    // A VLESS-shaped request for an unknown UUID also falls back.
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut unknown = vec![0u8];
+    unknown.extend_from_slice(&[0xAAu8; 16]);
+    unknown.extend_from_slice(b"GET /unknown HTTP/1.1\r\n\r\n");
+    raw.write_all(&unknown).await?;
+    let mut buf = vec![0u8; unknown.len()];
+    tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut buf))
+        .await
+        .context("unknown-UUID fallback echo timed out")??;
+    anyhow::ensure!(buf == unknown, "unknown-UUID fallback echo mismatch");
+    drop(raw);
+
     // A valid VLESS client still works on the same inbound.
     let client_cfg: Config = serde_json::from_value(json!({
         "log": {"loglevel": "error"},

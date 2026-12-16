@@ -736,8 +736,9 @@ fn pick_vless_fallback<'a>(
     fallbacks.iter().find(|f| f.path.is_empty())
 }
 
-/// Peeks the first byte of a VLESS inbound connection. A first byte other
-/// than 0 is not a VLESS request: it is relayed to the matching fallback
+/// Peeks the VLESS request prefix (version + 16-byte user id) of a VLESS
+/// inbound connection. Anything that is not a VLESS request for a known user
+/// (wrong version byte, unknown UUID) is relayed to the matching fallback
 /// destination instead. Returns `None` when the connection was consumed by
 /// the fallback path (or closed), otherwise a stream replaying the peeked
 /// bytes for the normal VLESS handshake.
@@ -745,24 +746,39 @@ async fn precheck_vless_fallback(
     inbound: &Inbound,
     mut stream: BoxStream,
 ) -> Result<Option<BoxStream>> {
-    let mut first = [0u8; 1];
-    let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut first)).await {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => return Err(e).context("fallback precheck read"),
-        Err(_) => {
-            tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
-            return Ok(None);
+    let mut head = [0u8; 17];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut head[filled..])).await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => filled += n,
+            Ok(Err(e)) => return Err(e).context("fallback precheck read"),
+            Err(_) => {
+                tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
+                return Ok(None);
+            }
         }
-    };
-    if n == 0 {
+    }
+    if filled == 0 {
         return Ok(None);
     }
-    if first[0] == crate::protocol::vless::VLESS_VERSION {
-        let replay = crate::sniff::Replay::new(first.to_vec(), stream);
+    let is_vless = if filled == head.len() && head[0] == crate::protocol::vless::VLESS_VERSION {
+        let id: [u8; 16] = head[1..17].try_into().expect("17-byte prefix");
+        match &inbound.kind {
+            InboundKind::Vless(h) => h.account_for(&id).is_ok(),
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if is_vless {
+        let replay = crate::sniff::Replay::new(head[..filled].to_vec(), stream);
         return Ok(Some(Box::new(replay)));
     }
-    // Not VLESS: gather enough bytes for an HTTP request path (if any).
-    let mut prefix = first.to_vec();
+    // Not a VLESS request for a known user: gather enough bytes for an HTTP
+    // request path (if any) and relay to the matching fallback destination.
+    let mut prefix = head[..filled].to_vec();
     let mut extra = vec![0u8; 512];
     let mut total = 0usize;
     loop {
