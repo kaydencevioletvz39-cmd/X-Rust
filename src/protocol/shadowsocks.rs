@@ -1072,6 +1072,18 @@ pub struct SsUdpServerPacket {
     pub email: Option<String>,
 }
 
+/// Parameters for [`SsInbound::decode_2022_udp`], grouped to keep the
+/// function signature within clippy's argument limit.
+struct DecodeUdpParams<'a> {
+    peer: SocketAddr,
+    method: SsMethod,
+    user_key: &'a [u8],
+    packet: &'a [u8],
+    decrypted_header: Option<[u8; 16]>,
+    multi_user: bool,
+    email: Option<String>,
+}
+
 enum SsUdpClientInner {
     Classic {
         method: SsMethod,
@@ -2507,9 +2519,15 @@ impl SsInbound {
                     },
                 })
             }
-            SsInboundMode::Ss2022Single { method, key } => {
-                self.decode_2022_udp(peer, *method, key, packet, None, false, None)
-            }
+            SsInboundMode::Ss2022Single { method, key } => self.decode_2022_udp(DecodeUdpParams {
+                peer,
+                method: *method,
+                user_key: key,
+                packet,
+                decrypted_header: None,
+                multi_user: false,
+                email: None,
+            }),
             SsInboundMode::Ss2022Multi { method, master_key } => {
                 if packet.len() < 32 {
                     bail!("Shadowsocks 2022 multi-user UDP packet is too short");
@@ -2531,7 +2549,15 @@ impl SsInbound {
                     .context("unknown Shadowsocks 2022 UDP user")?;
                 let key = user.key.clone();
                 let email = email_opt(&user.email);
-                self.decode_2022_udp(peer, *method, &key, packet, Some(raw), true, email)
+                self.decode_2022_udp(DecodeUdpParams {
+                    peer,
+                    method: *method,
+                    user_key: &key,
+                    packet,
+                    decrypted_header: Some(raw),
+                    multi_user: true,
+                    email,
+                })
             }
             SsInboundMode::Ss2022Relay {
                 method,
@@ -2575,20 +2601,16 @@ impl SsInbound {
         }
     }
 
-    // The arguments are the SIP022 UDP context (peer, method, PSK, packet,
-    // pre-decrypted header) plus the attribution email of the matched user;
-    // grouping them in a struct would not make the call sites clearer.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_2022_udp(
-        &self,
-        peer: SocketAddr,
-        method: SsMethod,
-        user_key: &[u8],
-        packet: &[u8],
-        decrypted_header: Option<[u8; 16]>,
-        multi_user: bool,
-        email: Option<String>,
-    ) -> Result<SsUdpServerPacket> {
+    fn decode_2022_udp(&self, params: DecodeUdpParams<'_>) -> Result<SsUdpServerPacket> {
+        let DecodeUdpParams {
+            peer,
+            method,
+            user_key,
+            packet,
+            decrypted_header,
+            multi_user,
+            email,
+        } = params;
         let (client_session_id, packet_id, body_plain) =
             if method == SsMethod::Ss2022ChaCha20Poly1305 {
                 if packet.len() < 24 + 16 + 11 {
