@@ -57,10 +57,6 @@ impl LegacyUser {
     }
 }
 
-pub fn legacy_users(ids: &[[u8; 16]]) -> Vec<LegacyUser> {
-    ids.iter().map(|id| LegacyUser::new(*id)).collect()
-}
-
 fn md5(data: &[u8]) -> [u8; 16] {
     Md5::digest(data).into()
 }

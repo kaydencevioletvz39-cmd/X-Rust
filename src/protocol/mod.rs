@@ -8,6 +8,7 @@ pub mod shadowsocks;
 pub mod socks;
 pub mod ss_plugin;
 pub mod trojan;
+pub mod users;
 pub mod vless;
 pub mod vless_enc;
 pub mod vmess;

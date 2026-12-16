@@ -3,7 +3,6 @@ use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha224};
-use std::collections::HashSet;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Trojan command for a TCP stream.
@@ -23,22 +22,76 @@ pub fn password_hash(password: &str) -> [u8; 56] {
 }
 
 pub struct TrojanInbound {
-    keys: HashSet<[u8; 56]>,
+    users: std::sync::RwLock<Vec<TrojanUser>>,
+}
+
+struct TrojanUser {
+    hash: [u8; 56],
+    email: String,
 }
 
 impl TrojanInbound {
     pub fn new(passwords: impl IntoIterator<Item = String>) -> Self {
         let passwords: Vec<String> = passwords.into_iter().collect();
         Self {
-            keys: passwords.iter().map(|p| password_hash(p)).collect(),
+            users: std::sync::RwLock::new(
+                passwords
+                    .iter()
+                    .map(|p| TrojanUser {
+                        hash: password_hash(p),
+                        email: String::new(),
+                    })
+                    .collect(),
+            ),
         }
+    }
+
+    /// Adds a dynamic user (P4 `HandlerService.AddUser`). `user.secret` is the
+    /// Trojan password.
+    pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
+        if user.flow.as_deref().is_some_and(|f| !f.is_empty()) {
+            bail!("Trojan does not support flow");
+        }
+        let hash = password_hash(&user.secret);
+        let mut users = self.users.write().unwrap();
+        if users.iter().any(|u| u.hash == hash) {
+            bail!("Trojan user already exists");
+        }
+        users.push(TrojanUser {
+            hash,
+            email: user.email.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_user(&self, _tag: &str, email: &str) -> Result<()> {
+        let mut users = self.users.write().unwrap();
+        let before = users.len();
+        users.retain(|u| u.email != email);
+        if users.len() == before {
+            bail!("Trojan user \"{email}\" not found");
+        }
+        Ok(())
+    }
+
+    pub fn user_emails(&self, _tag: &str) -> Vec<String> {
+        self.users
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| u.email.clone())
+            .collect()
     }
 
     pub async fn accept(&self, mut stream: BoxStream) -> Result<Accepted> {
         let mut key = [0u8; 56];
         stream.read_exact(&mut key).await?;
-        if !self.keys.is_empty() && !self.keys.contains(&key) {
-            bail!("invalid Trojan password");
+        {
+            let users = self.users.read().unwrap();
+            if !users.is_empty() && !users.iter().any(|u| u.hash == key) {
+                bail!("invalid Trojan password");
+            }
         }
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).await?;

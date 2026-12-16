@@ -1232,3 +1232,86 @@ async fn socks5_outbound_udp_associate() -> Result<()> {
     })
     .await
 }
+
+#[test]
+fn dynamic_users_vmess_trojan_and_shadowsocks() -> Result<()> {
+    use x_rust::protocol::shadowsocks::{SsInbound, SsMethod};
+    use x_rust::protocol::trojan::TrojanInbound;
+    use x_rust::protocol::users::DynamicUser;
+    use x_rust::protocol::vmess::VmessInbound;
+
+    let vmess = VmessInbound::new([[1u8; 16]]);
+    vmess.add_user(
+        "in",
+        &DynamicUser {
+            email: "v@example.com".into(),
+            secret: UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert_eq!(vmess.user_emails("in"), vec!["v@example.com".to_string()]);
+    vmess.remove_user("in", "v@example.com")?;
+    assert!(vmess.user_emails("in").is_empty());
+
+    let trojan = TrojanInbound::new(vec!["initial-password".to_string()]);
+    trojan.add_user(
+        "in",
+        &DynamicUser {
+            email: "t@example.com".into(),
+            secret: "dynamic-password".into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert_eq!(trojan.user_emails("in"), vec!["t@example.com".to_string()]);
+    trojan.remove_user("in", "t@example.com")?;
+    assert!(trojan.user_emails("in").is_empty());
+
+    let classic = SsInbound::new_multi(&[(SsMethod::Aes128Gcm, "initial".to_string())])?;
+    classic.add_user(
+        "in",
+        &DynamicUser {
+            email: "s@example.com".into(),
+            secret: "dynamic-aead-password".into(),
+            flow: None,
+            method: Some("aes-256-gcm".into()),
+        },
+    )?;
+    assert_eq!(classic.user_emails("in"), vec!["s@example.com".to_string()]);
+    classic.remove_user("in", "s@example.com")?;
+    assert!(classic.user_emails("in").is_empty());
+    assert!(classic
+        .add_user(
+            "in",
+            &DynamicUser {
+                email: "bad@example.com".into(),
+                secret: "x".into(),
+                flow: None,
+                method: Some("aes-128-cfb".into()),
+            },
+        )
+        .is_err());
+
+    let multi_2022 = SsInbound::new_2022_multi(
+        SsMethod::Ss2022Aes128Gcm,
+        "AAECAwQFBgcICQoLDA0ODw==",
+        &["EBESExQVFhcYGRobHB0eHw==".to_string()],
+    )?;
+    multi_2022.add_user(
+        "in",
+        &DynamicUser {
+            email: "p@example.com".into(),
+            secret: "ICEiIyQlJicoKSorLC0uLw==".into(),
+            flow: None,
+            method: Some("2022-blake3-aes-128-gcm".into()),
+        },
+    )?;
+    assert_eq!(
+        multi_2022.user_emails("in"),
+        vec!["p@example.com".to_string()]
+    );
+    multi_2022.remove_user("in", "p@example.com")?;
+    assert!(multi_2022.user_emails("in").is_empty());
+    Ok(())
+}

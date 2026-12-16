@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1824,6 +1824,7 @@ impl AsyncWrite for Ss2022Stream {
 struct ClassicUser {
     method: SsMethod,
     key: Vec<u8>,
+    email: String,
 }
 
 enum SsInboundMode {
@@ -1866,7 +1867,18 @@ pub struct SsInbound {
     mode: SsInboundMode,
     replay: Mutex<HashMap<Vec<u8>, Instant>>,
     udp_sessions: Mutex<HashMap<(SocketAddr, Vec<u8>, u64), Arc<Mutex<S2022ServerUdpSession>>>>,
+    /// Users added at runtime through the P4 `HandlerService.AddUser` path.
+    dynamic: SsDynamicUsers,
 }
+
+#[derive(Default)]
+struct SsDynamicUsers {
+    classic_aead: RwLock<Vec<ClassicUser>>,
+    s2022_multi: RwLock<Vec<Ss2022DynamicUser>>,
+}
+
+/// `(user PSK hash, user PSK, email)` for a dynamic Shadowsocks 2022 user.
+type Ss2022DynamicUser = ([u8; 16], Vec<u8>, String);
 
 impl SsInbound {
     /// Single-user inbound (classic AEAD, legacy stream cipher, or SS2022).
@@ -1880,7 +1892,11 @@ impl SsInbound {
             SsInboundMode::Ss2022Single { method, key }
         } else if method.is_aead_2017() {
             SsInboundMode::ClassicAead {
-                users: vec![ClassicUser { method, key }],
+                users: vec![ClassicUser {
+                    method,
+                    key,
+                    email: String::new(),
+                }],
             }
         } else {
             SsInboundMode::ClassicStream { method, key }
@@ -1889,6 +1905,7 @@ impl SsInbound {
             mode,
             replay: Mutex::new(HashMap::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            dynamic: SsDynamicUsers::default(),
         })
     }
 
@@ -1914,12 +1931,14 @@ impl SsInbound {
             parsed.push(ClassicUser {
                 method: *method,
                 key: master_key(*method, password)?,
+                email: String::new(),
             });
         }
         Ok(Self {
             mode: SsInboundMode::ClassicAead { users: parsed },
             replay: Mutex::new(HashMap::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            dynamic: SsDynamicUsers::default(),
         })
     }
 
@@ -1950,6 +1969,7 @@ impl SsInbound {
             },
             replay: Mutex::new(HashMap::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            dynamic: SsDynamicUsers::default(),
         })
     }
 
@@ -1986,7 +2006,100 @@ impl SsInbound {
             },
             replay: Mutex::new(HashMap::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            dynamic: SsDynamicUsers::default(),
         })
+    }
+
+    /// Adds a dynamic user (P4 `HandlerService.AddUser`). Supported on
+    /// classic AEAD multi-user inbounds (AEAD-2017 methods) and Shadowsocks
+    /// 2022 multi-user inbounds (AES methods, `user.method` must match or be
+    /// omitted). `user.secret` is the password / user PSK.
+    pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
+        match &self.mode {
+            SsInboundMode::ClassicAead { .. } => {
+                let method_name = user
+                    .method
+                    .as_deref()
+                    .context("Shadowsocks classic multi-user requires a method")?;
+                let method = SsMethod::parse(method_name)?;
+                if !method.is_aead_2017() {
+                    bail!(
+                        "Shadowsocks classic multi-user only supports AEAD-2017 methods (got \"{method_name}\")"
+                    );
+                }
+                let mut users = self.dynamic.classic_aead.write().unwrap();
+                if users.iter().any(|u| u.email == user.email) {
+                    bail!("Shadowsocks user \"{}\" already exists", user.email);
+                }
+                users.push(ClassicUser {
+                    method,
+                    key: master_key(method, &user.secret)?,
+                    email: user.email.clone(),
+                });
+                Ok(())
+            }
+            SsInboundMode::Ss2022Multi { method, .. } => {
+                if let Some(name) = user.method.as_deref() {
+                    let parsed = SsMethod::parse(name)?;
+                    if parsed != *method {
+                        bail!(
+                            "Shadowsocks 2022 multi-user method must match the inbound method"
+                        );
+                    }
+                }
+                let key = parse_2022_key(&user.secret, method.key_len())?;
+                let mut users = self.dynamic.s2022_multi.write().unwrap();
+                if users.iter().any(|(_, _, email)| email == &user.email) {
+                    bail!("Shadowsocks user \"{}\" already exists", user.email);
+                }
+                users.push((user_psk_hash(&key), key, user.email.clone()));
+                Ok(())
+            }
+            _ => bail!(
+                "this Shadowsocks inbound does not support dynamic users (only classic AEAD multi-user and 2022 multi-user inbounds do)"
+            ),
+        }
+    }
+
+    pub fn remove_user(&self, _tag: &str, email: &str) -> Result<()> {
+        let before = {
+            let mut users = self.dynamic.classic_aead.write().unwrap();
+            let before = users.len();
+            users.retain(|u| u.email != email);
+            before - users.len()
+        };
+        let removed_2022 = {
+            let mut users = self.dynamic.s2022_multi.write().unwrap();
+            let before = users.len();
+            users.retain(|(_, _, e)| e != email);
+            before - users.len()
+        };
+        if before == 0 && removed_2022 == 0 {
+            bail!("Shadowsocks user \"{email}\" not found");
+        }
+        Ok(())
+    }
+
+    pub fn user_emails(&self, _tag: &str) -> Vec<String> {
+        let mut emails: Vec<String> = self
+            .dynamic
+            .classic_aead
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| u.email.clone())
+            .collect();
+        emails.extend(
+            self.dynamic
+                .s2022_multi
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, email)| !email.is_empty())
+                .map(|(_, _, email)| email.clone()),
+        );
+        emails
     }
 
     fn check_salt(&self, salt: &[u8]) -> bool {
@@ -2019,6 +2132,7 @@ impl SsInbound {
             bail!("replayed Shadowsocks 2022 salt");
         }
         let user_key = if let Some(users) = multi_users {
+            let dynamic: Vec<Ss2022DynamicUser> = self.dynamic.s2022_multi.read().unwrap().clone();
             let mut eih = [0u8; 16];
             stream
                 .read_exact(&mut eih)
@@ -2028,11 +2142,17 @@ impl SsInbound {
             let block = AesBlock::new(&identity[..method.key_len()])?;
             block.decrypt_block(&mut eih);
             let hash: [u8; 16] = eih;
-            users
+            let found = users
                 .iter()
                 .find(|(h, _)| *h == hash)
                 .map(|(_, key)| key.clone())
-                .context("unknown Shadowsocks 2022 user")?
+                .or_else(|| {
+                    dynamic
+                        .iter()
+                        .find(|(h, _, _)| *h == hash)
+                        .map(|(_, key, _)| key.clone())
+                });
+            found.context("unknown Shadowsocks 2022 user")?
         } else {
             master_key
         };
@@ -2125,8 +2245,9 @@ impl SsInbound {
                     .read_exact(&mut prefix)
                     .await
                     .context("read Shadowsocks AEAD handshake")?;
+                let dynamic: Vec<ClassicUser> = self.dynamic.classic_aead.read().unwrap().clone();
                 let mut matched = None;
-                for user in users {
+                for user in users.iter().chain(dynamic.iter()) {
                     let iv_len = user.method.iv_len();
                     if prefix.len() < iv_len + 18 {
                         continue;
@@ -2284,6 +2405,15 @@ impl SsInbound {
                     .iter()
                     .find(|(hash, _)| *hash == eih)
                     .map(|(_, key)| key.clone())
+                    .or_else(|| {
+                        self.dynamic
+                            .s2022_multi
+                            .read()
+                            .unwrap()
+                            .iter()
+                            .find(|(hash, _, _)| *hash == eih)
+                            .map(|(_, key, _)| key.clone())
+                    })
                     .context("unknown Shadowsocks 2022 UDP user")?;
                 self.decode_2022_udp(peer, *method, &key, packet, Some(raw), true)
             }

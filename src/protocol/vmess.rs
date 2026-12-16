@@ -1085,35 +1085,75 @@ async fn write_response_header<W: AsyncWrite + Unpin>(
 }
 
 struct VmessUser {
+    id: [u8; 16],
     command_key: [u8; 16],
+    email: String,
 }
 
 pub struct VmessInbound {
-    users: Vec<VmessUser>,
+    users: std::sync::RwLock<Vec<VmessUser>>,
     replay: Mutex<HashMap<[u8; 16], Instant>>,
-    /// Legacy (alterId / MD5) users: same UUIDs, used only when the AEAD auth
-    /// id does not match any user.
-    legacy: Vec<crate::protocol::legacy_vmess::LegacyUser>,
 }
 
 impl VmessInbound {
     pub fn new(ids: impl IntoIterator<Item = [u8; 16]>) -> Self {
         let ids: Vec<[u8; 16]> = ids.into_iter().collect();
         Self {
-            users: ids
-                .iter()
-                .map(|id| VmessUser {
-                    command_key: command_key(id),
-                })
-                .collect(),
+            users: std::sync::RwLock::new(
+                ids.iter()
+                    .map(|id| VmessUser {
+                        id: *id,
+                        command_key: command_key(id),
+                        email: String::new(),
+                    })
+                    .collect(),
+            ),
             replay: Mutex::new(HashMap::new()),
-            legacy: crate::protocol::legacy_vmess::legacy_users(&ids),
         }
+    }
+
+    /// Adds a dynamic user (P4 `HandlerService.AddUser`). `user.secret` is the
+    /// VMess UUID. Legacy (alterId) reception uses the same user table.
+    pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
+        if user.flow.as_deref().is_some_and(|f| !f.is_empty()) {
+            bail!("VMess does not support flow");
+        }
+        let id = crate::protocol::vless::parse_uuid(&user.secret)?;
+        let mut users = self.users.write().unwrap();
+        if users.iter().any(|u| u.id == id) {
+            bail!("VMess user already exists");
+        }
+        users.push(VmessUser {
+            id,
+            command_key: command_key(&id),
+            email: user.email.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_user(&self, _tag: &str, email: &str) -> Result<()> {
+        let mut users = self.users.write().unwrap();
+        let before = users.len();
+        users.retain(|u| u.email != email);
+        if users.len() == before {
+            bail!("VMess user \"{email}\" not found");
+        }
+        Ok(())
+    }
+
+    pub fn user_emails(&self, _tag: &str) -> Vec<String> {
+        self.users
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| u.email.clone())
+            .collect()
     }
 
     fn match_user(&self, auth: &[u8; 16]) -> Option<[u8; 16]> {
         let now = now_secs();
-        for user in &self.users {
+        for user in self.users.read().unwrap().iter() {
             if let Some(t) = open_auth_id(&user.command_key, auth) {
                 let skew = if t > now { t - now } else { now - t };
                 if skew <= 120 {
@@ -1143,9 +1183,16 @@ impl VmessInbound {
             .context("read VMess auth id")?;
         let Some(command_key) = self.match_user(&auth) else {
             // Not a VMessAEAD auth id: try the legacy (alterId) request format.
+            let legacy: Vec<crate::protocol::legacy_vmess::LegacyUser> = self
+                .users
+                .read()
+                .unwrap()
+                .iter()
+                .map(|u| crate::protocol::legacy_vmess::LegacyUser::new(u.id))
+                .collect();
             if let Some(accepted) = crate::protocol::legacy_vmess::accept_legacy(
                 &mut stream,
-                &self.legacy,
+                &legacy,
                 &auth,
                 now_secs(),
             )

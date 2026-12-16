@@ -201,8 +201,8 @@ python tests\xray_interop.py
 
 2026-12-16 的实测结果：
 
-- `cargo test --lib`：20 个测试通过（路由规则、Trojan SHA-224 密码哈希与 Trojan UDP 帧布局/域名目标/超长与 CRLF 校验、VMess KDF/AuthID 对照 Go 固定向量、VMess 记录层解码对照 Go 固定向量、Mux.Cool 帧布局与读写往返、VLESS Encryption 的 BLAKE3 派生键与配置解析、legacy VMess 请求头与 FNV 分块往返）。
-- `cargo test --test integration`：16 个测试函数内的端到端用例通过（VLESS TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC，VMess AES/ChaCha 的 TCP/WS+TLS/gRPC，Trojan TCP 的 TLS/WS+TLS、Trojan UDP 的 TLS/WS+TLS/HTTPUpgrade/gRPC，Shadowsocks AEAD-2017 与 2022 的 TCP/UDP，legacy stream 八种与 `none` 的 TCP/UDP，经典 AEAD 多用户与 2022 多用户 TCP/UDP，Mux.Cool/XUDP 的 VLESS/VMess/Trojan TCP+UDP，VMess 直连 UDP 的 TCP 与 WS+TLS，Shadowsocks 2022 relay 的 TCP/UDP，SIP003 插件转发，HTTP 入站上游连接复用，SOCKS5 出站 UDP ASSOCIATE；TCP 每例 120000 字节回显，UDP 逐字节校验数据报），以及 Trojan flow 启动前拒绝、单一 Trojan UDP 关联向两个目标按报文路由、mux 配置校验、VLESS Encryption 配置校验等协议用例。
+- `cargo test --lib`：21 个测试通过（路由规则、Trojan SHA-224 密码哈希与 Trojan UDP 帧布局/域名目标/超长与 CRLF 校验、VMess KDF/AuthID 对照 Go 固定向量、VMess 记录层解码对照 Go 固定向量、VMess `none` 掩码长度向量、Mux.Cool 帧布局与读写往返、VLESS Encryption 的 BLAKE3 派生键与配置解析、legacy VMess 请求头与 FNV 分块往返）。
+- `cargo test --test integration`：17 个测试函数内的端到端用例通过（VLESS TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC，VMess AES/ChaCha 的 TCP/WS+TLS/gRPC，Trojan TCP 的 TLS/WS+TLS、Trojan UDP 的 TLS/WS+TLS/HTTPUpgrade/gRPC，Shadowsocks AEAD-2017 与 2022 的 TCP/UDP，legacy stream 八种与 `none` 的 TCP/UDP，经典 AEAD 多用户与 2022 多用户 TCP/UDP，Mux.Cool/XUDP 的 VLESS/VMess/Trojan TCP+UDP，VMess 直连 UDP 的 TCP 与 WS+TLS，Shadowsocks 2022 relay 的 TCP/UDP，SIP003 插件转发，HTTP 入站上游连接复用，SOCKS5 出站 UDP ASSOCIATE，VMess/Trojan/Shadowsocks 动态用户增删；TCP 每例 120000 字节回显，UDP 逐字节校验数据报），以及 Trojan flow 启动前拒绝、单一 Trojan UDP 关联向两个目标按报文路由、mux 配置校验、VLESS Encryption 配置校验等协议用例。
 - `tests/xray_interop.py`：**原有 36 个场景 × 2 个方向 = 72 次通过**，外加 `# --- P3 ---` 块：
   - Mux.Cool/XUDP：VLESS / VMess / Trojan 的 TCP 与 UDP（Xray 客户端开启 `mux.enabled`，x-rust 客户端同样开启），双向通过；
   - VMess 直连 UDP：TCP、WS+TLS，双向通过；VMess `security: "none"` 与 v1.8.20 的 TCP/UDP 双向通过（v26 已移除该模式，跳过）；
