@@ -537,7 +537,26 @@ impl KcpObfs {
         if !self.auto {
             return self.decode(packet);
         }
+        let now = Instant::now();
         let header_len = self.header_size();
+        // Check remembered plain peers before trying SimpleAuthenticator: a
+        // plain KCP segment can rarely look like a legacy AuthID (~1/65536),
+        // which would evict the peer and drop a valid packet.
+        {
+            let mut map = self.peer_plain.lock().unwrap();
+            if let Some(seen) = map.get(&peer) {
+                if now.duration_since(*seen) < PEER_PLAIN_TTL {
+                    let (segs, consumed) = parse_segments(packet);
+                    if !segs.is_empty() && consumed == packet.len() {
+                        map.insert(peer, now);
+                        return Some(packet.to_vec());
+                    }
+                    map.remove(&peer);
+                    return None;
+                }
+                map.remove(&peer);
+            }
+        }
         if packet.len() > header_len {
             if let Some(plain) = simple_open(&packet[header_len..]) {
                 // v1.8.20 SimpleAuthenticator framing from this peer.
@@ -545,26 +564,9 @@ impl KcpObfs {
                 return Some(plain);
             }
         }
-        let now = Instant::now();
         let mut map = self.peer_plain.lock().unwrap();
-        let remembered = match map.get(&peer) {
-            Some(seen) if now.duration_since(*seen) < PEER_PLAIN_TTL => true,
-            Some(_) => {
-                map.remove(&peer);
-                false
-            }
-            None => false,
-        };
         let (segs, consumed) = parse_segments(packet);
         let is_plain = !segs.is_empty() && consumed == packet.len();
-        if remembered {
-            if is_plain {
-                map.insert(peer, now);
-                return Some(packet.to_vec());
-            }
-            map.remove(&peer);
-            return None;
-        }
         if !is_plain {
             return None;
         }

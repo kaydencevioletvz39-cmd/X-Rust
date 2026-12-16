@@ -497,11 +497,20 @@ fn decode_account(
     } else if is_shadowsocks {
         // `xray.proxy.shadowsocks.Account { string password = 1;
         // CipherType cipher_type = 2; bool iv_check = 3; }`: map the enum to a
-        // method name; unknown values are left to the inbound's default method.
-        (
-            None,
-            cipher_type.and_then(shadowsocks_method_from_cipher_type),
-        )
+        // method name. A cipher_type that is explicitly present but not an
+        // AEAD-2017 method is rejected instead of silently using another
+        // cipher (which would authenticate a user for a different method).
+        match cipher_type {
+            Some(value) => (
+                None,
+                Some(shadowsocks_method_from_cipher_type(value).with_context(|| {
+                    format!(
+                        "shadowsocks account cipher_type {value} is not supported (expected 5-8: AEAD-2017)"
+                    )
+                })?),
+            ),
+            None => (None, None),
+        }
     } else {
         (None, second)
     };
