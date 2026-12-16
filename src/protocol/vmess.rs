@@ -36,6 +36,8 @@ const OPTIONS_DEFAULT: u8 =
 const SEC_AES128_GCM: u8 = 3;
 const SEC_CHACHA20_POLY1305: u8 = 4;
 const CMD_TCP: u8 = 1;
+const CMD_UDP: u8 = 2;
+const CMD_MUX: u8 = 3;
 const MAX_PAYLOAD: usize = 8192 - 16 - 18 - 64;
 const UUID_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 
@@ -441,6 +443,9 @@ struct VmessStream {
     inner: BoxStream,
     read_codec: Option<VmBodyCodec>,
     write_codec: Option<VmBodyCodec>,
+    /// When true each AEAD record is one datagram (VMess UDP / command 2):
+    /// reads return at most one record and writes produce exactly one record.
+    datagram: bool,
     raw: Vec<u8>,
     raw_pos: usize,
     read_pending: Option<(usize, usize)>,
@@ -454,11 +459,17 @@ struct VmessStream {
 }
 
 impl VmessStream {
-    fn new(inner: BoxStream, read_codec: VmBodyCodec, write_codec: VmBodyCodec) -> Self {
+    fn new(
+        inner: BoxStream,
+        read_codec: VmBodyCodec,
+        write_codec: VmBodyCodec,
+        datagram: bool,
+    ) -> Self {
         Self {
             inner,
             read_codec: Some(read_codec),
             write_codec: Some(write_codec),
+            datagram,
             raw: Vec::new(),
             raw_pos: 0,
             read_pending: None,
@@ -530,6 +541,9 @@ impl VmessStream {
                 return Ok(progressed);
             }
             self.plain.extend_from_slice(&payload);
+            if self.datagram {
+                return Ok(progressed);
+            }
         }
     }
 
@@ -573,6 +587,17 @@ impl VmessStream {
             .write_codec
             .as_mut()
             .context("VMess write side closed")?;
+        if self.datagram {
+            if data.len() > MAX_PAYLOAD {
+                bail!(
+                    "VMess UDP datagram of {} bytes exceeds the {MAX_PAYLOAD}-byte record limit",
+                    data.len()
+                );
+            }
+            let rec = codec.encode_record(data)?;
+            self.pending.extend_from_slice(&rec);
+            return Ok(());
+        }
         let mut offset = 0;
         loop {
             let n = std::cmp::min(MAX_PAYLOAD, data.len() - offset);
@@ -704,6 +729,7 @@ struct ParsedRequest {
     options: u8,
     security: u8,
     target: Target,
+    udp: bool,
 }
 
 fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
@@ -745,7 +771,7 @@ fn decode_target_slice(buf: &[u8]) -> Result<(Target, usize)> {
 }
 
 fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
-    if plain.len() < 38 + 7 + 4 {
+    if plain.len() < 38 + 4 {
         bail!("VMess request header too short");
     }
     if plain[0] != VERSION {
@@ -763,15 +789,20 @@ fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
         bail!("VMess reserved byte is non-zero");
     }
     let command = plain[37];
-    if command != CMD_TCP {
-        bail!("unsupported VMess command {command} (only TCP is implemented)");
-    }
     let body_end = plain.len() - 4;
     let expected = u32::from_be_bytes(plain[body_end..].try_into().unwrap());
     if fnv1a(&plain[..body_end]) != expected {
         bail!("VMess request header FNV1a checksum mismatch");
     }
-    let (target, consumed) = decode_target_slice(&plain[38..body_end])?;
+    let (target, consumed) = match command {
+        CMD_TCP | CMD_UDP => decode_target_slice(&plain[38..body_end])?,
+        CMD_MUX => (
+            // Xray's mux command carries no address: the target is implied.
+            Target::new(Address::Domain("v1.mux.cool".to_owned()), 0),
+            0,
+        ),
+        other => bail!("unsupported VMess command {other} (supported: TCP, UDP, Mux)"),
+    };
     if consumed + padding_len != body_end - 38 {
         bail!("VMess request padding mismatch");
     }
@@ -788,6 +819,7 @@ fn parse_request_plain(plain: &[u8]) -> Result<ParsedRequest> {
         options,
         security,
         target,
+        udp: command == CMD_UDP,
     })
 }
 
@@ -1059,6 +1091,7 @@ impl VmessInbound {
             response_marker: req.response_marker,
             options: req.options,
             security: req.security,
+            udp: req.udp,
         };
         Ok(Accepted {
             target: req.target,
@@ -1077,9 +1110,16 @@ pub struct VmessServerSession {
     response_marker: u8,
     options: u8,
     security: u8,
+    udp: bool,
 }
 
 impl VmessServerSession {
+    /// True when the request used the VMess UDP command, so the session
+    /// stream is datagram-oriented rather than a byte stream.
+    pub fn is_udp(&self) -> bool {
+        self.udp
+    }
+
     /// Sends the encrypted response header and returns a stream that encrypts
     /// responses and decrypts requests.
     pub async fn complete(self, mut stream: BoxStream) -> Result<BoxStream> {
@@ -1106,7 +1146,12 @@ impl VmessServerSession {
             &self.request_iv,
             self.options,
         )?;
-        Ok(Box::new(VmessStream::new(stream, read_codec, write_codec)))
+        Ok(Box::new(VmessStream::new(
+            stream,
+            read_codec,
+            write_codec,
+            self.udp,
+        )))
     }
 }
 
@@ -1122,10 +1167,41 @@ fn security_from_name(name: &str) -> Result<u8> {
 }
 
 pub async fn connect(
-    mut stream: BoxStream,
+    stream: BoxStream,
     id: &[u8; 16],
     security_name: &str,
     target: &Target,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_TCP, Some(target)).await
+}
+
+/// Opens a VMess UDP stream (`command = 2`). Each write becomes one AEAD
+/// record and each read returns one datagram.
+pub async fn connect_udp(
+    stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+    target: &Target,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_UDP, Some(target)).await
+}
+
+/// Opens a VMess mux session (`command = 3`). The header carries no target
+/// address; Xray implies `v1.mux.cool`.
+pub async fn connect_mux(
+    stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+) -> Result<BoxStream> {
+    connect_with(stream, id, security_name, CMD_MUX, None).await
+}
+
+async fn connect_with(
+    mut stream: BoxStream,
+    id: &[u8; 16],
+    security_name: &str,
+    command: u8,
+    target: Option<&Target>,
 ) -> Result<BoxStream> {
     let security = security_from_name(security_name)?;
     let command_key = command_key(id);
@@ -1147,8 +1223,10 @@ pub async fn connect(
     plain.push(OPTIONS_DEFAULT);
     plain.push(((padding_len as u8) << 4) | security);
     plain.push(0);
-    plain.push(CMD_TCP);
-    write_target_vmess(&mut plain, target).await?;
+    plain.push(command);
+    if let Some(target) = target {
+        write_target_vmess(&mut plain, target).await?;
+    }
     let pad_start = plain.len();
     plain.resize(pad_start + padding_len, 0);
     rng.fill_bytes(&mut plain[pad_start..]);
@@ -1197,6 +1275,7 @@ pub async fn connect(
         stripped,
         read_codec,
         write_codec,
+        command == CMD_UDP,
     )))
 }
 

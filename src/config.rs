@@ -53,6 +53,24 @@ pub struct OutboundConfig {
     pub settings: Value,
     #[serde(default)]
     pub stream_settings: Option<StreamSettings>,
+    #[serde(default)]
+    pub mux: Option<MuxConfig>,
+}
+
+/// Xray `MuxConfig` (`outbounds[].mux`). `concurrency < 0` disables mux,
+/// `xudpConcurrency < 0` sends UDP outside mux, and `xudpProxyUDP443`
+/// controls what happens to UDP/443 (`reject` by default).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub concurrency: i32,
+    #[serde(default)]
+    pub xudp_concurrency: i32,
+    #[serde(default)]
+    pub xudp_proxy_udp443: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -191,10 +191,53 @@ async fn read_address<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -> Result<Addre
 
 /// VLESS and VMess put the port before the address and use types 1/2/3.
 pub async fn write_target_vmess<W: AsyncWrite + Unpin>(w: &mut W, t: &Target) -> Result<()> {
-    let mut out = t.port.to_be_bytes().to_vec();
-    out.extend_from_slice(&encode_vmess_address(&t.address)?);
+    let mut out = Vec::with_capacity(20);
+    encode_target_vmess_into(t, &mut out)?;
     w.write_all(&out).await?;
     Ok(())
+}
+
+/// Encodes a target in the VMess/VLESS layout (port, then address type 1/2/3)
+/// into `out`. Mux.Cool metadata uses the same encoding after its network byte.
+pub fn encode_target_vmess_into(t: &Target, out: &mut Vec<u8>) -> Result<()> {
+    out.extend_from_slice(&t.port.to_be_bytes());
+    out.extend_from_slice(&encode_vmess_address(&t.address)?);
+    Ok(())
+}
+
+/// Parses a target in the VMess/VLESS layout from the start of `buf`.
+/// Returns the target and the number of bytes consumed.
+pub fn parse_target_vmess(buf: &[u8]) -> Result<(Target, usize)> {
+    let port_bytes = buf.get(..2).context("truncated VMess target port")?;
+    let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
+    let atyp = *buf.get(2).context("truncated VMess target address type")?;
+    let (address, used) = match atyp {
+        1 => {
+            let b = buf.get(3..7).context("truncated VMess IPv4 target")?;
+            let octets: [u8; 4] = b.try_into().unwrap();
+            (Address::Ip(IpAddr::V4(octets.into())), 7)
+        }
+        3 => {
+            let len = *buf.get(3).context("truncated VMess IPv6 target")? as usize;
+            if len != 16 {
+                bail!("bad VMess IPv6 target length {len}");
+            }
+            let b = buf.get(4..20).context("truncated VMess IPv6 target")?;
+            let octets: [u8; 16] = b.try_into().unwrap();
+            (Address::Ip(IpAddr::V6(octets.into())), 20)
+        }
+        2 => {
+            let len = *buf.get(3).context("truncated VMess domain length")? as usize;
+            if len == 0 {
+                bail!("empty VMess domain");
+            }
+            let raw = buf.get(4..4 + len).context("truncated VMess domain")?;
+            let domain = std::str::from_utf8(raw).context("VMess domain is not UTF-8")?;
+            (Address::Domain(domain.to_owned()), 4 + len)
+        }
+        other => bail!("unsupported VMess address type {other}"),
+    };
+    Ok((Target::new(address, port), used))
 }
 
 pub async fn read_target_vmess<R: AsyncRead + Unpin>(r: &mut R) -> Result<Target> {
