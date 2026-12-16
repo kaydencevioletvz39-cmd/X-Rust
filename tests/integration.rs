@@ -2309,3 +2309,84 @@ async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Resu
     running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
+    init_logging();
+    // Fallback destination: reads the PROXY header line and sends it back.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fallback_port = listener.local_addr()?.port();
+    let fallback_task = tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return;
+        };
+        let mut line = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            match s.read(&mut b).await {
+                Ok(1) => {
+                    line.push(b[0]);
+                    if line.ends_with(b"\r\n") {
+                        break;
+                    }
+                }
+                _ => return,
+            }
+        }
+        let _ = s.write_all(&line).await;
+        // Drain remaining client bytes so closing does not reset the socket
+        // before the echoed header is read by the test.
+        let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+    });
+
+    let cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {
+                "clients": [{"id": UUID}], "decryption": "none",
+                "fallbacks": [{"dest": fallback_port, "name": "", "alpn": "", "path": "", "xver": 1}]
+            },
+            "streamSettings": {"network": "tcp", "security": "none"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(cfg)?);
+    let running = instance.start().await?;
+    let port = running.addrs[0].port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await?;
+    let mut header = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut b))
+            .await
+            .context("PROXY header timed out")??;
+        if n == 0 {
+            break;
+        }
+        header.push(b[0]);
+        if header.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&header);
+    let parts: Vec<&str> = text.trim_end().split(' ').collect();
+    anyhow::ensure!(
+        parts.len() == 6 && parts[0] == "PROXY" && parts[1] == "TCP4",
+        "unexpected PROXY header: {text:?}"
+    );
+    anyhow::ensure!(parts[2] == "127.0.0.1" && parts[3] == "127.0.0.1");
+    anyhow::ensure!(parts[4].parse::<u16>().is_ok());
+    anyhow::ensure!(
+        parts[5] == port.to_string(),
+        "unexpected local port: {text:?}"
+    );
+
+    running.shutdown().await;
+    fallback_task.abort();
+    Ok(())
+}

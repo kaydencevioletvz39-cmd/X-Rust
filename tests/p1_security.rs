@@ -361,6 +361,16 @@ fn vless_fallbacks_are_validated_and_trojan_rejected() {
         .context("VLESS with empty fallbacks should load")
         .unwrap();
 
+    // PROXY protocol versions 1 and 2 are accepted for fallbacks.
+    for xver in [1, 2] {
+        Instance::from_config(base(
+            "vless",
+            json!([{"dest": 8080, "name": "", "alpn": "", "path": "", "xver": xver}]),
+        ))
+        .with_context(|| format!("fallback xver {xver} must be accepted"))
+        .unwrap();
+    }
+
     // Unsupported fallback features fail explicitly.
     for (fallback, needle) in [
         (
@@ -372,7 +382,7 @@ fn vless_fallbacks_are_validated_and_trojan_rejected() {
             "alpn",
         ),
         (
-            json!({"dest": 8080, "name": "", "alpn": "", "path": "", "xver": 1}),
+            json!({"dest": 8080, "name": "", "alpn": "", "path": "", "xver": 3}),
             "xver",
         ),
         (

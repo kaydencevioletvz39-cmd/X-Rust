@@ -618,6 +618,8 @@ struct VlessFallback {
     /// Exact HTTP path to match; empty means the default entry.
     path: String,
     dest: Target,
+    /// PROXY protocol version sent to the fallback destination (0 = none).
+    xver: u64,
 }
 
 fn decryption_is_none(settings: &Value) -> bool {
@@ -688,8 +690,8 @@ fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
             bail!("fallbacks[{idx}].alpn is not supported by this build (ALPN-based fallback matching is not implemented)");
         }
         let xver = entry.get("xver").and_then(Value::as_u64).unwrap_or(0);
-        if xver != 0 {
-            bail!("fallbacks[{idx}].xver {xver} is not supported by this build (PROXY protocol is not implemented)");
+        if xver > 2 {
+            bail!("fallbacks[{idx}].xver {xver} is not supported (valid: 0, 1, 2)");
         }
         let dest_raw = entry
             .get("dest")
@@ -697,7 +699,7 @@ fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
         let dest =
             parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
         let path = json_str(entry, "path").unwrap_or("").to_owned();
-        out.push(VlessFallback { path, dest });
+        out.push(VlessFallback { path, dest, xver });
     }
     Ok(out)
 }
@@ -745,6 +747,8 @@ fn pick_vless_fallback<'a>(
 async fn precheck_vless_fallback(
     inbound: &Inbound,
     mut stream: BoxStream,
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
 ) -> Result<Option<BoxStream>> {
     let mut head = [0u8; 17];
     let mut filled = 0usize;
@@ -811,6 +815,21 @@ async fn precheck_vless_fallback(
         .await
         .with_context(|| format!("connect fallback dest {}", entry.dest))?;
     let _ = dest.set_nodelay(true);
+    if entry.xver != 0 {
+        let mut dest = dest;
+        dest.write_all(&fallback_proxy_header(entry.xver, peer, local))
+            .await
+            .with_context(|| format!("write PROXY header to fallback dest {}", entry.dest))?;
+        let client: BoxStream = Box::new(crate::sniff::Replay::new(prefix, stream));
+        let result = relay(client, boxed(dest)).await;
+        tracing::debug!(
+            inbound = %inbound.tag,
+            dest = %entry.dest,
+            "VLESS fallback relay ended"
+        );
+        result?;
+        return Ok(None);
+    }
     let client: BoxStream = Box::new(crate::sniff::Replay::new(prefix, stream));
     let result = relay(client, boxed(dest)).await;
     tracing::debug!(
@@ -820,6 +839,60 @@ async fn precheck_vless_fallback(
     );
     result?;
     Ok(None)
+}
+
+fn fallback_proxy_header(
+    xver: u64,
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> Vec<u8> {
+    match xver {
+        1 => match (peer, local) {
+            (Some(p), Some(l)) if p.is_ipv4() && l.is_ipv4() => format!(
+                "PROXY TCP4 {} {} {} {}\r\n",
+                p.ip(),
+                l.ip(),
+                p.port(),
+                l.port()
+            )
+            .into_bytes(),
+            (Some(p), Some(l)) if p.is_ipv6() && l.is_ipv6() => format!(
+                "PROXY TCP6 {} {} {} {}\r\n",
+                p.ip(),
+                l.ip(),
+                p.port(),
+                l.port()
+            )
+            .into_bytes(),
+            _ => b"PROXY UNKNOWN\r\n".to_vec(),
+        },
+        2 => {
+            let mut out = b"\r\n\r\n\x00\r\nQUIT\n".to_vec();
+            match (peer, local) {
+                (Some(p), Some(l)) if p.is_ipv4() && l.is_ipv4() => {
+                    out.extend_from_slice(&[0x21, 0x11, 0x00, 0x0c]);
+                    if let (IpAddr::V4(pip), IpAddr::V4(lip)) = (p.ip(), l.ip()) {
+                        out.extend_from_slice(&pip.octets());
+                        out.extend_from_slice(&lip.octets());
+                    }
+                    out.extend_from_slice(&p.port().to_be_bytes());
+                    out.extend_from_slice(&l.port().to_be_bytes());
+                }
+                (Some(p), Some(l)) if p.is_ipv6() && l.is_ipv6() => {
+                    out.extend_from_slice(&[0x21, 0x21, 0x00, 0x24]);
+                    if let (IpAddr::V6(pip), IpAddr::V6(lip)) = (p.ip(), l.ip()) {
+                        out.extend_from_slice(&pip.octets());
+                        out.extend_from_slice(&lip.octets());
+                    }
+                    out.extend_from_slice(&p.port().to_be_bytes());
+                    out.extend_from_slice(&l.port().to_be_bytes());
+                }
+                _ => out.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]),
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
@@ -2383,8 +2456,10 @@ impl Instance {
     ) -> Result<()> {
         let _ = tcp.set_nodelay(true);
         let peer = tcp.peer_addr().ok();
+        let local = tcp.local_addr().ok();
         let raw: BoxStream = boxed(tcp);
-        self.handle_transport_stream(inbound, raw, peer).await
+        self.handle_transport_stream(inbound, raw, peer, local)
+            .await
     }
 
     /// Runs the transport handshake (TLS, WS, gRPC, ...) on a byte stream that
@@ -2394,6 +2469,7 @@ impl Instance {
         inbound: Arc<Inbound>,
         raw: BoxStream,
         peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
     ) -> Result<()> {
         let Some(permit) = self.acquire_handshake_permit().await else {
             self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
@@ -2425,7 +2501,8 @@ impl Instance {
                 return Err(e).context("inbound transport handshake");
             }
         };
-        self.handle_protocol_stream(inbound, stream, peer).await
+        self.handle_protocol_stream(inbound, stream, peer, local)
+            .await
     }
 
     /// Runs the inbound protocol handshake on a stream whose transport layer
@@ -2436,6 +2513,7 @@ impl Instance {
         inbound: Arc<Inbound>,
         stream: BoxStream,
         peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
     ) -> Result<()> {
         let Some(permit) = self.acquire_handshake_permit().await else {
             self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
@@ -2448,7 +2526,7 @@ impl Instance {
             // VLESS fallbacks: non-VLESS first bytes are relayed to the
             // matching fallback destination instead of failing the handshake.
             let stream = if !inbound.vless_fallbacks.is_empty() {
-                match precheck_vless_fallback(&inbound, stream).await? {
+                match precheck_vless_fallback(&inbound, stream, peer, local).await? {
                     Some(stream) => stream,
                     None => return Ok::<_, anyhow::Error>(None),
                 }
@@ -2844,11 +2922,11 @@ impl Instance {
                     tokio::spawn(async move {
                         let result = if xhttp {
                             engine
-                                .handle_protocol_stream(inbound.clone(), stream, None)
+                                .handle_protocol_stream(inbound.clone(), stream, None, None)
                                 .await
                         } else {
                             engine
-                                .handle_transport_stream(inbound.clone(), stream, None)
+                                .handle_transport_stream(inbound.clone(), stream, None, None)
                                 .await
                         };
                         if let Err(e) = result {
