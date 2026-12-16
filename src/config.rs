@@ -52,6 +52,32 @@ pub struct InboundConfig {
     pub settings: Value,
     #[serde(default)]
     pub stream_settings: Option<StreamSettings>,
+    /// Xray-compatible inbound sniffing (`sniffing` section).
+    #[serde(default)]
+    pub sniffing: Option<SniffingConfig>,
+}
+
+/// Xray-compatible sniffing configuration (first-packet HTTP/TLS detection).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SniffingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Protocols allowed to override the route destination: `http`, `tls`
+    /// (`https` / `ssl` are accepted as aliases).
+    #[serde(default)]
+    pub dest_override: Vec<String>,
+    #[serde(default)]
+    pub domains_excluded: Vec<String>,
+    #[serde(default)]
+    pub ips_excluded: Vec<String>,
+    /// Accepted for Xray compatibility; metadata sniffing (FakeDNS) is not
+    /// implemented, so enabling this alone has no effect.
+    #[serde(default)]
+    pub metadata_only: bool,
+    /// When true the sniffed domain affects routing only, not the dial target.
+    #[serde(default)]
+    pub route_only: bool,
 }
 
 fn default_listen() -> String {

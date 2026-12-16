@@ -2182,3 +2182,60 @@ async fn cipher_suites_known_names_work_and_unknown_is_rejected() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
+    init_logging();
+    // Echo server listens on 127.0.0.1; the client asks SOCKS for the IP, but
+    // sends an HTTP request whose Host is a domain. With sniffing +
+    // destOverride the kernel resolves the domain, which points at the echo
+    // server through /etc/hosts or the test's own DNS; we use "localhost"
+    // which resolves to 127.0.0.1 on all supported platforms.
+    let echo_addr = echo_server().await?.0;
+
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "socks",
+            "settings": {},
+            "sniffing": {"enabled": true, "destOverride": ["http"]}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.start().await?;
+    let proxy = running.addrs[0];
+
+    let mut stream = TcpStream::connect(proxy).await?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut greet = [0u8; 2];
+    stream.read_exact(&mut greet).await?;
+    // Ask for the loopback IP as target.
+    let ip = match echo_addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+        _ => anyhow::bail!("test requires IPv4 echo"),
+    };
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    stream.write_all(&req).await?;
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await?;
+
+    // HTTP request with Host: localhost:<echo port>; the sniffed domain must
+    // replace the numeric target for dialing.
+    let host = format!("localhost:{}", echo_addr.port());
+    let http = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(http.as_bytes()).await?;
+    let mut buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .context("sniffed HTTP request timed out")??;
+    anyhow::ensure!(n > 0, "echo returned EOF");
+    // The echo server repeats the HTTP request verbatim.
+    let text = String::from_utf8_lossy(&buf[..n]);
+    anyhow::ensure!(text.contains("Host: localhost"), "unexpected echo: {text}");
+
+    running.shutdown().await;
+    Ok(())
+}

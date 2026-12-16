@@ -7,6 +7,8 @@
 //! re-served before the underlying stream, so no application data is lost.
 
 use crate::address::{Address, Target};
+use crate::config::SniffingConfig;
+use crate::router::Cidr;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -16,7 +18,7 @@ pub const SNIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// Upper bound on the bytes sniffing may buffer.
 pub const SNIFF_MAX_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SniffProtocol {
     Http,
     Tls,
@@ -244,6 +246,31 @@ impl<R: AsyncWrite + Unpin> AsyncWrite for Replay<R> {
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+/// Returns true when `domainsExcluded` / `ipsExcluded` forbid overriding the
+/// destination with this sniff result. Domain entries are case-insensitive
+/// substring matches (Xray's default substring rule); IP entries are CIDRs
+/// matched against the *original* target address.
+pub fn is_excluded(result: &SniffResult, original: &Target, cfg: &SniffingConfig) -> bool {
+    let domain = result.domain.to_ascii_lowercase();
+    if cfg.domains_excluded.iter().any(|d| {
+        let d = d.trim().trim_start_matches("domain:").to_ascii_lowercase();
+        !d.is_empty() && domain.contains(&d)
+    }) {
+        return true;
+    }
+    if let Some(ip) = original.address.ip() {
+        if cfg
+            .ips_excluded
+            .iter()
+            .filter_map(|s| Cidr::parse(s))
+            .any(|c| c.contains(ip))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Applies a sniff result to a route target: returns the domain target when

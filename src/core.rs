@@ -106,6 +106,8 @@ struct Inbound {
     /// `UserStore` (P1/P3 fill this in `build_inbound`; `None` means the
     /// gRPC `AlterInbound` path answers UNIMPLEMENTED for this inbound).
     users: Option<Arc<dyn UserStore>>,
+    /// Effective sniffing settings for this inbound (Xray `sniffing`).
+    sniffing: Option<crate::config::SniffingConfig>,
     /// Email of the only configured client, when an inbound has exactly one.
     /// Used as the traffic-counter/access-log identity for protocols whose
     /// `InboundSession` does not report the authenticated user yet (see
@@ -731,6 +733,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         listen: cfg.listen.clone(),
         port: cfg.port,
         single_user_email: single_client_email(settings, &kind),
+        sniffing: cfg.sniffing.clone(),
         kind,
         stream: cfg.stream_settings.clone(),
         tcp_enabled,
@@ -1036,6 +1039,7 @@ impl Instance {
                         ss_plugin: None,
                         users: None,
                         single_user_email: None,
+                        sniffing: None,
                     };
                     if !in_tags.insert(inbound.tag.clone()) {
                         bail!("duplicate inbound tag {}", inbound.tag);
@@ -2270,6 +2274,45 @@ impl Instance {
             self.log_accept(peer, "udp", &target, &inbound.tag, "", email.as_deref());
             return self.handle_inbound_trojan_udp(inbound, stream, email).await;
         }
+        // Sniff the first application bytes (HTTP Host / TLS SNI) for
+        // destination override / route-only semantics. Runs after the
+        // transport + inbound protocol handshakes (plaintext) and before
+        // dial/UDP special cases. The replay wrapper preserves all bytes.
+        let (target, stream, sniff_result) = if let Some(cfg) = inbound.sniffing.as_ref() {
+            if cfg.enabled && !cfg.metadata_only {
+                let protocols: std::collections::HashSet<_> = cfg
+                    .dest_override
+                    .iter()
+                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                        "http" => Some(crate::sniff::SniffProtocol::Http),
+                        "tls" | "https" | "ssl" => Some(crate::sniff::SniffProtocol::Tls),
+                        _ => None,
+                    })
+                    .collect();
+                let (prefix, replay) = crate::sniff::sniff_stream(
+                    stream,
+                    crate::sniff::SNIFF_TIMEOUT,
+                    crate::sniff::SNIFF_MAX_BYTES,
+                )
+                .await;
+                let result = crate::sniff::sniff(&prefix);
+                let new_target = match &result {
+                    Some(r)
+                        if protocols.contains(&r.protocol)
+                            && !crate::sniff::is_excluded(r, &target, cfg) =>
+                    {
+                        crate::sniff::route_target(&target, r, !cfg.route_only)
+                    }
+                    _ => target.clone(),
+                };
+                (new_target, Box::new(replay) as BoxStream, result)
+            } else {
+                (target, stream, None)
+            }
+        } else {
+            (target, stream, None)
+        };
+        let _ = sniff_result; // reserved for protocol matcher / access log
         let out_tag = self
             .router
             .select_async_with(
