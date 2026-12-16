@@ -214,7 +214,8 @@ pub struct SniffResult {
     /// `net.ParseAddress(Host).String()` — a canonical IP string when the
     /// `Host` was an IP literal (`10.0.0.1`, `::1`, brackets stripped), a
     /// lowercased domain name otherwise (trailing dots are kept, as in Xray);
-    /// for TLS the lowercased SNI with trailing dots trimmed.
+    /// for TLS the lowercased SNI; a trailing dot is rejected, not trimmed
+    /// (Xray's `ReadClientHello` returns `errNotClientHello` for it).
     pub domain: String,
     /// Explicit port from an HTTP `Host` header, when it carried one. This is
     /// informational only: Xray's dispatcher replaces just the address and
@@ -491,9 +492,25 @@ fn sniffed_address(value: &str) -> Address {
 }
 
 /// Parses a TLS ClientHello record (type 0x16, legacy version 0x03xx) from
-/// `data` and extracts SNI (extension 0x0000, host_name type 0).
+/// `data` and extracts SNI (extension 0x0000, `host_name` type 0).
 ///
-/// Returns `None` on incomplete/truncated/malformed data.
+/// The SNI validation follows Xray's `ReadClientHello`
+/// (`common/protocol/tls/sniff.go`):
+///
+/// * the server-name list length must equal the bytes remaining in the
+///   extension, and every name entry is walked in turn until a `host_name`
+///   (`type == 0`) entry is found;
+/// * a `host_name` of length 0 is rejected (`errNotClientHello`);
+/// * any byte `<= ' '` (0x20) rejects the name: Xray returns
+///   `ErrProtoNeedMoreData` there (a QUIC-separated ClientHello can carry a
+///   truncated name), which keeps the sniffer pending but never produces a
+///   result, so no SNI is reported;
+/// * a trailing dot is rejected (`errNotClientHello`, RFC 6066) instead of
+///   being trimmed;
+/// * a name entry of another type is skipped, not treated as the SNI.
+///
+/// Returns `None` on incomplete/truncated/malformed data and when no
+/// `host_name` entry is present.
 pub fn sniff_tls(data: &[u8]) -> Option<SniffResult> {
     if data.len() < 5 || data[0] != 0x16 || data[1] != 0x03 {
         return None;
@@ -529,10 +546,14 @@ pub fn sniff_tls(data: &[u8]) -> Option<SniffResult> {
     let ext_total = u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]) as usize;
     p = p.checked_add(2)?;
     let ext_end = p.checked_add(ext_total)?;
-    if ext_end > body.len() {
+    // Xray: `if extensionsLength != len(data) { return errNotClientHello }`.
+    if ext_end != body.len() {
         return None;
     }
-    while p + 4 <= ext_end {
+    while p < ext_end {
+        if ext_end - p < 4 {
+            return None;
+        }
         let typ = u16::from_be_bytes([body[p], body[p + 1]]);
         let len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
         p += 4;
@@ -541,26 +562,54 @@ pub fn sniff_tls(data: &[u8]) -> Option<SniffResult> {
             return None;
         }
         if typ == 0x0000 {
-            // server_name_list: 2-byte list length, then type(1) + 2-byte len.
+            // server-name list: 2-byte list length, then entries of
+            // type(1) + 2-byte name length + name.
             let list = &body[p..end];
-            if list.len() < 5 || list[2] != 0x00 {
+            if list.len() < 2 {
                 return None;
             }
-            let name_len = u16::from_be_bytes([list[3], list[4]]) as usize;
-            if name_len == 0 || 5 + name_len > list.len() {
+            let names_len = u16::from_be_bytes([list[0], list[1]]) as usize;
+            let mut names = &list[2..];
+            // Xray: `if len(d) != namesLen { return errNotClientHello }`.
+            if names.len() != names_len {
                 return None;
             }
-            let name = std::str::from_utf8(&list[5..5 + name_len]).ok()?;
-            let domain = name.trim_end_matches('.').to_ascii_lowercase();
-            if domain.is_empty() {
-                return None;
+            while !names.is_empty() {
+                if names.len() < 3 {
+                    return None;
+                }
+                let name_type = names[0];
+                let name_len = u16::from_be_bytes([names[1], names[2]]) as usize;
+                names = &names[3..];
+                if names.len() < name_len {
+                    return None;
+                }
+                if name_type == 0 {
+                    // RFC 6066 requires a non-empty `host_name`.
+                    if name_len == 0 {
+                        return None;
+                    }
+                    let raw = &names[..name_len];
+                    // Xray: a byte <= ' ' yields `ErrProtoNeedMoreData`
+                    // (a possibly truncated name); no sniff result either way.
+                    if raw.iter().any(|&b| b <= b' ') {
+                        return None;
+                    }
+                    // An SNI value may not include a trailing dot
+                    // (Xray: `if b == '.' { return errNotClientHello }`).
+                    if raw[name_len - 1] == b'.' {
+                        return None;
+                    }
+                    let domain = std::str::from_utf8(raw).ok()?.to_ascii_lowercase();
+                    return Some(SniffResult {
+                        protocol: SniffProtocol::Tls,
+                        domain,
+                        port: None,
+                        attrs: BTreeMap::new(),
+                    });
+                }
+                names = &names[name_len..];
             }
-            return Some(SniffResult {
-                protocol: SniffProtocol::Tls,
-                domain,
-                port: None,
-                attrs: BTreeMap::new(),
-            });
         }
         p = end;
     }
@@ -577,8 +626,13 @@ pub fn sniff(data: &[u8]) -> Option<SniffResult> {
 /// is still replayed so the caller sees the original stream unchanged.
 ///
 /// Reading stops as soon as the buffered prefix yields a sniff result, contains
-/// the `\r\n\r\n` head terminator (attributes are complete even without a
-/// `Host`), completes a TLS record, or can no longer become HTTP or TLS.
+/// the `\r\n\r\n` head terminator while the prefix is (or can still be) an
+/// HTTP request (attributes are complete even without a `Host`), completes a
+/// TLS record, or can no longer become HTTP or TLS. The `\r\n\r\n` check is
+/// deliberately gated on the prefix being an HTTP candidate: the same four
+/// bytes can occur inside a split TLS ClientHello (random, session id, key
+/// share), and a TLS record must be read to its declared boundary so the SNI
+/// can still be extracted.
 pub async fn sniff_stream<R: AsyncRead + Unpin>(
     mut r: R,
     timeout: std::time::Duration,
@@ -605,7 +659,12 @@ pub async fn sniff_stream<R: AsyncRead + Unpin>(
             head_end |= data[from..].windows(4).any(|w| w == b"\r\n\r\n");
             scanned = filled;
         }
-        if head_end {
+        // `\r\n\r\n` completes an HTTP head, but those bytes can also appear
+        // in a TLS ClientHello (or any binary protocol) that is still being
+        // buffered. Only an HTTP candidate stops on the terminator; a TLS
+        // record keeps reading to its declared length below. Xray's sniffer
+        // similarly waits for the complete record before giving up on SNI.
+        if head_end && could_be_http_method(data) {
             break;
         }
         // Once a TLS record header is complete we know exactly how many bytes
@@ -936,13 +995,23 @@ mod tests {
         // ClientHello body: version(2) random(32) sid_len(1)=0
         // cipher_suites len(2)=2 + one suite; compression len(1)=1 + method
         // extensions len(2) = 4 + 5 + sni.len()
+        let mut list = Vec::new();
+        // names_len covers the name entries: type(1) + len(2) + name.
+        list.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+        list.push(0x00);
+        list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        list.extend_from_slice(sni);
+        tls_hello_with_server_name_list(&list)
+    }
+
+    /// Builds a ClientHello record carrying a server-name extension whose
+    /// payload is `list` verbatim, so tests can add malformed list lengths or
+    /// extra name entries.
+    fn tls_hello_with_server_name_list(list: &[u8]) -> Vec<u8> {
         let mut ext = Vec::new();
         ext.extend_from_slice(&0x0000u16.to_be_bytes());
-        ext.extend_from_slice(&((5 + sni.len()) as u16).to_be_bytes());
-        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        ext.push(0x00);
-        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        ext.extend_from_slice(sni);
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(list);
 
         let mut body = vec![0x03, 0x03];
         body.extend_from_slice(&[0u8; 32]);
@@ -971,6 +1040,81 @@ mod tests {
         assert_eq!(r.domain, "www.example.com");
         assert_eq!(r.port, None);
         assert!(sniff_tls(&record[..record.len() - 2]).is_none());
+    }
+
+    #[test]
+    fn tls_sni_validation_matches_xray_client_hello_parser() {
+        // Valid: a plain host name is lowercased.
+        assert_eq!(
+            sniff_tls(&tls_hello_with_sni(b"Example.COM"))
+                .unwrap()
+                .domain,
+            "example.com"
+        );
+        // Xray rejects a trailing dot (`errNotClientHello`) instead of trimming
+        // it, so no override happens for `example.com.`.
+        assert!(sniff_tls(&tls_hello_with_sni(b"example.com.")).is_none());
+        assert!(sniff_tls(&tls_hello_with_sni(b".")).is_none());
+        // Any byte <= 0x20 rejects the name (Xray returns ErrProtoNeedMoreData
+        // for control characters / spaces, which never yields a sniff result).
+        assert!(sniff_tls(&tls_hello_with_sni(b"example.com ")).is_none());
+        assert!(sniff_tls(&tls_hello_with_sni(b"bad host")).is_none());
+        assert!(sniff_tls(&tls_hello_with_sni(b"\x01example.com")).is_none());
+        assert!(sniff_tls(&tls_hello_with_sni(b"example.com\n")).is_none());
+        // 0x21 ('!') is the first accepted byte.
+        assert_eq!(
+            sniff_tls(&tls_hello_with_sni(b"!ok")).unwrap().domain,
+            "!ok"
+        );
+
+        // The server-name list length must equal the remaining extension
+        // bytes: a list length that is one byte too long (or too short) is a
+        // ClientHello error, not a partial parse.
+        let mut list = Vec::new();
+        list.extend_from_slice(&(11u16 + 1).to_be_bytes()); // claims 12 bytes
+        list.push(0x00);
+        list.extend_from_slice(&11u16.to_be_bytes());
+        list.extend_from_slice(b"example.com");
+        assert!(sniff_tls(&tls_hello_with_server_name_list(&list)).is_none());
+        let mut list = Vec::new();
+        list.extend_from_slice(&(11u16 - 1).to_be_bytes()); // claims 10 bytes
+        list.push(0x00);
+        list.extend_from_slice(&11u16.to_be_bytes());
+        list.extend_from_slice(b"example.com");
+        assert!(sniff_tls(&tls_hello_with_server_name_list(&list)).is_none());
+
+        // Every name entry is walked: a leading non-host_name entry is skipped
+        // and the later host_name entry wins.
+        let mut list = Vec::new();
+        list.extend_from_slice(&(3u16 + 3 + 11 + 3).to_be_bytes());
+        list.push(0x01); // name_type != 0: not a host_name
+        list.extend_from_slice(&3u16.to_be_bytes());
+        list.extend_from_slice(b"abc");
+        list.push(0x00);
+        list.extend_from_slice(&11u16.to_be_bytes());
+        list.extend_from_slice(b"example.com");
+        assert_eq!(
+            sniff_tls(&tls_hello_with_server_name_list(&list))
+                .unwrap()
+                .domain,
+            "example.com"
+        );
+
+        // A list with only an unknown-type entry and no host_name yields no
+        // SNI at all (Xray walks the whole list and ends with errNotTLS).
+        let mut list = Vec::new();
+        list.extend_from_slice(&(3u16 + 1).to_be_bytes());
+        list.push(0x01);
+        list.extend_from_slice(&1u16.to_be_bytes());
+        list.push(b'x');
+        assert!(sniff_tls(&tls_hello_with_server_name_list(&list)).is_none());
+
+        // An empty host_name is rejected (RFC 6066 requires a non-empty name).
+        let mut list = Vec::new();
+        list.extend_from_slice(&3u16.to_be_bytes());
+        list.push(0x00);
+        list.extend_from_slice(&0u16.to_be_bytes());
+        assert!(sniff_tls(&tls_hello_with_server_name_list(&list)).is_none());
     }
 
     #[test]
@@ -1211,6 +1355,110 @@ mod tests {
         let mut out = Vec::new();
         replay.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, record);
+    }
+
+    /// A ClientHello whose buffered body (random, session id, key share) can
+    /// contain the four bytes `\r\n\r\n`, split across TCP segments at the
+    /// position after the terminator so the prefix the sniffer sees first
+    /// contains it.
+    fn tls_hello_with_crlfcrlf_in_random(sni: &[u8]) -> (Vec<u8>, usize) {
+        let mut list = Vec::new();
+        list.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+        list.push(0x00);
+        list.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        list.extend_from_slice(sni);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&list);
+
+        let mut random = [0xAAu8; 32];
+        random[10..14].copy_from_slice(b"\r\n\r\n");
+
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&random);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = vec![0x01, 0, 0, 0];
+        hs[1..4].copy_from_slice(&(body.len() as u32).to_be_bytes()[1..4]);
+        hs.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01, 0, 0];
+        record[3..5].copy_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        // The test splits the record just after the `\r\n\r\n` in random
+        // (record header 5 + handshake header 4 + version 2 + offset 10..14).
+        let split = 5 + 4 + 2 + 14;
+        (record, split)
+    }
+
+    #[tokio::test]
+    async fn sniff_stream_does_not_break_tls_client_hello_containing_crlfcrlf() {
+        let (record, split) = tls_hello_with_crlfcrlf_in_random(b"crlf.example.com");
+        assert!(record[..split].windows(4).any(|w| w == b"\r\n\r\n"));
+        assert_eq!(
+            record[split..]
+                .windows(4)
+                .filter(|w| *w == b"\r\n\r\n")
+                .count(),
+            0
+        );
+
+        let (mut tx, rx) = tokio::io::duplex(128);
+        let writer_record = record.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&writer_record[..split]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tx.write_all(&writer_record[split..]).await.unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        let (prefix, mut replay) =
+            sniff_stream(rx, std::time::Duration::from_millis(400), 1024).await;
+        let elapsed = start.elapsed();
+        writer.await.unwrap();
+
+        // The `\r\n\r\n` inside the split ClientHello must not end the sniff
+        // early: the complete record is buffered and its SNI extracted.
+        assert_eq!(prefix, record);
+        assert_eq!(sniff_tls(&prefix).unwrap().domain, "crlf.example.com");
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "TLS sniff waited {elapsed:?}; should stop at the record boundary"
+        );
+        let mut out = Vec::new();
+        replay.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, record);
+    }
+
+    #[tokio::test]
+    async fn sniff_stream_still_stops_at_http_head_end_without_host() {
+        // The `\r\n\r\n` early break must keep working for HTTP candidates: an
+        // HTTP head with no Host is relayed without waiting for more bytes.
+        let request = b"GET /only HTTP/1.1\r\nX-Other: 1\r\n\r\n".to_vec();
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let writer_request = request.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&writer_request).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        });
+        let start = std::time::Instant::now();
+        let (prefix, mut replay) = sniff_stream(rx, std::time::Duration::from_secs(2), 1024).await;
+        let elapsed = start.elapsed();
+        writer.await.unwrap();
+        assert_eq!(prefix, request);
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "HTTP head-end sniff waited {elapsed:?}"
+        );
+        let mut out = Vec::new();
+        replay.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, request);
     }
 
     #[tokio::test]

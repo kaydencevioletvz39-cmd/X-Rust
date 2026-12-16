@@ -14,8 +14,18 @@
 //! The fallback path opens `dest` (bounded by a connect timeout), writes the
 //! bytes already read from the probe, then relays both directions with
 //! `copy_bidirectional`: TCP half-closes are propagated, so a probe that shuts
-//! down its write side still receives the complete dest response, and an
-//! established relay has no idle timeout (like a raw TCP forwarder).
+//! down its write side still receives the complete dest response.
+//!
+//! Fallback relays need no credentials, so they are bounded:
+//! * at most `REALITY_MIRROR_MAX_CONCURRENT` (512) relays run at once. A
+//!   probe that arrives while the cap is reached is closed immediately (its
+//!   socket is dropped, so the probe sees EOF, not REALITY error bytes) and
+//!   no `dest` connection is opened for it;
+//! * an established relay is closed after `REALITY_RELAY_IDLE_TIMEOUT`
+//!   (300 s, the Xray session-policy `connIdle` default) without traffic in
+//!   either direction. The deadline is recomputed from the last byte moved in
+//!   either direction, so any activity resets it and an active transfer is
+//!   never cut off; it is not a fixed total-duration timeout.
 
 #![allow(deprecated)] // rustls 0.23 marks the infallible builder helpers deprecated.
 
@@ -39,10 +49,14 @@ use rand::RngCore;
 use ring::hmac;
 use ring::signature::Ed25519KeyPair;
 use sha2::Sha256;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -56,8 +70,17 @@ const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 const REALITY_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REALITY_DEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound for the first flight write (the bytes already consumed from the
-/// probe); only connection setup is bounded, never an established session.
+/// probe); connection setup only, independent of the relay's idle limit.
 const REALITY_INITIAL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of concurrent unauthenticated fallback (mirror) relays. A
+/// probe beyond the cap is closed without opening a `dest` connection, so
+/// unauthenticated clients cannot accumulate unbounded relay sessions.
+const REALITY_MIRROR_MAX_CONCURRENT: usize = 512;
+/// Inactivity limit for an established fallback relay, matching Xray's default
+/// session policy `connIdle` (300 s). The timer resets whenever bytes move in
+/// either direction, so active transfers are never cut off; a relay that is
+/// silent in both directions for this long has both sockets closed.
+const REALITY_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn dest_string(settings: &RealitySettings) -> Result<Option<String>> {
     let value = settings.dest.as_ref().or(settings.target.as_ref());
@@ -483,6 +506,15 @@ fn handshake_semaphore() -> Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(1024))).clone()
 }
 
+/// Global permit pool for unauthenticated fallback (mirror) relays. Bounds
+/// how many probes can hold an inbound socket, a `dest` connection and a relay
+/// task at once; see [`REALITY_MIRROR_MAX_CONCURRENT`].
+fn mirror_semaphore() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(REALITY_MIRROR_MAX_CONCURRENT)))
+        .clone()
+}
+
 fn authenticate(settings: &RealitySettings, parsed: &ParsedClientHello) -> Result<RealityAuth> {
     let server_names = &settings.server_names;
     if !server_names.iter().any(|n| n == &parsed.sni) {
@@ -584,14 +616,178 @@ async fn read_exact_or_partial<S: AsyncRead + Unpin>(
     (buf, None)
 }
 
+/// How a bounded fallback relay ended.
+#[derive(Debug)]
+enum RelayEnd {
+    /// Both directions finished (EOF propagated as half-closes); carries the
+    /// byte counts copied client->dest and dest->client.
+    Closed {
+        client_to_target: u64,
+        target_to_client: u64,
+    },
+    /// No byte moved in either direction for the idle limit.
+    Idle,
+}
+
+/// Last-traffic timestamp shared by both relay directions. `touch` is called
+/// whenever a read or write moves at least one byte, so the idle deadline
+/// resets on traffic in either direction.
+struct RelayActivity {
+    base: Instant,
+    last_nanos: AtomicU64,
+}
+
+impl RelayActivity {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let now = self.base.elapsed().as_nanos() as u64;
+        self.last_nanos.store(now, Ordering::Release);
+    }
+
+    fn elapsed(&self) -> Duration {
+        let last = self.last_nanos.load(Ordering::Acquire);
+        let now = self.base.elapsed().as_nanos() as u64;
+        Duration::from_nanos(now.saturating_sub(last))
+    }
+}
+
+/// Wraps a relay stream and records activity whenever bytes are read or
+/// written through it. Half-close and flushing are passed through untouched.
+struct ActivityStream<S> {
+    inner: S,
+    activity: Arc<RelayActivity>,
+}
+
+impl<S> ActivityStream<S> {
+    fn new(inner: S, activity: Arc<RelayActivity>) -> Self {
+        Self { inner, activity }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            if buf.filled().len() > before {
+                this.activity.touch();
+            }
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result {
+            if *n > 0 {
+                this.activity.touch();
+            }
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Relays both directions with `copy_bidirectional` (each side's EOF becomes
+/// a write-side shutdown of the peer, so half-closes are preserved) and ends
+/// the session when no byte has moved in either direction for `idle`. The
+/// idle timer is per-activity, not a total-duration limit: any traffic in
+/// either direction extends it. On timeout the streams are dropped by the
+/// caller, closing both sockets.
+async fn relay_with_idle_timeout(
+    client: BoxStream,
+    target: BoxStream,
+    idle: Duration,
+) -> io::Result<RelayEnd> {
+    let activity = Arc::new(RelayActivity::new());
+    let mut client = ActivityStream::new(client, Arc::clone(&activity));
+    let mut target = ActivityStream::new(target, Arc::clone(&activity));
+    let copy = tokio::io::copy_bidirectional(&mut client, &mut target);
+    tokio::pin!(copy);
+    loop {
+        let remaining = idle.saturating_sub(activity.elapsed());
+        if remaining.is_zero() {
+            return Ok(RelayEnd::Idle);
+        }
+        tokio::select! {
+            biased;
+            result = &mut copy => {
+                let (client_to_target, target_to_client) = result?;
+                return Ok(RelayEnd::Closed { client_to_target, target_to_client });
+            }
+            // Wakes at the current idle deadline; the next iteration checks
+            // whether traffic arrived meanwhile and either extends the
+            // deadline or ends the session.
+            _ = tokio::time::sleep(remaining) => {}
+        }
+    }
+}
+
 /// Opens the REALITY `dest` for an unauthenticated connection and relays both
 /// directions. The first bytes already consumed from the probe are written
 /// before relaying; `copy_bidirectional` then propagates each direction's EOF
 /// by shutting down the peer's write side and keeps the other direction alive,
 /// so a client that half-closes receives the complete dest response. Only the
-/// connect and the first write are bounded by timeouts: an established relay
-/// session has no idle timeout, matching a raw TCP forwarder.
-async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> Result<()> {
+/// connect and the first write are bounded by fixed timeouts; the established
+/// relay is bounded by an inactivity timeout and a global concurrency cap
+/// (see the module docs for the exact limits).
+async fn mirror_to_dest(initial: Vec<u8>, client: BoxStream, dest: &str) -> Result<()> {
+    mirror_to_dest_limited(
+        initial,
+        client,
+        dest,
+        &mirror_semaphore(),
+        REALITY_RELAY_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// Body of [`mirror_to_dest`] with the permit pool and idle limit injected so
+/// tests can exercise the cap and timeout without touching the process-wide
+/// semaphore or waiting 300 s.
+async fn mirror_to_dest_limited(
+    initial: Vec<u8>,
+    client: BoxStream,
+    dest: &str,
+    semaphore: &Arc<Semaphore>,
+    idle: Duration,
+) -> Result<()> {
+    // Never wait for a permit: when the cap is reached the probe is closed
+    // immediately (its socket is dropped when this function returns) without
+    // dialing `dest`, keeping unauthenticated clients from queuing relay
+    // sessions.
+    let Ok(_permit) = semaphore.clone().try_acquire_owned() else {
+        tracing::debug!(
+            limit = REALITY_MIRROR_MAX_CONCURRENT,
+            "REALITY fallback relay concurrency limit reached; closing connection"
+        );
+        return Ok(());
+    };
     let tcp = timeout(REALITY_DEST_CONNECT_TIMEOUT, TcpStream::connect(dest))
         .await
         .with_context(|| format!("REALITY fallback connect to {dest} timed out"))?
@@ -604,9 +800,27 @@ async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> 
             .context("REALITY fallback write to dest timed out")?
             .context("REALITY fallback write to dest")?;
     }
-    tokio::io::copy_bidirectional(&mut client, &mut target)
+    match relay_with_idle_timeout(client, target, idle)
         .await
-        .context("REALITY fallback relay")?;
+        .context("REALITY fallback relay")?
+    {
+        RelayEnd::Closed {
+            client_to_target,
+            target_to_client,
+        } => {
+            tracing::debug!(
+                client_to_target,
+                target_to_client,
+                "REALITY fallback relay finished"
+            );
+        }
+        RelayEnd::Idle => {
+            tracing::debug!(
+                idle_secs = idle.as_secs(),
+                "REALITY fallback relay closed after inactivity"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1210,5 +1424,177 @@ mod tests {
                 .is_err(),
             "an empty probe must not open a fallback connection to dest"
         );
+    }
+
+    #[tokio::test]
+    async fn relay_with_idle_timeout_preserves_half_close_and_counts_bytes() {
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        let (target_half, mut target_peer) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(async move {
+            relay_with_idle_timeout(
+                boxed(client_half),
+                boxed(target_half),
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        client_peer.write_all(b"request").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+        let mut forwarded = Vec::new();
+        target_peer.read_to_end(&mut forwarded).await.unwrap();
+        assert_eq!(forwarded, b"request");
+        target_peer.write_all(b"response").await.unwrap();
+        target_peer.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client_peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"response");
+        match relay.await.unwrap().unwrap() {
+            RelayEnd::Closed {
+                client_to_target,
+                target_to_client,
+            } => {
+                assert_eq!(client_to_target, 7);
+                assert_eq!(target_to_client, 8);
+            }
+            RelayEnd::Idle => panic!("a half-closed relay that finished must not report Idle"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_closes_after_inactivity_and_releases_permit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let dest_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            request
+        });
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        let idle = Duration::from_millis(100);
+        let relay = tokio::spawn({
+            let semaphore = Arc::clone(&semaphore);
+            let dest = dest_addr.to_string();
+            async move {
+                mirror_to_dest_limited(
+                    b"PROBE".to_vec(),
+                    boxed(client_half),
+                    &dest,
+                    &semaphore,
+                    idle,
+                )
+                .await
+            }
+        });
+        let started = std::time::Instant::now();
+        // Neither side sends anything after the probe: the relay must close
+        // the client side after the idle limit instead of holding it forever.
+        let mut tail = Vec::new();
+        timeout(Duration::from_secs(5), client_peer.read_to_end(&mut tail))
+            .await
+            .expect("idle relay must close the client within the idle limit")
+            .unwrap();
+        assert!(tail.is_empty(), "idle close must not send error bytes");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= idle / 2,
+            "relay closed before the idle limit elapsed: {elapsed:?}"
+        );
+        relay.await.unwrap().unwrap();
+        // The dest side is closed too, so a dest that waits for EOF finishes.
+        assert_eq!(dest_task.await.unwrap(), b"PROBE");
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_idle_timer_resets_on_traffic_in_either_direction() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let dest_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1];
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        request.push(buf[0]);
+                        if socket.write_all(&buf).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            request
+        });
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        let idle = Duration::from_millis(120);
+        let relay = tokio::spawn({
+            let semaphore = Arc::clone(&semaphore);
+            let dest = dest_addr.to_string();
+            async move {
+                mirror_to_dest_limited(Vec::new(), boxed(client_half), &dest, &semaphore, idle)
+                    .await
+            }
+        });
+        // One byte every 40 ms for ~320 ms: the relay is silent for less than
+        // `idle` at any point, though it lives well past the idle limit in
+        // total. A fixed total-duration timeout would cut this off.
+        for i in 0..8u8 {
+            let byte = b'a' + i;
+            client_peer.write_all(&[byte]).await.unwrap();
+            let mut echo = [0u8; 1];
+            timeout(Duration::from_secs(5), client_peer.read_exact(&mut echo))
+                .await
+                .expect("active relay must stay open")
+                .unwrap();
+            assert_eq!(echo[0], byte);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        // Now the traffic stops and the relay must eventually close by itself.
+        let mut tail = Vec::new();
+        timeout(Duration::from_secs(5), client_peer.read_to_end(&mut tail))
+            .await
+            .expect("relay must close after the traffic stops")
+            .unwrap();
+        assert!(tail.is_empty());
+        relay.await.unwrap().unwrap();
+        assert_eq!(dest_task.await.unwrap(), b"abcdefgh");
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_closes_cleanly_when_concurrency_cap_is_reached() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let _held = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        mirror_to_dest_limited(
+            b"PROBE".to_vec(),
+            boxed(client_half),
+            &dest_addr.to_string(),
+            &semaphore,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        // No dest connection may be attempted while the cap is full.
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a probe beyond the mirror relay cap must not open a dest connection"
+        );
+        // The client sees a clean EOF and no error bytes.
+        let mut tail = Vec::new();
+        timeout(Duration::from_secs(5), client_peer.read_to_end(&mut tail))
+            .await
+            .expect("a capped probe must be closed promptly")
+            .unwrap();
+        assert!(tail.is_empty());
     }
 }

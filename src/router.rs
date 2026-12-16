@@ -18,16 +18,36 @@ pub struct Cidr {
 }
 
 impl Cidr {
+    /// Parses one CIDR/IP entry the way Xray's `parseCIDR`
+    /// (`common/geodata/rule_parser.go`) does: the address part is parsed with
+    /// `net.ParseAddress` semantics (one pair of surrounding brackets is
+    /// stripped, then whitespace is trimmed when the first or last byte is not
+    /// alphanumeric) and an empty prefix after the `/` means the maximum
+    /// prefix length, so `"10.0.0.0/"` is `10.0.0.0/32`.
     pub fn parse(s: &str) -> Option<Self> {
-        let (addr, prefix) = match s.split_once('/') {
-            Some((a, p)) => (a.parse::<IpAddr>().ok()?, Some(p.parse::<u8>().ok()?)),
-            None => (s.parse::<IpAddr>().ok()?, None),
+        let (addr_str, prefix_str) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
         };
+        let addr = parse_ip_like_xray(addr_str)?;
         let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = prefix.unwrap_or(max);
-        if prefix > max {
-            return None;
-        }
+        let prefix = match prefix_str {
+            // Xray: `if prefixStr != "" { ... }`, i.e. an empty prefix is the
+            // maximum prefix length.
+            None | Some("") => max,
+            Some(p) => {
+                // `strconv.ParseUint(p, 10, 32)`: digits only (no sign, no
+                // whitespace), then it must fit the address family.
+                if !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let n = p.parse::<u32>().ok()?;
+                if n > u32::from(max) {
+                    return None;
+                }
+                n as u8
+            }
+        };
         Some(Self {
             network: addr,
             prefix,
@@ -57,6 +77,23 @@ impl Cidr {
     }
 }
 
+/// `common/net.ParseAddress` on the address part of a CIDR entry: strip one
+/// pair of surrounding brackets, trim whitespace when the first or last byte
+/// is not alphanumeric, then parse as an IP literal. Anything else is not an
+/// IP (Xray falls back to a domain address, which `parseCIDR` rejects).
+fn parse_ip_like_xray(s: &str) -> Option<IpAddr> {
+    let mut addr = s;
+    if addr.len() > 1 && addr.starts_with('[') && addr.ends_with(']') {
+        addr = &addr[1..addr.len() - 1];
+    }
+    if let (Some(&first), Some(&last)) = (addr.as_bytes().first(), addr.as_bytes().last()) {
+        if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+            addr = addr.trim();
+        }
+    }
+    addr.parse::<IpAddr>().ok()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum DomainMatcher {
     Suffix(String), // matches example.com and *.example.com
@@ -70,6 +107,10 @@ impl DomainMatcher {
     /// `regexp:`, `dotless:` or a bare domain). `geosite:` entries are expanded
     /// against `geosite.dat` by [`RuleCompiler`] before this is called.
     ///
+    /// Every prefix is matched case-sensitively, as Xray's
+    /// `parseCustomDomainRule` does: `"Domain:example.com"` is a bare
+    /// `Domain_Substr("domain:example.com")` rule, not a label suffix.
+    ///
     /// The default (bare) type is Xray's `Domain_Substr`: a substring match on
     /// the lowercased value. Both `geodata.ParseDomainRules(..., Domain_Substr)`
     /// callers — sniffing `domainsExcluded` (`infra/conf/xray.go`) and routing
@@ -77,44 +118,53 @@ impl DomainMatcher {
     /// `example.com` matches `notexample.com` and `example.com.evil.net`, while
     /// `domain:example.com` is the label-suffix rule. The value is used
     /// verbatim (no trimming), so an empty entry is `Substr("")` and matches
-    /// every domain, as in Xray.
+    /// every domain, as in Xray. A trailing dot is part of the value: Xray
+    /// only lowercases the pattern and the input, so `domain:example.com`
+    /// does not match `example.com.`.
+    ///
+    /// `dotless:` embeds its substring **verbatim** in the generated regex
+    /// (`^[^.]*` + substring + `[^.]*$`), with no case folding and no
+    /// escaping: `dotless:a+b` is the regex quantifier `a+`, and
+    /// `dotless:Local` never matches because the input domain is lowercased.
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         let s = raw;
-        let lower = s.to_ascii_lowercase();
-        if lower.starts_with("geosite:") {
+        if s.starts_with("geosite:") {
             bail!("geosite rule \"{s}\" must be expanded against geosite.dat");
         }
         for prefix in ["ext:", "ext-domain:", "ext-site:"] {
-            if lower.starts_with(prefix) {
+            if s.starts_with(prefix) {
                 bail!(
                     "domain rule \"{s}\" uses the unsupported \"{prefix}\" prefix; \
                      only geosite: and inline matchers (domain:, full:, keyword:, regexp:, dotless:) are supported"
                 );
             }
         }
-        if let Some(v) = lower.strip_prefix("full:") {
-            return Ok(Self::Full(v.trim_end_matches('.').to_owned()));
+        if let Some(v) = s.strip_prefix("full:") {
+            // Xray's `parseDomain` lowercases the pattern and keeps a trailing
+            // dot verbatim (`strings.ToLower` only).
+            return Ok(Self::Full(v.to_ascii_lowercase()));
         }
-        if let Some(v) = lower.strip_prefix("domain:") {
-            return Ok(Self::Suffix(v.trim_end_matches('.').to_owned()));
+        if let Some(v) = s.strip_prefix("domain:") {
+            return Ok(Self::Suffix(v.to_ascii_lowercase()));
         }
-        if let Some(v) = lower.strip_prefix("keyword:") {
-            return Ok(Self::Keyword(v.to_owned()));
+        if let Some(v) = s.strip_prefix("keyword:") {
+            return Ok(Self::Keyword(v.to_ascii_lowercase()));
         }
-        if lower.starts_with("regexp:") {
+        if let Some(pattern) = s.strip_prefix("regexp:") {
             // Xray matches regular expressions against the lowercased domain
             // and keeps the pattern's own case.
-            let pattern = &s["regexp:".len()..];
             return Ok(Self::Regex(compile_regex(pattern, s)?));
         }
-        if let Some(substr) = lower.strip_prefix("dotless:") {
+        if let Some(substr) = s.strip_prefix("dotless:") {
             if substr.contains('.') {
                 bail!("dotless rule \"{s}\" must not contain a dot");
             }
+            // Xray embeds the substring verbatim (no escaping, no case fold):
+            // `dotless:a+b` compiles to `^[^.]*a+b[^.]*$`.
             let pattern = if substr.is_empty() {
                 "^[^.]*$".to_owned()
             } else {
-                format!("^[^.]*{}[^.]*$", regex::escape(substr))
+                format!("^[^.]*{substr}[^.]*$")
             };
             // Keep Unicode mode for the generated pattern: with `unicode(false)`
             // a negated class like `[^.]` may match invalid UTF-8 and the
@@ -123,17 +173,27 @@ impl DomainMatcher {
                 format!("invalid dotless rule \"{s}\": {pattern}")
             })?));
         }
-        // Xray's default domain type is `Domain_Substr`.
-        Ok(Self::Keyword(lower))
+        // Xray's default domain type is `Domain_Substr`, built with the
+        // lowercased value.
+        Ok(Self::Keyword(s.to_ascii_lowercase()))
     }
 
     pub(crate) fn matches(&self, domain: &str) -> bool {
+        // Xray lowercases the input domain only (`condition.go`,
+        // `dispatcher/default.go`) and then matches it verbatim: a trailing
+        // dot is part of the domain, so `domain:example.com` does not match
+        // `example.com.` (and `domain:example.com.` only matches that name).
+        // An empty domain never matches (Xray's `DomainMatcher.Apply` returns
+        // false for it before consulting the matcher).
+        if domain.is_empty() {
+            return false;
+        }
         let d = domain.to_ascii_lowercase();
-        let d = d.trim_end_matches('.');
+        let d = d.as_str();
         match self {
-            Self::Full(v) => d == v,
+            Self::Full(v) => d == v.as_str(),
             Self::Suffix(v) => {
-                d == v
+                d == *v
                     || (d.len() > v.len()
                         && d.ends_with(v.as_str())
                         && d.as_bytes()[d.len() - v.len() - 1] == b'.')
@@ -174,12 +234,10 @@ fn site_matcher(entry: &SiteDomain) -> Option<DomainMatcher> {
     }
     match entry.kind {
         SiteType::Substr => Some(DomainMatcher::Keyword(entry.value.to_ascii_lowercase())),
-        SiteType::Domain => Some(DomainMatcher::Suffix(
-            entry.value.trim_end_matches('.').to_ascii_lowercase(),
-        )),
-        SiteType::Full => Some(DomainMatcher::Full(
-            entry.value.trim_end_matches('.').to_ascii_lowercase(),
-        )),
+        // `geodata.parseDomain` lowercases Domain/Full values and keeps them
+        // verbatim; a trailing dot is not stripped.
+        SiteType::Domain => Some(DomainMatcher::Suffix(entry.value.to_ascii_lowercase())),
+        SiteType::Full => Some(DomainMatcher::Full(entry.value.to_ascii_lowercase())),
         SiteType::Regex => match Regex::new(&entry.value) {
             Ok(re) => Some(DomainMatcher::Regex(re)),
             Err(e) => {
@@ -235,10 +293,10 @@ impl RuleCompiler<'_> {
         // not trim): `"   "` is a substring of three spaces and `""` is
         // `Substr("")`, matching every domain.
         let s = raw;
-        if let Some(prefix) = s.get(.."geosite:".len()) {
-            if prefix.eq_ignore_ascii_case("geosite:") {
-                return self.geosite_matchers(&s["geosite:".len()..], s);
-            }
+        // Xray's `ParseDomainRules` matches the prefix case-sensitively:
+        // `"Geosite:test"` is a bare `Domain_Substr` rule, not a geosite rule.
+        if let Some(rest) = s.strip_prefix("geosite:") {
+            return self.geosite_matchers(rest, s);
         }
         Ok(vec![DomainMatcher::parse(s)?])
     }
@@ -280,23 +338,26 @@ impl RuleCompiler<'_> {
     }
 
     pub(crate) fn ip_matchers(&mut self, raw: &str) -> Result<Vec<IpMatcher>> {
-        let mut s = raw.trim();
+        // Xray's `ParseIPRules` uses the entry verbatim (no trimming).
+        let mut s = raw;
         // Xray's cutReversePrefix: every leading '!' toggles reverse matching.
         let mut reverse = false;
         while let Some(rest) = s.strip_prefix('!') {
             s = rest;
             reverse = !reverse;
         }
-        let lower = s.to_ascii_lowercase();
-        if lower.starts_with("geoip:") {
-            let mut code = &s["geoip:".len()..];
+        // `geoip:` and the `ext:` / `ext-ip:` markers are matched
+        // case-sensitively, as in Xray's `ParseIPRules`: `"GeoIP:CN"` is not a
+        // geoip rule and fails the CIDR parse instead.
+        if let Some(code) = s.strip_prefix("geoip:") {
+            let mut code = code;
             let mut code_reverse = false;
             while let Some(rest) = code.strip_prefix('!') {
                 code = rest;
                 code_reverse = !code_reverse;
             }
             reverse ^= code_reverse;
-            if code.trim().is_empty() {
+            if code.is_empty() {
                 bail!("geoip rule \"{raw}\" has an empty code");
             }
             let entry = self
@@ -305,7 +366,7 @@ impl RuleCompiler<'_> {
                 .with_context(|| format!("geoip rule \"{raw}\""))?;
             return Ok(vec![IpMatcher::GeoIp { entry, reverse }]);
         }
-        if lower.starts_with("ext:") || lower.starts_with("ext-ip:") {
+        if s.starts_with("ext:") || s.starts_with("ext-ip:") {
             bail!(
                 "ip rule \"{raw}\" uses the unsupported \"ext:\" prefix; \
                  only geoip:CODE and CIDR/IP entries are supported"
@@ -433,6 +494,15 @@ impl CompiledRule {
         let local_ip_raw = extra.remove("localIP");
         let local_port_raw = extra.remove("localPort");
         let balancer_raw = extra.remove("balancerTag");
+        // Xray's `RouterRule` accepts `ruleTag` on every rule (it names the rule
+        // in `ListRule`/`RemoveRule`, duplicate detection and access logs). It
+        // has no effect on routing, so only the type is validated.
+        if let Some(value) = extra.remove("ruleTag") {
+            match value {
+                Value::String(_) | Value::Null => {}
+                other => bail!("routing rule \"ruleTag\" must be a string, found {other}"),
+            }
+        }
         let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
@@ -440,7 +510,7 @@ impl CompiledRule {
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network, inboundTag, outboundTag, balancerTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, attrs, port, network, inboundTag, outboundTag, balancerTag, ruleTag)",
                 unsupported.join(", ")
             );
         }
@@ -782,10 +852,10 @@ impl Strategy {
 enum BalancingStrategy {
     Random,
     RoundRobin,
-    /// Accepted for Xray compatibility. This build has no observatory, so
-    /// `leastLoad` walks the candidates in round-robin order and `leastPing`
-    /// picks one at random (Xray's strategies both need health-check data;
-    /// see [`Balancer::select`]).
+    /// Accepted for Xray compatibility. Both health-based strategies need an
+    /// observatory; this build has none, so there is never any health data and
+    /// the strategy selects nothing (Xray: `observer is nil` → `""` →
+    /// `fallbackTag`, else the default outbound). See [`Balancer::select`].
     LeastLoad,
     LeastPing,
 }
@@ -893,18 +963,32 @@ impl Balancer {
     /// Selects an outbound tag for a matched rule.
     ///
     /// Mirrors Xray's `Balancer.PickOutbound` + strategies: a strategy with
-    /// no candidates returns an empty tag, which falls back to `fallbackTag`;
-    /// without a `fallbackTag` the route lookup fails and the dispatcher
-    /// uses the default outbound.
+    /// no candidates (or one that produces the empty tag) falls back to
+    /// `fallbackTag`; without a `fallbackTag` the route lookup fails and the
+    /// dispatcher uses the default outbound.
+    ///
+    /// `leastLoad` and `leastPing` always produce the empty tag here: both
+    /// Xray strategies read health data from an observatory, and this build has
+    /// no observatory, so `getNodes` / `PickOutbound` return no node in Xray
+    /// (`strategy_leastload.go:143-145`, `strategy_leastping.go:31-34`). The
+    /// candidates are therefore never selected and the configured `fallbackTag`
+    /// (or the default outbound) is used, exactly as in Xray without an
+    /// `observatory` app. `random` and `roundRobin` work on the candidate list
+    /// directly (Xray only filters dead outbounds out of them when an
+    /// observatory exists, which is never the case here).
     fn select(&self) -> Option<&str> {
         if self.candidates.is_empty() {
             return self.fallback_tag.as_deref();
         }
-        Some(match self.strategy {
-            BalancingStrategy::RoundRobin | BalancingStrategy::LeastLoad => self.next_round_robin(),
-            // `random` and the observatory-less `leastPing` stand-in.
-            BalancingStrategy::Random | BalancingStrategy::LeastPing => self.pick_random(),
-        })
+        match self.strategy {
+            BalancingStrategy::RoundRobin => Some(self.next_round_robin()),
+            BalancingStrategy::Random => Some(self.pick_random()),
+            // No observatory → no health data → empty tag → `fallbackTag`,
+            // else `None` (the caller uses the default outbound).
+            BalancingStrategy::LeastLoad | BalancingStrategy::LeastPing => {
+                self.fallback_tag.as_deref()
+            }
+        }
     }
 
     fn next_round_robin(&self) -> &str {
@@ -1311,13 +1395,203 @@ mod tests {
         typed.extra.insert("type".into(), json!("field"));
         assert!(Router::new(&routing("AsIs", vec![typed]), "proxy".into()).is_ok());
 
-        // `dotless:` is case-insensitive and escapes regex metacharacters.
-        assert!(DomainMatcher::parse("dotless:Local")
+        // `dotless:` embeds the substring verbatim (no case folding, no regex
+        // escaping), like Xray's `parseCustomDomainRule`. The input domain is
+        // lowercased before matching, so `dotless:Local` never matches, and
+        // `dotless:a+b` is the regex quantifier `a+` followed by `b`.
+        assert!(!DomainMatcher::parse("dotless:Local")
             .unwrap()
             .matches("localhost"));
         let plus = DomainMatcher::parse("dotless:a+b").unwrap();
-        assert!(plus.matches("xa+by"));
-        assert!(!plus.matches("aab"));
+        assert!(plus.matches("aab"));
+        assert!(plus.matches("xaaab"));
+        assert!(!plus.matches("xa+by"));
+        assert!(!plus.matches("xb"));
+        // `dotless:a.b` is still rejected: the substring must not contain a dot.
+        assert!(DomainMatcher::parse("dotless:a.b").is_err());
+    }
+
+    #[test]
+    fn inline_rule_prefixes_are_case_sensitive_like_xray() {
+        // Xray's `parseCustomDomainRule` matches the prefixes case-sensitively:
+        // `Domain:example.com` is a bare `Domain_Substr("domain:example.com")`
+        // rule (matching the *string* `domain:example.com` inside a domain),
+        // not a label-suffix rule.
+        let r = empty_router(vec![domain_rule(
+            &[
+                "Domain:example.com",
+                "Full:exact.test",
+                "Keyword:needle",
+                "Geosite:test",
+                "Ext:custom.dat:cn",
+            ],
+            "bare",
+        )]);
+        assert_eq!(r.select(&target("a.example.com", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+        assert_eq!(
+            r.select(&target("sub.domain:example.com", 80), "in"),
+            "bare"
+        );
+        assert_eq!(r.select(&target("exact.test", 80), "in"), "proxy");
+        // The whole entry is lowercased as a Substr pattern.
+        assert_eq!(
+            r.select(&target("x-keyword:needle-y.test", 80), "in"),
+            "bare"
+        );
+        assert_eq!(r.select(&target("x-geosite:test-y.test", 80), "in"), "bare");
+        assert_eq!(
+            r.select(&target("x-ext:custom.dat:cn-y.test", 80), "in"),
+            "bare"
+        );
+
+        // `Regexp:` / `Dotless:` are not prefixes either: they are substrings
+        // of a lowercased entry.
+        let r = empty_router(vec![domain_rule(&["Regexp:^ads\\.test$"], "bare")]);
+        assert_eq!(r.select(&target("ads.test", 80), "in"), "proxy");
+        let r = empty_router(vec![domain_rule(&["Dotless:local"], "bare")]);
+        assert_eq!(r.select(&target("localhost", 80), "in"), "proxy");
+        // Uppercase `geosite:` is a substring rule, not a data-file lookup.
+        let r = empty_router(vec![domain_rule(&["Geosite:test"], "bare")]);
+        assert_eq!(
+            r.select(&target("x.geosite:test.example", 80), "in"),
+            "bare"
+        );
+    }
+
+    #[test]
+    fn domain_matching_is_trailing_dot_faithful_like_xray() {
+        // Xray only lowercases the pattern and the input; a trailing dot is
+        // part of the domain. `domain:example.com` therefore does not match
+        // `example.com.`, and a config entry written with a trailing dot only
+        // matches that exact trailing-dot name.
+        let m = DomainMatcher::parse("domain:example.com").unwrap();
+        assert!(m.matches("example.com"));
+        assert!(!m.matches("example.com."));
+        assert!(m.matches("a.example.com"));
+        let m = DomainMatcher::parse("domain:example.com.").unwrap();
+        assert!(m.matches("example.com."));
+        assert!(!m.matches("example.com"));
+        let m = DomainMatcher::parse("full:example.com").unwrap();
+        assert!(!m.matches("example.com."));
+        assert!(DomainMatcher::parse("full:example.com.")
+            .unwrap()
+            .matches("example.com."));
+        assert!(DomainMatcher::parse("example.com")
+            .unwrap()
+            .matches("example.com."));
+        assert!(!DomainMatcher::parse("regexp:^example\\.com$")
+            .unwrap()
+            .matches("example.com."));
+
+        let r = empty_router(vec![
+            domain_rule(&["domain:trail.test"], "suffix"),
+            domain_rule(&["full:full.test"], "full"),
+        ]);
+        assert_eq!(r.select(&target("a.trail.test", 80), "in"), "suffix");
+        assert_eq!(r.select(&target("a.trail.test.", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("full.test", 80), "in"), "full");
+        assert_eq!(r.select(&target("full.test.", 80), "in"), "proxy");
+
+        // An empty `domain:` / `full:` pattern does not match a normal domain
+        // (Xray only looks up the pattern's labels in the trie / hash table);
+        // unlike an empty bare entry, which is `Substr("")` and matches all.
+        let r = empty_router(vec![domain_rule(&["domain:"], "empty-suffix")]);
+        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+        let r = empty_router(vec![domain_rule(&["full:"], "empty-full")]);
+        assert_eq!(r.select(&target("example.com", 80), "in"), "proxy");
+    }
+
+    #[test]
+    fn ip_entries_are_verbatim_and_case_sensitive_like_xray() {
+        // An empty CIDR prefix means the maximum prefix length in Xray's
+        // `parseCIDR`: `"10.0.0.0/"` is `10.0.0.0/32`.
+        let c = Cidr::parse("10.0.0.0/").unwrap();
+        assert!(c.contains("10.0.0.0".parse().unwrap()));
+        assert!(!c.contains("10.0.0.1".parse().unwrap()));
+        let c = Cidr::parse("::1/").unwrap();
+        assert!(c.contains("::1".parse().unwrap()));
+        assert!(!c.contains("::2".parse().unwrap()));
+        // A non-numeric or overflowing prefix is still rejected.
+        assert!(Cidr::parse("10.0.0.0/x").is_none());
+        assert!(Cidr::parse("10.0.0.0/33").is_none());
+        // Xray's ParseAddress strips one pair of brackets and trims when the
+        // first/last byte is not alphanumeric.
+        assert!(Cidr::parse("[10.0.0.1]")
+            .unwrap()
+            .contains("10.0.0.1".parse().unwrap()));
+        assert!(Cidr::parse(" 10.0.0.1 ")
+            .unwrap()
+            .contains("10.0.0.1".parse().unwrap()));
+        assert!(Cidr::parse("[2001:db8::1]/128").is_some());
+
+        let r = empty_router(vec![ip_rule(&["10.0.0.0/"], "exact")]);
+        assert_eq!(r.select(&target("10.0.0.0", 80), "in"), "exact");
+        assert_eq!(r.select(&target("10.0.0.1", 80), "in"), "proxy");
+
+        // Xray's ParseIPRules does not trim the entry, but `parseCIDR` runs the
+        // address part through `ParseAddress`, which trims whitespace around a
+        // non-alphanumeric edge: `" 10.0.0.0/8"` is therefore accepted, while
+        // the prefix part is parsed with `ParseUint` and `"10.0.0.0/8 "` is
+        // rejected. `GeoIP:` is not a `geoip:` prefix (case-sensitive), so it
+        // falls through to the CIDR parser and fails.
+        let bad = |rules: Vec<RoutingRule>| {
+            Router::new(&routing("AsIs", rules), "proxy".into())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(bad(vec![ip_rule(&["10.0.0.0/8 "], "x")]).contains("invalid ip rule"));
+        assert!(bad(vec![ip_rule(&["GeoIP:CN"], "x")]).contains("invalid ip rule"));
+        assert!(bad(vec![ip_rule(&["EXT:geoip.dat:cn"], "x")]).contains("invalid ip rule"));
+        let r = empty_router(vec![ip_rule(&[" 10.0.0.0/8"], "padded")]);
+        assert_eq!(r.select(&target("10.1.2.3", 80), "in"), "padded");
+        // `ext:` / `ext-ip:` are still recognised (case-sensitively) as
+        // unsupported rather than as an invalid IP literal.
+        let err = bad(vec![ip_rule(&["ext-ip:custom.dat:cn"], "x")]);
+        assert!(err.contains("ext:"), "{err}");
+        // `!` still toggles reverse matching on a custom CIDR.
+        let r = empty_router(vec![ip_rule(&["!10.0.0.0/8"], "not10")]);
+        assert_eq!(r.select(&target("10.0.0.1", 80), "in"), "proxy");
+        assert_eq!(r.select(&target("11.0.0.1", 80), "in"), "not10");
+    }
+
+    #[test]
+    fn rule_tag_is_accepted_as_a_string_and_rejected_otherwise() {
+        // Xray's `RouterRule` has `ruleTag` on every rule; routing ignores it,
+        // so it must load and not influence selection.
+        let mut tagged = domain_rule(&["domain:example.com"], "direct");
+        tagged.extra.insert("ruleTag".into(), json!("r-1"));
+        let r = Router::new(&routing("AsIs", vec![tagged]), "proxy".into()).unwrap();
+        assert_eq!(r.select(&target("example.com", 80), "in"), "direct");
+        // An empty ruleTag is accepted too.
+        let mut empty = domain_rule(&["domain:example.com"], "direct");
+        empty.extra.insert("ruleTag".into(), json!(""));
+        assert!(Router::new(&routing("AsIs", vec![empty]), "proxy".into()).is_ok());
+        // A null ruleTag is the zero value in Xray: accepted as absent.
+        let mut null = domain_rule(&["domain:example.com"], "direct");
+        null.extra.insert("ruleTag".into(), Value::Null);
+        assert!(Router::new(&routing("AsIs", vec![null]), "proxy".into()).is_ok());
+        // A non-string ruleTag is rejected with a message naming it.
+        let mut bad = domain_rule(&["domain:example.com"], "direct");
+        bad.extra.insert("ruleTag".into(), json!(5));
+        let err = Router::new(&routing("AsIs", vec![bad]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ruleTag") && err.contains("must be a string"),
+            "{err}"
+        );
+        // A rule with only a ruleTag is still a conditionless rule.
+        let only_tag = RoutingRule {
+            outbound_tag: Some("direct".into()),
+            ..Default::default()
+        };
+        let mut only_tag = only_tag;
+        only_tag.extra.insert("ruleTag".into(), json!("r"));
+        let err = Router::new(&routing("AsIs", vec![only_tag]), "proxy".into())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no supported condition"), "{err}");
     }
 
     #[tokio::test]
@@ -2160,8 +2434,11 @@ mod tests {
 
     #[tokio::test]
     async fn least_load_and_least_ping_strategies_are_accepted() {
-        // `leastLoad`: accepted with Xray's settings object; without an
-        // observatory it walks candidates in deterministic round-robin order.
+        // `leastLoad`: accepted with Xray's settings object. Without an
+        // observatory there is no health data, so the strategy returns the
+        // empty tag (`observer is nil` in Xray): `fallbackTag` is used when
+        // set, otherwise the default outbound. The candidates are never
+        // picked.
         let mut cfg = balancer_cfg("lb", &["proxy-"], "leastLoad");
         cfg.strategy.settings = Some(json!({
             "costs": [{"match": "proxy-a", "value": 2.0}],
@@ -2179,10 +2456,10 @@ mod tests {
         let picks: Vec<&str> = (0..3)
             .map(|_| r.select(&target("example.com", 443), "in"))
             .collect();
-        assert_eq!(picks, ["proxy-a", "proxy-b", "proxy-a"]);
+        assert_eq!(picks, ["default", "default", "default"]);
 
-        // `leastPing`: without an observatory it chooses at random among the
-        // candidates (never outside them).
+        // `leastPing`: same, no observatory → empty tag → fallbackTag or the
+        // default outbound, never one of the candidates.
         let r = balanced_router(
             vec![balancer_rule("domain:example.com", "lb")],
             vec![balancer_cfg("lb", &["proxy-"], "leastPing")],
@@ -2192,10 +2469,82 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..200 {
             let picked = r.select_async(&target("example.com", 443), "in").await;
-            assert!(matches!(picked, "proxy-a" | "proxy-b"), "{picked}");
+            assert_eq!(picked, "default");
             seen.insert(picked.to_owned());
         }
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 1);
+
+        // With a `fallbackTag` the health-based strategies always use it, even
+        // when the selector matches candidates: `fallbackTag: "block"` is an
+        // "only healthy nodes, otherwise block" gate and must not fail open.
+        for strategy in ["leastLoad", "leastPing", "LeastLoad", "LEASTPING"] {
+            let mut cfg = balancer_cfg("lb", &["proxy-"], strategy);
+            cfg.fallback_tag = Some("block".into());
+            let r = balanced_router(
+                vec![
+                    balancer_rule("domain:example.com", "lb"),
+                    domain_rule(&["domain:example.com"], "later"),
+                ],
+                vec![cfg],
+                &["block", "proxy-a", "proxy-b"],
+            )
+            .unwrap();
+            for _ in 0..5 {
+                assert_eq!(r.select(&target("example.com", 443), "in"), "block");
+                assert_eq!(
+                    r.select_async(&target("example.com", 443), "in").await,
+                    "block"
+                );
+            }
+        }
+
+        // Without a `fallbackTag` the matched rule yields the default outbound
+        // (Xray's "balancing strategy returns empty tag" error makes PickRoute
+        // fail, so later rules are not tried) for every domainStrategy.
+        for strategy_name in ["AsIs", "IPIfNonMatch", "IPOnDemand"] {
+            let r = Router::new_with_outbound_tags(
+                &RoutingConfig {
+                    domain_strategy: strategy_name.into(),
+                    rules: vec![
+                        balancer_rule("domain:example.com", "lb"),
+                        domain_rule(&["domain:example.com"], "later"),
+                    ],
+                    balancers: vec![balancer_cfg("lb", &["proxy-"], "leastLoad")],
+                },
+                "default".into(),
+                &["default".to_owned(), "proxy-a".to_owned()],
+            )
+            .unwrap();
+            assert_eq!(
+                r.select(&target("example.com", 443), "in"),
+                "default",
+                "{strategy_name}"
+            );
+            assert_eq!(
+                r.select_async(&target("example.com", 443), "in").await,
+                "default",
+                "{strategy_name}"
+            );
+        }
+
+        // The observatory-less health strategies do not consume a round-robin
+        // cursor that another strategy shares: `random`/`roundRobin` keep their
+        // own behavior.
+        let mut rr = balancer_cfg("rr", &["proxy-"], "roundRobin");
+        rr.fallback_tag = Some("block".into());
+        let r = balanced_router(
+            vec![
+                balancer_rule("domain:round.example", "rr"),
+                balancer_rule("domain:load.example", "lb"),
+            ],
+            vec![rr, balancer_cfg("lb", &["proxy-"], "leastLoad")],
+            &["block", "proxy-a", "proxy-b"],
+        )
+        .unwrap();
+        assert_eq!(r.select(&target("round.example", 443), "in"), "proxy-a");
+        assert_eq!(r.select(&target("load.example", 443), "in"), "default");
+        assert_eq!(r.select(&target("load.example", 443), "in"), "default");
+        assert_eq!(r.select(&target("round.example", 443), "in"), "proxy-b");
 
         // Strategy names are case-insensitive (Xray lowercases them).
         for strategy in [

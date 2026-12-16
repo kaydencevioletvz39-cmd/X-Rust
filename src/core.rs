@@ -958,6 +958,41 @@ fn plain_http_attrs(mut result: crate::sniff::SniffResult) -> crate::sniff::Snif
     result
 }
 
+/// Routing attributes of the rewritten request head of the plain-HTTP
+/// inbound. Xray's inbound records them from the parsed request
+/// (`proxy/http/server.go:233-242`) unconditionally - whether or not sniffing
+/// is enabled and whether or not the sniffer resolves a `Host`: `:method`
+/// uppercased, `:path` as `request.URL.Path` (no query string) and every
+/// header under its lowercased name. The sniffer does not overwrite them for a
+/// plain-HTTP inbound (`common/protocol/http/sniff.go` skips attribute
+/// recording when the content already carries attributes).
+fn plain_http_inbound_attrs(head: &[u8]) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    if let Some(request_line) = lines.next() {
+        let mut parts = request_line.split(' ');
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        if !method.is_empty() && !target.is_empty() {
+            attrs.insert(":method".to_owned(), method.to_ascii_uppercase());
+            attrs.insert(
+                ":path".to_owned(),
+                target.split('?').next().unwrap_or("").to_owned(),
+            );
+        }
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            attrs.insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    attrs
+}
+
 /// The outcome of sniffing the first application bytes of one connection.
 struct SniffedConnection {
     /// `sniff()`'s verdict. `None` means Xray's sniffer resolves no protocol:
@@ -1122,17 +1157,32 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
         }
         // Xray's Fallback proto carries a `type` (dialer network), normally
         // "tcp". Accept an absent/null/empty value as the default; reject
-        // other networks explicitly instead of silently ignoring them.
-        match entry.get("type") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(s)) if s.is_empty() || s.eq_ignore_ascii_case("tcp") => {}
+        // other networks explicitly instead of silently ignoring them. A unix
+        // socket is a legitimate Xray fallback destination
+        // (`infra/conf/vless.go:187-205` derives `type = "unix"` for an
+        // absolute path or an `@abstract` name) but this build only relays
+        // over TCP, so say that instead of "not supported (only tcp)".
+        // `None`/empty `type` means Xray derives the network from `dest`: an
+        // explicit `tcp` skips that derivation, so a `@name` or absolute-path
+        // dest is only classified as unix when no type was configured.
+        let type_is_tcp = match entry.get("type") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if s.is_empty() => false,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("tcp") => true,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("unix") => {
+                bail!("fallbacks[{idx}].type \"{s}\": unix sockets are not supported by this build")
+            }
             Some(Value::String(s)) => {
                 bail!("fallbacks[{idx}].type \"{s}\" is not supported (only \"tcp\")")
             }
             Some(_) => bail!("fallbacks[{idx}].type must be a string"),
-        }
-        let name = fallback_string_field(entry, idx, "name")?.to_ascii_lowercase();
-        let alpn = fallback_string_field(entry, idx, "alpn")?.to_ascii_lowercase();
+        };
+        // Xray stores the configured `name`/`alpn` verbatim and lowercases only
+        // the runtime SNI/ALPN (`proxy/vless/inbound/inbound.go:333-334`), so a
+        // mixed-case configured entry never matches a server name; do not fold
+        // the configured strings here.
+        let name = fallback_string_field(entry, idx, "name")?;
+        let alpn = fallback_string_field(entry, idx, "alpn")?;
         let path = fallback_string_field(entry, idx, "path")?;
         // Xray: `if fb.Path != "" && fb.Path[0] != '/' { return error }`. A
         // path without the leading slash can never match a request target, so
@@ -1157,6 +1207,19 @@ fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
         let dest_raw = entry
             .get("dest")
             .context(format!("fallbacks[{idx}] is missing \"dest\""))?;
+        // Xray derives `type = "unix"` for a dest that is an absolute path or
+        // starts with '@' (`infra/conf/vless.go:187-196`). Reject those with a
+        // clear message before the address parser turns them into a domain.
+        if !type_is_tcp {
+            if let Some(s) = dest_raw.as_str() {
+                let s = s.trim();
+                if s.starts_with('@') || is_unix_socket_path(s) {
+                    bail!(
+                        "fallbacks[{idx}].dest \"{s}\" is a unix socket path: unix sockets are not supported by this build"
+                    );
+                }
+            }
+        }
         let dest =
             parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
         out.push(FallbackEntry {
@@ -1177,23 +1240,52 @@ fn fallback_dest_is_loopback(dest: &Target) -> bool {
     }
 }
 
-/// Extracts the request path from the first line of an HTTP request; returns
-/// an empty string when the bytes are not an HTTP request line. Xray keeps the
-/// path up to `?` (a query string is not part of the bucket key).
+/// True for a fallback dest that Xray classifies as a unix socket path: an
+/// absolute path (`filepath.IsAbs`) or an `@abstract` name (handled by the
+/// caller). Windows drive paths count as absolute on Windows only, the same
+/// as Go's `filepath.IsAbs`.
+fn is_unix_socket_path(s: &str) -> bool {
+    s.starts_with('/') || std::path::Path::new(s).is_absolute()
+}
+
+/// Extracts the fallback bucket path from the first bytes of a connection the
+/// way Xray's VLESS/Trojan fallback lookup does
+/// (`proxy/vless/inbound/inbound.go:381-406`):
+///
+/// * only when at least 18 bytes were read and `byte[4] != '*'` (the h2c
+///   guard);
+/// * a `'/'` preceded by a `' '` at byte offsets 4..=8 (5..=9 one-based) -
+///   the start of the request target for any method up to 7 bytes;
+/// * the path is scanned from there until `'?'` or `' '` (both excluded), a
+///   `'\r'`/`'\n'`, or byte 64 (the scan bound, "up to about 60" path bytes);
+/// * otherwise the path is empty (the caller then selects the default bucket).
+///
+/// Xray checks the extracted string against the bucket map and falls back to
+/// the default path when it is absent; [`FallbackTable::pick`] does the same
+/// with the returned string. A non-UTF-8 path can never match a configured
+/// (UTF-8) path bucket, so it maps to the empty string here.
 fn http_request_path(prefix: &[u8]) -> String {
-    let line_end = prefix
-        .iter()
-        .position(|&b| b == b'\n')
-        .unwrap_or(prefix.len());
-    let text = String::from_utf8_lossy(&prefix[..line_end]);
-    let mut parts = text.split_whitespace();
-    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-        return String::new();
-    };
-    if method.len() > 8 || !target.starts_with('/') {
+    if prefix.len() < 18 || prefix.get(4) == Some(&b'*') {
         return String::new();
     }
-    target.split('?').next().unwrap_or("").to_owned()
+    let search = prefix.len().min(64);
+    for i in 4..=8 {
+        if prefix[i] == b'/' && prefix[i - 1] == b' ' {
+            for j in (i + 1)..search {
+                match prefix[j] {
+                    b'\r' | b'\n' => return String::new(),
+                    b'?' | b' ' => {
+                        return std::str::from_utf8(&prefix[i..j])
+                            .map(str::to_owned)
+                            .unwrap_or_default();
+                    }
+                    _ => {}
+                }
+            }
+            return String::new();
+        }
+    }
+    String::new()
 }
 
 /// Peeks the VLESS request prefix (version + 16-byte user id) of a VLESS
@@ -2126,11 +2218,27 @@ impl Instance {
             }
         }
         // Balancer selectors are matched against the configured outbound tags
-        // (Xray's outbound manager `Select`). The API pseudo-tag is not an
-        // outbound in this build: the API is served on its inbound rather than
-        // through a registered outbound handler, so it is not offered as a
-        // balancer candidate or as a `fallbackTag`.
-        let outbound_tags: Vec<String> = outbounds.iter().map(|o| o.tag.clone()).collect();
+        // (Xray's outbound manager `Select`). Xray keeps tagless outbounds in
+        // `untaggedHandlers` and `Select` iterates only `taggedHandler`
+        // (`app/proxyman/outbound/outbound.go:113-121,164-188`), so the
+        // auto-generated `outbound-{index}` tags of tagless outbounds are NOT
+        // selector candidates: only outbounds with an explicit configured tag
+        // are. (The API pseudo-tag is not an outbound in this build: the API
+        // is served on its inbound rather than through a registered outbound
+        // handler, so it is not offered as a balancer candidate or as a
+        // `fallbackTag`.)
+        let outbound_tags: Vec<String> = config
+            .outbounds
+            .iter()
+            .zip(outbounds.iter())
+            .filter_map(|(cfg, outbound)| {
+                // An explicit empty tag is "no tag" in Xray as well.
+                cfg.tag
+                    .as_deref()
+                    .filter(|tag| !tag.is_empty())
+                    .map(|_| outbound.tag.clone())
+            })
+            .collect();
         let router =
             Router::new_with_outbound_tags(&config.routing, default_outbound, &outbound_tags)?;
         let mut inbounds = Vec::new();
@@ -2142,19 +2250,27 @@ impl Instance {
             }
             inbounds.push(Arc::new(inbound));
         }
-        // Control-plane wiring: `api.services` are validated against Xray's
-        // whitelist; the API is served on the inbound tagged `api.tag`
-        // (normally a dokodemo-door inbound), or on `api.listen:api.port`
-        // when `api.port` is set and no such inbound exists.
+        // Control-plane wiring: `api.services` are matched case-insensitively
+        // against Xray's service list and unknown names are ignored, exactly
+        // like `infra/conf/api.go:28-43` (which switches on
+        // `strings.ToLower(s)` and has no default arm). Services this build
+        // does not implement (ReflectionService, ObservatoryService,
+        // RoutingService) are kept in the enabled set so the gRPC layer
+        // answers UNIMPLEMENTED instead of "not enabled". The API is served on
+        // the inbound tagged `api.tag` (normally a dokodemo-door inbound), or
+        // on `api.listen:api.port` when `api.port` is set and no such inbound
+        // exists.
         let mut api_services = Vec::new();
         if let Some(api) = &config.api {
             for service in &api.services {
-                if !crate::config::API_SERVICES.contains(&service.as_str()) {
-                    bail!(
-                        "api.services contains unknown service \"{service}\" (supported: HandlerService, LoggerService, StatsService)"
+                if let Some(known) = crate::config::canonical_api_service(service) {
+                    api_services.push(known.to_owned());
+                } else {
+                    tracing::debug!(
+                        service = %service,
+                        "api.services entry is not an Xray API service; ignored"
                     );
                 }
-                api_services.push(service.clone());
             }
             let api_tag = api.tag().to_owned();
             match inbounds.iter().find(|inbound| inbound.tag == api_tag) {
@@ -2257,6 +2373,12 @@ impl Instance {
 
     pub fn outbound_tags(&self) -> Vec<&str> {
         self.outbounds.iter().map(|o| o.tag.as_str()).collect()
+    }
+
+    /// Canonical names of the `api.services` entries enabled by the config.
+    #[cfg(test)]
+    pub(crate) fn api_services(&self) -> &[String] {
+        &self.api_services
     }
 
     pub(crate) async fn select_outbound_async(
@@ -3616,16 +3738,36 @@ impl Instance {
                 }
                 _ => (target.clone(), target, stream, None, BTreeMap::new()),
             };
-        let sniff_protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
-        // Xray records the HTTP routing attributes even when the sniffer
-        // resolves no protocol (Host-less or partial head, malformed `Host`
-        // port): they reach routing `attrs` rules while `protocol` stays unset
-        // and the destination is not overridden. A resolved sniff carries its
-        // attributes on the result itself.
-        let sniff_attrs = match sniff_result {
-            Some(result) => Some(result.attrs),
-            None if sniff_extra_attrs.is_empty() => None,
-            None => Some(sniff_extra_attrs),
+        // Xray's plain-HTTP inbound sets `content.Protocol = "http/1.1"` and
+        // the request attributes unconditionally when it parses the request
+        // (`proxy/http/server.go:233-242`); the dispatcher's sniffer only
+        // overrides `protocol` when it resolves one (`default.go:296-298`).
+        // A Host-less head (or sniffing disabled) therefore still reports
+        // `http/1.1` and its attributes while the destination is only
+        // overridden by a successful sniff.
+        let (sniff_protocol, sniff_attrs) = if plain_http {
+            let protocol = match &sniff_result {
+                Some(result) => Some(result.protocol.as_str()),
+                None => Some("http/1.1"),
+            };
+            // The attributes are the inbound's own, whether or not the sniffer
+            // resolved a Host: Xray's `SniffHTTP` leaves the attributes of a
+            // plain-HTTP inbound untouched (`ShouldSniffAttr` is false when
+            // the content already has attributes).
+            (protocol, Some(plain_http_inbound_attrs(&early_data)))
+        } else {
+            // Xray records the HTTP routing attributes even when the sniffer
+            // resolves no protocol (Host-less or partial head, malformed
+            // `Host` port): they reach routing `attrs` rules while `protocol`
+            // stays unset and the destination is not overridden. A resolved
+            // sniff carries its attributes on the result itself.
+            let protocol = sniff_result.as_ref().map(|r| r.protocol.as_str());
+            let attrs = match sniff_result {
+                Some(result) => Some(result.attrs),
+                None if sniff_extra_attrs.is_empty() => None,
+                None => Some(sniff_extra_attrs),
+            };
+            (protocol, attrs)
         };
         let out_tag = self
             .router
@@ -4458,6 +4600,254 @@ mod tests {
         assert_eq!(pick(None, None), 1);
         let only_named = FallbackTable::new(vec![fb("example.com", "", "", 2)]);
         assert!(only_named.pick(prefix, Some("other.com"), None).is_none());
+        // Configured names/ALPNs are stored verbatim: Xray lowercases only the
+        // runtime SNI/ALPN (`inbound.go:333-334`), so a mixed-case configured
+        // entry never matches a server name and falls to the default bucket.
+        let mixed = FallbackTable::new(vec![fb("", "", "", 9), fb("Example.COM", "", "", 2)]);
+        // The runtime SNI is lowercased, so the mixed-case bucket is never
+        // reachable: every casing of the name lands in the default bucket.
+        for sni in ["example.com", "EXAMPLE.COM", "Example.COM", "x.Example.COM"] {
+            assert_eq!(
+                mixed.pick(prefix, Some(sni), None).unwrap().dest.port,
+                9,
+                "SNI {sni}"
+            );
+        }
+        // Same for a mixed-case ALPN bucket: the runtime ALPN is lowercased.
+        let h2_only = FallbackTable::new(vec![fb("", "", "", 9), fb("example.com", "H2", "", 3)]);
+        for alpn in ["h2", "H2", "h2 "] {
+            assert_eq!(
+                h2_only
+                    .pick(prefix, Some("example.com"), Some(alpn))
+                    .unwrap()
+                    .dest
+                    .port,
+                9,
+                "ALPN {alpn}"
+            );
+        }
+        // An all-lowercase configured ALPN bucket still matches.
+        let lower = FallbackTable::new(vec![fb("", "", "", 9), fb("example.com", "h2", "", 3)]);
+        assert_eq!(
+            lower
+                .pick(prefix, Some("example.com"), Some("H2"))
+                .unwrap()
+                .dest
+                .port,
+            3
+        );
+    }
+
+    #[test]
+    fn http_request_path_mirrors_xray_byte_offsets() {
+        // A `/` at offset 4 (3-letter method) preceded by a space.
+        assert_eq!(
+            http_request_path(b"GET /api HTTP/1.1\r\nHost: x\r\n\r\n"),
+            "/api"
+        );
+        // Methods up to 7 bytes place `/` at offsets 4..=8.
+        assert_eq!(http_request_path(b"POST /a HTTP/1.1\r\nxxxxx"), "/a");
+        assert_eq!(http_request_path(b"OPTIONS /b HTTP/1.1\r\nxxxxx"), "/b");
+        // An 8-byte method puts `/` at offset 9: outside Xray's window.
+        assert_eq!(http_request_path(b"PROPFIND /d HTTP/1.1\r\nxxxxx"), "");
+        // Not preceded by a space, or not a `/`: no path.
+        assert_eq!(http_request_path(b"GETX/abc HTTP/1.1\r\nxxxxx"), "");
+        // The path stops at `?`, ` `, `\r`/`\n` (separator excluded).
+        assert_eq!(http_request_path(b"GET /api?x=1 HTTP/1.1\r\nxxxxx"), "/api");
+        assert_eq!(http_request_path(b"GET /api xyz HTTP/1.1\r\nxxxxx"), "/api");
+        // A CR/LF before `?` or ` ` breaks the scan without selecting a path
+        // (Xray only assigns `path` on `?`/` `).
+        assert_eq!(http_request_path(b"GET /api\r\nHost: x\r\n\r\nxxxx"), "");
+        assert_eq!(http_request_path(b"GET /api\nHost: x\r\n\r\nxxxxx"), "");
+        // The scan bound is byte 64 (j < 64): with "/" at byte 4, a space at
+        // byte 63 terminates the path ("/" + 58 'a's, bytes 4..=62), a space
+        // at byte 64 is outside the scan (path stays empty).
+        let mut fits = b"GET /".to_vec();
+        fits.extend_from_slice(&[b'a'; 58]);
+        fits.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(fits[63], b' ');
+        assert_eq!(http_request_path(&fits), format!("/{}", "a".repeat(58)));
+        let mut too_long = b"GET /".to_vec();
+        too_long.extend_from_slice(&[b'a'; 59]);
+        too_long.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(too_long[64], b' ');
+        assert_eq!(http_request_path(&too_long), "");
+        // Fewer than 18 bytes read: no path extraction (Xray `firstLen < 18`).
+        assert_eq!(http_request_path(b"GET /api HTTP/1.1"), "");
+        // h2c guard: byte[4] == '*' skips path extraction.
+        assert_eq!(http_request_path(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), "");
+    }
+
+    #[test]
+    fn fallback_unix_destinations_are_rejected_as_unsupported() {
+        // Xray derives `type = "unix"` for an absolute path or `@abstract`
+        // name; this build rejects them with a message that says so.
+        for dest in [
+            json!("/var/run/fallback.sock"),
+            json!("@abstract-fallback"),
+            json!("/tmp/x.sock"),
+        ] {
+            let err = parse_fallbacks(&json!({"fallbacks": [{"dest": dest}]}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unix socket") && err.contains("not supported"),
+                "dest {dest}: {err}"
+            );
+            // An explicit `type: "tcp"` means Xray never derives unix, so the
+            // dest goes through the normal host:port parsing instead.
+            let err = parse_fallbacks(&json!({"fallbacks": [{"dest": dest, "type": "tcp"}]}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("unix socket"),
+                "dest {dest} with type tcp: {err}"
+            );
+        }
+        for ty in [json!("unix"), json!("UNIX")] {
+            let err = parse_fallbacks(&json!({"fallbacks": [{"dest": "/tmp/x.sock", "type": ty}]}))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unix socket") && err.contains("not supported"),
+                "type {ty}: {err}"
+            );
+        }
+        // A normal TCP dest is unaffected.
+        assert!(parse_fallbacks(&json!({"fallbacks": [{"dest": "127.0.0.1:8080"}]})).is_ok());
+    }
+
+    #[test]
+    fn api_services_matching_mirrors_xray() {
+        for name in [
+            "HandlerService",
+            "handlerservice",
+            "HANDLERSERVICE",
+            "LoggerService",
+            "StatsService",
+            "statsService",
+            "ReflectionService",
+            "reflectionservice",
+            "ObservatoryService",
+            "RoutingService",
+            "routingservice",
+        ] {
+            assert!(
+                crate::config::canonical_api_service(name).is_some(),
+                "{name} should be a known API service"
+            );
+        }
+        assert_eq!(
+            crate::config::canonical_api_service("routingservice"),
+            Some("RoutingService")
+        );
+        // Unknown names are ignored by Xray, not errors.
+        for name in ["", "FooService", "ApiService", "HandlerService "] {
+            assert_eq!(crate::config::canonical_api_service(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn api_configuration_accepts_xray_services_and_ignores_unknown_names() {
+        let config = |services: Value| -> Result<Arc<Instance>> {
+            instance_from_json(json!({
+                "api": {"tag": "api", "listen": "127.0.0.1", "port": 1, "services": services},
+                "inbounds": [],
+                "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+            }))
+        };
+        // Standard Xray config: additional services and lowercase names load and
+        // are canonicalised; unknown names are ignored like Xray.
+        let instance = config(json!([
+            "routingservice",
+            "ReflectionService",
+            "HandlerService",
+            "StatsService",
+            "ObservatoryService",
+            "NotAService"
+        ]))
+        .unwrap();
+        let enabled = instance.api_services().join(",");
+        assert_eq!(
+            enabled,
+            "RoutingService,ReflectionService,HandlerService,StatsService,ObservatoryService"
+        );
+        // No services configured: nothing is enabled.
+        let instance = config(json!([])).unwrap();
+        assert!(instance.api_services().is_empty());
+    }
+
+    #[test]
+    fn tagless_outbounds_are_not_balancer_candidates() {
+        // Xray keeps tagless outbounds in `untaggedHandlers`; `Select` only
+        // iterates tagged handlers (`app/proxyman/outbound/outbound.go`), so
+        // the auto-generated `outbound-{index}` tags must not match a selector
+        // or satisfy a `fallbackTag`.
+        let config = |outbounds: Value, routing: Value| -> Result<Arc<Instance>> {
+            instance_from_json(json!({
+                "inbounds": [],
+                "outbounds": outbounds,
+                "routing": routing
+            }))
+        };
+        // "outbound-" selector only sees the initial implicit tag naming of
+        // untagged outbounds: no candidates -> default outbound is used.
+        let instance = config(
+            json!([
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"protocol": "blackhole", "settings": {}},
+            ]),
+            json!({
+                "balancers": [{"tag": "lb", "selector": ["outbound-"], "strategy": {"type": "roundRobin"}}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }),
+        )
+        .unwrap();
+        let target = Target::from_host_port("example.com", 443);
+        let none = crate::router::RouteContext::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let picked = runtime.block_on(instance.select_outbound_async(&target, "in", &none));
+        assert_eq!(picked, "direct");
+
+        // A `fallbackTag` naming an auto-generated tag is rejected, exactly
+        // like any other unknown fallbackTag (the tag is not a configured
+        // outbound).
+        let err = config(
+            json!([
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"protocol": "blackhole", "settings": {}},
+            ]),
+            json!({
+                "balancers": [{"tag": "lb", "selector": ["proxy-"], "fallbackTag": "outbound-1"}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }),
+        )
+        .err()
+        .expect("fallbackTag naming a tagless outbound must be rejected");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("fallbackTag") && text.contains("outbound-1"),
+            "{text}"
+        );
+
+        // Explicitly tagged outbounds remain candidates.
+        let instance = config(
+            json!([
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "proxy-a", "protocol": "blackhole", "settings": {}},
+                {"tag": "proxy-b", "protocol": "blackhole", "settings": {}},
+            ]),
+            json!({
+                "balancers": [{"tag": "lb", "selector": ["proxy-"], "strategy": {"type": "roundRobin"}}],
+                "rules": [{"domain": ["domain:example.com"], "balancerTag": "lb"}]
+            }),
+        )
+        .unwrap();
+        let picked = runtime.block_on(instance.select_outbound_async(&target, "in", &none));
+        assert_eq!(picked, "proxy-a");
     }
 
     #[test]
@@ -5733,6 +6123,121 @@ mod tests {
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got[..head.len()], &head[..]);
         assert_eq!(&got[head.len()..], b"BODY");
+    }
+
+    #[test]
+    fn plain_http_inbound_attrs_follow_the_parsed_request() {
+        // A rewritten head with a valid Host: uppercased `:method`, `:path`
+        // without query, every header lowercased.
+        let attrs = plain_http_inbound_attrs(
+            b"GET /a/b HTTP/1.1\r\nHost: example.com\r\nX-Custom:  Value \r\n\r\n",
+        );
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/a/b"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some("example.com"));
+        assert_eq!(attrs.get("x-custom").map(String::as_str), Some("Value"));
+
+        // The method is uppercased and the query string is dropped, like the
+        // inbound's `strings.ToUpper(request.Method)` + `request.URL.Path`.
+        let attrs = plain_http_inbound_attrs(b"post /submit?x=1 HTTP/1.1\r\nHost: \r\n\r\n");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("POST"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/submit"));
+        assert_eq!(attrs.get("host").map(String::as_str), Some(""));
+
+        // Any method the inbound parsed, not only the ones the sniffer knows.
+        let attrs = plain_http_inbound_attrs(b"PROPFIND /dav HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("PROPFIND"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/dav"));
+
+        // A `*` request target (`OPTIONS * HTTP/1.1`).
+        let attrs = plain_http_inbound_attrs(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("OPTIONS"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("*"));
+
+        // An empty head yields no attributes.
+        assert!(plain_http_inbound_attrs(b"").is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_http_inbound_reports_protocol_and_attrs_without_sniffing() {
+        // Xray's HTTP inbound sets `content.Protocol = "http/1.1"` and the
+        // request attributes unconditionally; the sniffer only overrides
+        // `protocol`. With sniffing disabled the protocol and attrs still
+        // reach routing rules.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.flush().await;
+            // Drain until the "Connection: close" request makes the proxy drop
+            // the upstream.
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let instance = instance_from_json(json!({
+            "log": {"loglevel": "error"},
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http",
+                "settings": {}
+            }],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "blocked", "protocol": "blackhole", "settings": {}}
+            ],
+            "routing": {"rules": [
+                {"type": "field", "protocol": ["http"], "attrs": {":path": "^/internal"}, "outboundTag": "blocked"}
+            ]}
+        }))
+        .unwrap();
+        let running = instance.start().await.unwrap();
+        let proxy = running.addrs[0];
+
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{}/internal HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            text.starts_with("HTTP/1.1 502"),
+            "protocol+attrs rule must match the plain-HTTP request without sniffing: {text:?}"
+        );
+        drop(client);
+
+        // A path outside `/internal` does not match the attrs rule and is
+        // forwarded to the upstream.
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{}/public HTTP/1.1\r\nHost: direct.example\r\nConnection: close\r\n\r\n",
+            upstream_addr.port()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_response_head(&mut client).await;
+        let text = String::from_utf8_lossy(&head);
+        assert!(
+            !text.starts_with("HTTP/1.1 502"),
+            "the public path must reach the upstream: {text:?}"
+        );
+        drop(client);
+        running.shutdown().await;
+        upstream.abort();
     }
 
     #[tokio::test]

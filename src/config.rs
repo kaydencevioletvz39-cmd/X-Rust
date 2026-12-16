@@ -731,8 +731,35 @@ pub fn json_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 }
 
 /// Names accepted in `api.services`, matching Xray-core's
-/// `infra/conf/api.go` whitelist.
-pub const API_SERVICES: [&str; 3] = ["HandlerService", "LoggerService", "StatsService"];
+/// `infra/conf/api.go:28-43` service list. Xray compares the configured names
+/// case-insensitively and silently ignores names outside this list; use
+/// [`canonical_api_service`] for that lookup.
+pub const API_SERVICES: [&str; 6] = [
+    "ReflectionService",
+    "HandlerService",
+    "LoggerService",
+    "StatsService",
+    "ObservatoryService",
+    "RoutingService",
+];
+
+/// Canonical name of an `api.services` entry, or `None` when the entry is not
+/// one of Xray's known API services.
+///
+/// Xray's `APIConfig.Build` (`infra/conf/api.go:28-43`) switches on
+/// `strings.ToLower(s)` over the six service names (Reflection, Handler,
+/// Logger, Stats, Observatory, Routing) and has no default arm: unknown names
+/// are ignored, not rejected, so a standard Xray config loads unmodified.
+/// Comparing `ReflectionService` case-insensitively against that list gives
+/// this build the same matching behaviour; services it does not implement are
+/// still returned so the control plane can answer UNIMPLEMENTED for them.
+pub fn canonical_api_service(name: &str) -> Option<&'static str> {
+    let lowered = name.to_ascii_lowercase();
+    API_SERVICES
+        .iter()
+        .copied()
+        .find(|service| service.eq_ignore_ascii_case(&lowered))
+}
 
 /// Top-level `api` section. Xray exposes the control-plane gRPC service on
 /// the inbound whose tag matches `api.tag` (normally a `dokodemo-door`
