@@ -6,6 +6,7 @@ pub mod core;
 pub mod geodata;
 pub mod protocol;
 pub mod router;
+pub mod sniff;
 pub mod stats;
 pub mod stream;
 pub mod transport;
