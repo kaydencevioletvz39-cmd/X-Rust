@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
 fn users_from_accounts(settings: &Value) -> Result<HashMap<String, String>> {
@@ -426,11 +426,29 @@ pub struct Instance {
     router: Router,
     stats: Arc<Stats>,
     policy: PolicySettings,
+    /// Caps how many connections may be in the transport/protocol handshake
+    /// phase at the same time; established connections do not hold a permit.
+    handshake_sem: Arc<Semaphore>,
     logs: Logs,
     api_services: Vec<String>,
     user_stores: RwLock<HashMap<String, Arc<dyn UserStore>>>,
     started: Instant,
 }
+
+/// Maximum number of concurrent inbound handshakes (transport + protocol).
+const MAX_CONCURRENT_HANDSHAKES: usize = 512;
+
+/// Relay limits and buffer sizing derived from `policy.levels."0"`.
+#[derive(Clone, Copy)]
+struct RelayLimits {
+    idle: Option<Duration>,
+    uplink_only: Option<Duration>,
+    downlink_only: Option<Duration>,
+    buffer_size: usize,
+}
+
+/// Default relay buffer size used when `policy.levels."0".bufferSize` is 0.
+const DEFAULT_RELAY_BUFFER: usize = 32 * 1024;
 
 fn network_flags(settings: &Value) -> Result<(bool, bool)> {
     let Some(network) = settings.get("network") else {
@@ -1056,6 +1074,7 @@ impl Instance {
             router,
             stats: Arc::new(Stats::new(config.stats.is_some())),
             policy: PolicySettings::from_config(config.policy.as_ref()),
+            handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             logs,
             api_services,
             user_stores: RwLock::new(HashMap::new()),
@@ -1228,6 +1247,34 @@ impl Instance {
         self.user_store(tag)
             .map(|store| store.user_emails(tag))
             .unwrap_or_default()
+    }
+
+    /// Acquires a handshake concurrency permit, waiting at most the handshake
+    /// timeout (4 s when the timeout is disabled). `None` means the limit is
+    /// saturated and the connection should be rejected.
+    async fn acquire_handshake_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let wait = self
+            .policy
+            .handshake
+            .filter(|d| !d.is_zero())
+            .unwrap_or(Duration::from_secs(4));
+        match tokio::time::timeout(wait, self.handshake_sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => None,
+        }
+    }
+
+    fn relay_limits(&self) -> RelayLimits {
+        RelayLimits {
+            idle: self.policy.conn_idle.filter(|d| !d.is_zero()),
+            uplink_only: self.policy.uplink_only.filter(|d| !d.is_zero()),
+            downlink_only: self.policy.downlink_only.filter(|d| !d.is_zero()),
+            buffer_size: if self.policy.buffer_size == 0 {
+                DEFAULT_RELAY_BUFFER
+            } else {
+                self.policy.buffer_size
+            },
+        }
     }
 
     pub(crate) fn traffic_reporter(
@@ -2066,7 +2113,30 @@ impl Instance {
         raw: BoxStream,
         peer: Option<SocketAddr>,
     ) -> Result<()> {
-        let stream = match transport::accept(raw, inbound.stream.as_ref()).await {
+        let Some(permit) = self.acquire_handshake_permit().await else {
+            self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
+            return Err(anyhow!(
+                "inbound \"{}\" transport handshake concurrency limit reached",
+                inbound.tag
+            ));
+        };
+        let accepted = match self.policy.handshake.filter(|d| !d.is_zero()) {
+            Some(limit) => {
+                match tokio::time::timeout(limit, transport::accept(raw, inbound.stream.as_ref()))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!(
+                        "inbound \"{}\" transport handshake timed out after {}s",
+                        inbound.tag,
+                        limit.as_secs()
+                    )),
+                }
+            }
+            None => transport::accept(raw, inbound.stream.as_ref()).await,
+        };
+        drop(permit);
+        let stream = match accepted {
             Ok(stream) => stream,
             Err(e) => {
                 self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
@@ -2085,22 +2155,44 @@ impl Instance {
         stream: BoxStream,
         peer: Option<SocketAddr>,
     ) -> Result<()> {
-        let stream = if let Some(enc) = &inbound.vless_enc {
-            vless_enc::server_handshake(stream, enc)
-                .await
-                .context("inbound VLESS encryption handshake")?
-        } else {
-            stream
+        let Some(permit) = self.acquire_handshake_permit().await else {
+            self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
+            return Err(anyhow!(
+                "inbound \"{}\" protocol handshake concurrency limit reached",
+                inbound.tag
+            ));
         };
-        let accepted = match match &inbound.kind {
-            InboundKind::Socks(h) => h.accept(stream).await,
-            InboundKind::Http(h) => h.accept(stream).await,
-            InboundKind::Vless(h) => mux::accept_vless(stream, h).await,
-            InboundKind::Vmess(h) => h.accept(stream).await,
-            InboundKind::Trojan(h) => h.accept(stream).await,
-            InboundKind::Shadowsocks(h) => h.accept(stream).await,
-            InboundKind::Api => unreachable!("API inbounds never reach the proxy dispatcher"),
-        } {
+        let handshake = async {
+            let stream = if let Some(enc) = &inbound.vless_enc {
+                vless_enc::server_handshake(stream, enc)
+                    .await
+                    .context("inbound VLESS encryption handshake")?
+            } else {
+                stream
+            };
+            match &inbound.kind {
+                InboundKind::Socks(h) => h.accept(stream).await,
+                InboundKind::Http(h) => h.accept(stream).await,
+                InboundKind::Vless(h) => mux::accept_vless(stream, h).await,
+                InboundKind::Vmess(h) => h.accept(stream).await,
+                InboundKind::Trojan(h) => h.accept(stream).await,
+                InboundKind::Shadowsocks(h) => h.accept(stream).await,
+                InboundKind::Api => unreachable!("API inbounds never reach the proxy dispatcher"),
+            }
+        };
+        let accepted = match self.policy.handshake.filter(|d| !d.is_zero()) {
+            Some(limit) => match tokio::time::timeout(limit, handshake).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!(
+                    "inbound \"{}\" handshake timed out after {}s",
+                    inbound.tag,
+                    limit.as_secs()
+                )),
+            },
+            None => handshake.await,
+        };
+        drop(permit);
+        let accepted = match accepted {
             Ok(accepted) => accepted,
             Err(e) => {
                 self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
@@ -2231,7 +2323,7 @@ impl Instance {
             email.as_deref(),
         );
         let reporter = self.traffic_reporter(&inbound.tag, &out_tag, email.clone());
-        let idle = self.policy.conn_idle.filter(|d| !d.is_zero());
+        let limits = self.relay_limits();
 
         let mut stream = stream;
         let mut outbound = outbound;
@@ -2243,15 +2335,15 @@ impl Instance {
             }
         }
         let bytes = match session {
-            InboundSession::Plain => relay_tracked(stream, outbound, reporter, idle).await?,
+            InboundSession::Plain => relay_tracked(stream, outbound, reporter, limits).await?,
             InboundSession::Vless => {
                 vless::send_response(&mut stream).await?;
-                relay_tracked(stream, outbound, reporter, idle).await?
+                relay_tracked(stream, outbound, reporter, limits).await?
             }
             InboundSession::VlessVision { user_id } => {
                 vless::send_response(&mut stream).await?;
                 let vision = vless::wrap_vision_server(stream, user_id);
-                relay_tracked(vision, outbound, reporter, idle).await?
+                relay_tracked(vision, outbound, reporter, limits).await?
             }
             InboundSession::VlessUdp
             | InboundSession::Socks5Udp { .. }
@@ -2263,7 +2355,7 @@ impl Instance {
                     .complete(stream)
                     .await
                     .context("VMess response header")?;
-                relay_tracked(vmess, outbound, reporter, idle).await?
+                relay_tracked(vmess, outbound, reporter, limits).await?
             }
             InboundSession::Socks5 { reply, version } => {
                 if reply {
@@ -2273,7 +2365,7 @@ impl Instance {
                         stream.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
                     }
                 }
-                relay_tracked(stream, outbound, reporter, idle).await?
+                relay_tracked(stream, outbound, reporter, limits).await?
             }
             InboundSession::Http { reply } => {
                 if reply {
@@ -2281,7 +2373,7 @@ impl Instance {
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await?;
                 }
-                relay_tracked(stream, outbound, reporter, idle).await?
+                relay_tracked(stream, outbound, reporter, limits).await?
             }
         };
         tracing::debug!(
@@ -2646,15 +2738,28 @@ async fn relay(mut a: BoxStream, mut b: BoxStream) -> Result<u64> {
 }
 
 /// Same as [`relay`], but reports per-direction byte counts to the traffic
-/// counters as they happen and enforces `policy.levels."0".connIdle` when an
-/// idle timeout is configured.
+/// counters as they happen and enforces the `policy.levels."0"` limits:
+/// `connIdle` (idle timeout), `uplinkOnly` / `downlinkOnly` (how long the
+/// remaining direction may stay open after the other one closed) and
+/// `bufferSize` (relay buffer).
 async fn relay_tracked(
     a: BoxStream,
     b: BoxStream,
     reporter: Option<TrafficReporter>,
-    idle: Option<Duration>,
+    limits: RelayLimits,
 ) -> Result<u64> {
-    if reporter.is_none() && idle.is_none() {
+    let RelayLimits {
+        idle,
+        uplink_only,
+        downlink_only,
+        buffer_size,
+    } = limits;
+    if reporter.is_none()
+        && idle.is_none()
+        && uplink_only.is_none()
+        && downlink_only.is_none()
+        && buffer_size == DEFAULT_RELAY_BUFFER
+    {
         return relay(a, b).await;
     }
     let (mut a_read, mut a_write) = tokio::io::split(a);
@@ -2662,7 +2767,7 @@ async fn relay_tracked(
     let start = Instant::now();
     // Milliseconds since `start` of the last byte moved in either direction.
     let last_activity = Arc::new(AtomicU64::new(0));
-    let uplink = {
+    let mut uplink = {
         let reporter = reporter.clone();
         let activity = last_activity.clone();
         tokio::spawn(async move {
@@ -2674,11 +2779,12 @@ async fn relay_tracked(
                 idle,
                 start,
                 true,
+                buffer_size,
             )
             .await
         })
     };
-    let downlink = {
+    let mut downlink = {
         let activity = last_activity.clone();
         tokio::spawn(async move {
             copy_counted(
@@ -2689,16 +2795,56 @@ async fn relay_tracked(
                 idle,
                 start,
                 false,
+                buffer_size,
             )
             .await
         })
     };
-    let up = match uplink.await {
+
+    type Direction = Result<Result<u64>, tokio::task::JoinError>;
+    let mut up_done: Option<Direction> = None;
+    let mut down_done: Option<Direction> = None;
+    // Wait for the first direction to finish.
+    tokio::select! {
+        result = &mut uplink => up_done = Some(result),
+        result = &mut downlink => down_done = Some(result),
+    }
+    if up_done.is_some() {
+        // The client stopped sending (uplink ended): keep the remaining
+        // downlink open for at most `downlinkOnly` seconds, then close it.
+        match downlink_only {
+            Some(limit) => match tokio::time::timeout(limit, &mut downlink).await {
+                Ok(result) => down_done = Some(result),
+                Err(_) => {
+                    downlink.abort();
+                    let _ = downlink.await;
+                    down_done = Some(Ok(Ok(0)));
+                }
+            },
+            None => down_done = Some(downlink.await),
+        }
+    } else {
+        // The target stopped sending (downlink ended): keep the remaining
+        // uplink open for at most `uplinkOnly` seconds, then close it.
+        match uplink_only {
+            Some(limit) => match tokio::time::timeout(limit, &mut uplink).await {
+                Ok(result) => up_done = Some(result),
+                Err(_) => {
+                    uplink.abort();
+                    let _ = uplink.await;
+                    up_done = Some(Ok(Ok(0)));
+                }
+            },
+            None => up_done = Some(uplink.await),
+        }
+    }
+
+    let up = match up_done.unwrap_or(Ok(Ok(0))) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(anyhow!("uplink relay task failed: {e}")),
     };
-    let down = match downlink.await {
+    let down = match down_done.unwrap_or(Ok(Ok(0))) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(anyhow!("downlink relay task failed: {e}")),
@@ -2719,12 +2865,13 @@ async fn copy_counted<R, W>(
     idle: Option<Duration>,
     start: Instant,
     uplink: bool,
+    buffer_size: usize,
 ) -> Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 32 * 1024];
+    let mut buf = vec![0u8; buffer_size.max(1024)];
     let mut total = 0u64;
     loop {
         let read = match idle {

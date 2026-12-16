@@ -181,8 +181,21 @@ async fn next_chunk<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> 
     if size > 64 * 1024 * 1024 {
         bail!("chunk size {size} is too large");
     }
-    let mut data = vec![0u8; size];
-    r.read_exact(&mut data).await.context("truncated chunk")?;
+    // Never preallocate from the attacker-controlled chunk-size line: read in
+    // small pieces so a huge size followed by EOF only allocates what actually
+    // arrives.
+    const PIECE: usize = 16 * 1024;
+    let mut data = Vec::with_capacity(size.min(PIECE));
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = remaining.min(PIECE);
+        let start = data.len();
+        data.resize(start + want, 0);
+        r.read_exact(&mut data[start..])
+            .await
+            .context("truncated chunk")?;
+        remaining -= want;
+    }
     let mut crlf = [0u8; 2];
     r.read_exact(&mut crlf)
         .await
@@ -1335,8 +1348,8 @@ async fn prepare_connection(mut stream: BoxStream, settings: &StreamSettings) ->
     match settings.security() {
         "tls" => {
             let tls_cfg = settings.tls_settings.clone().unwrap_or_default();
-            let config = tls::build_server_config(&tls_cfg, &["http/1.1"])?;
-            tls::accept(stream, Arc::new(config)).await
+            let config = tls::build_server_config_cached(&tls_cfg, &["http/1.1"])?;
+            tls::accept(stream, config).await
         }
         "reality" => {
             let rs = settings.reality_settings.clone().unwrap_or_default();
@@ -1404,6 +1417,36 @@ mod tests {
             let mut filter = OkFilter::new(true);
             filter.push(b"\x00\x01", &tx, false).await;
             assert_eq!(rx.recv().await.unwrap(), b"\x00\x01");
+        });
+    }
+
+    #[test]
+    fn chunked_reader_streams_without_preallocating_from_size() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // A 64 MiB chunk-size line followed by EOF: error, no big allocation.
+            let mut r: &[u8] = b"4000000\r\n";
+            let err = next_chunk(&mut r).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("truncated chunk"),
+                "unexpected error: {err:#}"
+            );
+            // Oversized chunk-size lines are still rejected before any read.
+            let mut r: &[u8] = b"8000000\r\n";
+            let err = next_chunk(&mut r).await.unwrap_err();
+            assert!(format!("{err:#}").contains("too large"), "{err:#}");
+            // Normal chunks read correctly (including one larger than the read piece).
+            let body: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+            let mut wire = format!("{:x}\r\n", body.len()).into_bytes();
+            wire.extend_from_slice(&body);
+            wire.extend_from_slice(b"\r\n5\r\nhello\r\n0\r\n\r\n");
+            let mut r: &[u8] = &wire;
+            assert_eq!(next_chunk(&mut r).await.unwrap().unwrap(), body);
+            assert_eq!(next_chunk(&mut r).await.unwrap().unwrap(), b"hello");
+            assert!(next_chunk(&mut r).await.unwrap().is_none());
         });
     }
 }

@@ -1431,6 +1431,234 @@ async fn mux_udp_substream_traffic_is_attributed_to_the_user() -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// policy.levels."0": handshake timeout, uplinkOnly/downlinkOnly, bufferSize
+// ---------------------------------------------------------------------------
+
+/// Starts a VLESS/TCP server with the given `policy` object plus a
+/// SOCKS -> VLESS client that forwards to it.
+async fn start_policy_pair(
+    policy: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+) -> Result<(
+    x_rust::core::Running,
+    x_rust::core::Running,
+    std::net::SocketAddr,
+)> {
+    let (_, server) = start(json!({
+        "log": {"loglevel": "warning"},
+        "policy": policy,
+        "inbounds": [vless_inbound(json!([{"id": USER_A_UUID, "email": USER_A}]), json!({"network": "tcp"}))],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))
+    .await?;
+    let server_port = server.addrs[0].port();
+    let (_, client) = start(json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(server_port)]
+    }))
+    .await?;
+    let proxy = client.addrs[0];
+    Ok((server, client, proxy))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_handshake_timeout_closes_silent_inbound() -> Result<()> {
+    // handshake = 1 second: a client that connects and sends nothing must be
+    // disconnected after ~1s (default would be 4s).
+    let (_, server) = start(json!({
+        "log": {"loglevel": "warning"},
+        "policy": {"levels": {"0": {"handshake": 1}}},
+        "inbounds": [vless_inbound(json!([{"id": USER_A_UUID, "email": USER_A}]), json!({"network": "tcp"}))],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))
+    .await?;
+    let port = server.addrs[0].port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    let elapsed = started.elapsed();
+    let closed = matches!(read, Ok(Ok(0)) | Ok(Err(_)));
+    assert!(
+        closed,
+        "a silent inbound connection must be closed after policy.handshake=1s (got {read:?})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "closed too early for handshake=1s: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "closed too late for handshake=1s: {elapsed:?}"
+    );
+    server.shutdown().await;
+
+    // handshake = 0 disables the timeout: the connection must stay open.
+    let (_, server) = start(json!({
+        "log": {"loglevel": "warning"},
+        "policy": {"levels": {"0": {"handshake": 0}}},
+        "inbounds": [vless_inbound(json!([{"id": USER_A_UUID, "email": USER_A}]), json!({"network": "tcp"}))],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))
+    .await?;
+    let port = server.addrs[0].port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let read = tokio::time::timeout(Duration::from_millis(1500), stream.read(&mut buf)).await;
+    assert!(
+        read.is_err(),
+        "handshake=0 must disable the handshake timeout, got {read:?}"
+    );
+    drop(stream);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_downlink_only_closes_connection_after_uplink_ends() -> Result<()> {
+    // Target: reads until EOF, then keeps the connection open and never writes.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target = listener.local_addr()?;
+    let target_task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        // Keep the connection open without writing anything until the test
+        // ends (dropping the socket here would look like a downlink EOF).
+        let _ = tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(socket);
+    });
+
+    let (server, client, proxy) =
+        start_policy_pair(json!({"levels": {"0": {"downlinkOnly": 1}}}), |p| {
+            vless_outbound(p, USER_A_UUID)
+        })
+        .await?;
+    let mut stream = socks_connect(proxy, target).await?;
+    stream.write_all(b"hello").await?;
+    // End the uplink direction (half-close); the target never writes back.
+    stream.shutdown().await?;
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "connection must close ~1s after the uplink ends with downlinkOnly=1 (got {read:?})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "closed too early for downlinkOnly=1: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "closed too late for downlinkOnly=1: {elapsed:?}"
+    );
+    drop(stream);
+    client.shutdown().await;
+    server.shutdown().await;
+    target_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_uplink_only_closes_connection_after_downlink_ends() -> Result<()> {
+    // Target: sends a greeting, half-closes its write side (downlink ends),
+    // then keeps reading. It reports when the peer (x-rust server) closes.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target = listener.local_addr()?;
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let target_task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = socket.write_all(b"hello-from-target").await;
+        let _ = socket.shutdown().await;
+        let mut buf = [0u8; 16];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+
+    let (server, client, proxy) =
+        start_policy_pair(json!({"levels": {"0": {"uplinkOnly": 1}}}), |p| {
+            vless_outbound(p, USER_A_UUID)
+        })
+        .await?;
+    let mut stream = socks_connect(proxy, target).await?;
+    let mut greeting = vec![0u8; b"hello-from-target".len()];
+    stream.read_exact(&mut greeting).await?;
+    assert_eq!(&greeting, b"hello-from-target");
+    // The target's FIN reaches us as EOF on the read side; the write side is
+    // still open (we never shut it down).
+    let mut buf = [0u8; 16];
+    let eof = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await;
+    assert!(
+        matches!(eof, Ok(Ok(0))),
+        "downlink half-close must surface as EOF (got {eof:?})"
+    );
+
+    // With uplinkOnly=1 the server closes the whole connection ~1s after the
+    // downlink ended, so the target's read side sees EOF.
+    let started = std::time::Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed_rx).await;
+    let elapsed = started.elapsed();
+    assert!(
+        closed.is_ok(),
+        "server must close the connection ~1s after the downlink ends with uplinkOnly=1"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "closed too early for uplinkOnly=1: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "closed too late for uplinkOnly=1: {elapsed:?}"
+    );
+    drop(stream);
+    client.shutdown().await;
+    server.shutdown().await;
+    target_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_buffer_size_keeps_echo_working() -> Result<()> {
+    // bufferSize is in KiB; a 32 KiB relay buffer must not break normal echo.
+    let (server, client, proxy) =
+        start_policy_pair(json!({"levels": {"0": {"bufferSize": 32}}}), |p| {
+            vless_outbound(p, USER_A_UUID)
+        })
+        .await?;
+    let echo = echo_server().await?;
+    let payload = user_payload(29);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stream = socks_connect(proxy, echo).await?;
+        stream.write_all(&payload).await?;
+        let mut got = vec![0u8; payload.len()];
+        stream.read_exact(&mut got).await?;
+        anyhow::ensure!(got == payload, "echoed payload differs");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("echo with policy.bufferSize=32 timed out")??;
+    client.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_traffic_is_attributed_to_the_user() -> Result<()> {
     let echo = udp_echo_server().await?;

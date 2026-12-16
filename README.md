@@ -288,7 +288,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 | `HandlerService.AlterInbound` | ✅ | `AddUserOperation` / `RemoveUserOperation`；inbound 未实现 `UserStore` 时返回 `UNIMPLEMENTED` 并说明原因 |
 | `LoggerService.RestartLogger` | ✅ | 关闭并重开 `log.access` / `log.error` |
 | `policy.levels."0".connIdle` | ✅ | 连接在双向都无流量达到 `connIdle` 秒后关闭（默认 300，与 Xray 相同） |
-| `policy` 其余开关 | ✅ | `statsUserUplink/Downlink`、`statsInbound*`、`statsOutbound*` 生效；`handshake` / `uplinkOnly` / `downlinkOnly` 解析但不生效 |
+| `policy` 其余开关 | ✅ | `statsUserUplink/Downlink`、`statsInbound*`、`statsOutbound*` 生效；`handshake`（握手超时，默认 4 秒，0 禁用）、`uplinkOnly`（下行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`downlinkOnly`（上行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`bufferSize`（TCP 中继缓冲 KiB，0 表示默认 32 KiB）生效；`statsUserOnline` 不生效 |
 | `x-rust api` CLI | ✅ | 自带 gRPC 客户端：`statsquery` / `statsget` / `statssys` / `adduser` / `removeuser` / `restartlogger` |
 | 其它 Xray 服务（Routing、Commander、Observatory、Reflection） | ❌ | `api.services` 中出现会在 `check` 阶段报错 |
 
@@ -365,9 +365,9 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **124 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量） |
-| `cargo test --test integration` | **22 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端） |
-| `cargo test --test control_plane` | **12 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数） |
+| `cargo test --lib` | **128 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存与 policy 单测） |
+| `cargo test --test integration` | **24 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞） |
+| `cargo test --test control_plane` | **16 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭） |
 | `cargo test --test p1_security` | **3 passed** |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings`（CI 基线 `-A`） | 通过 |
@@ -490,7 +490,7 @@ scripts/
 - **Shadowsocks**：2022 relay 服务端已实现（`clients[].address` / `port`，TCP 与 UDP；只支持 AES 两种方法，与 Xray 一致）；SIP003 外部插件（`plugin` / `plugin_opts`）已实现，仅转发 TCP。legacy stream 与 `none` 仍只支持单用户（Xray v26 已不接受这些方法）。
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door（只支持作为 `api` 入站提供 gRPC；端口转发、followRedirect、REDIRECT/TPROXY 均未实现，其它 `dokodemo-door` 入站在 `check` 阶段报错）、HTTP 透明代理。
-- **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、反向代理。没有 Routing、Commander、Observatory、Reflection 服务；`policy` 的 `handshake` / `uplinkOnly` / `downlinkOnly` 只解析不生效，`statsUserOnline` 与 `bufferSize` 不生效。
+- **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、反向代理。没有 Routing、Commander、Observatory、Reflection 服务；`statsUserOnline` 不生效（`handshake` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已生效）。
 - **路由**：嗅探（sniffing）、fake DNS、`source`/`protocol`/`attrs` 等路由条件、`ext:` 外部数据文件。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE（入站与出站）、freedom UDP、VLESS 直连 UDP、VMess UDP（command 2，逐记录一个数据报）、Trojan UDP（入站与出站，每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户/relay）、Mux.Cool/XUDP 子流上的 UDP；HTTP 代理的 UDP 不存在。
 
@@ -509,6 +509,7 @@ scripts/
 - **Shadowsocks**：经典多用户仅支持 AEAD-2017；legacy stream cipher 与 `none` 只支持单用户；2022 多用户入站仅支持 AES 两种方法（chacha20 多 PSK 不支持，与 Xray 一致）；2022 relay 服务端只支持 AES 两种方法，TCP 转发时会把客户端盐值与固定头合并为一次写入以满足下一跳的单次读取握手（SIP022 §3.1.3），UDP 转发时用下一跳 PSK 重新加密 16 字节包头并原样回传下一跳的响应；SIP003 插件只转发 TCP，UDP 会在配置阶段或拨号时明确报错，插件进程随 `Running` 存活并在退出时终止；2022 TCP 盐值防重放缓存保留 60 秒，2022 UDP 服务端按会话维护 2048 个包序号的滑动重放窗口。
 - **HTTP 入站**：普通 HTTP 请求按 `Content-Length` / `Transfer-Encoding: chunked` 帧边界转发，客户端 keep-alive 时对同一目标复用上游连接（目标变化时重新拨号）；`UntilClose` 响应（无长度、非 chunked）会在响应结束后关闭客户端连接。HTTPS 必须走 `CONNECT`；不支持 HTTP/2 入站，也不支持 `CONNECT` 之后的 HTTP/2。
 - **路由**：`AsIs`（默认）只对目标地址本身做匹配；`IPIfNonMatch` / `IPOnDemand` 会用系统解析器解析域名后再按 IP 规则匹配（解析失败按无匹配处理）。
+- **连接限制**：入站握手阶段（传输层 + 协议层）有并发上限（512）与 `policy.levels."0".handshake` 超时（默认 4 秒，每个阶段各计一次）；已建立的连接不占握手名额。mux 子流中单个不读取数据的会话在通道满时会被关闭（发送 `End`），不会阻塞同一条 mux 连接上的其它会话。`bufferSize` 只作用于 TCP 中继（UDP 与 mux 子流使用固定缓冲）。
 - **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
 - **安全审计**：未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速等抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
 - **clippy 基线**：`cargo clippy --all-targets -- -D warnings` 在 main 基线上有既有告警（`protocol/*`、`transport/ws.rs`、`router.rs`、`core.rs` 的枚举大小等）以及 `tests/integration.rs` 的 `let_unit_value`；CI 用 `-A` 列出这些 lint 使门禁只对新增告警生效，清理后应删除这些 `-A`。

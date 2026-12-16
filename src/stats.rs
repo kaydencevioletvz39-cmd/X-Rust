@@ -141,6 +141,19 @@ impl Stats {
 pub struct PolicySettings {
     /// `policy.levels["0"].connIdle`; Xray's default is 300 seconds.
     pub conn_idle: Option<Duration>,
+    /// `policy.levels["0"].handshake`: timeout for the inbound handshake
+    /// (transport + protocol). Xray's default is 4 seconds; `None` disables it.
+    pub handshake: Option<Duration>,
+    /// After the downlink direction ends, keep the remaining uplink open for
+    /// at most this long (Xray's `uplinkOnly`; default 1 second, `None` =
+    /// wait until the peer closes).
+    pub uplink_only: Option<Duration>,
+    /// After the uplink direction ends, keep the remaining downlink open for
+    /// at most this long (Xray's `downlinkOnly`; default 1 second, `None` =
+    /// wait until the peer closes).
+    pub downlink_only: Option<Duration>,
+    /// Relay buffer size in bytes; 0 means the built-in default (32 KiB).
+    pub buffer_size: usize,
     pub stats_user_uplink: bool,
     pub stats_user_downlink: bool,
     pub stats_inbound_uplink: bool,
@@ -155,6 +168,10 @@ impl Default for PolicySettings {
         let system = PolicySystem::default();
         Self {
             conn_idle: Some(Duration::from_secs(300)),
+            handshake: Some(Duration::from_secs(4)),
+            uplink_only: Some(Duration::from_secs(1)),
+            downlink_only: Some(Duration::from_secs(1)),
+            buffer_size: 0,
             stats_user_uplink: level.stats_user_uplink_enabled(),
             stats_user_downlink: level.stats_user_downlink_enabled(),
             stats_inbound_uplink: system.stats_inbound_uplink_enabled(),
@@ -176,7 +193,23 @@ impl PolicySettings {
         };
         if let Some(level) = config.levels.get("0") {
             if let Some(idle) = level.conn_idle {
-                settings.conn_idle = Some(Duration::from_secs(idle as u64));
+                settings.conn_idle = (idle != 0).then(|| Duration::from_secs(idle as u64));
+            }
+            if let Some(handshake) = level.handshake {
+                settings.handshake =
+                    (handshake != 0).then(|| Duration::from_secs(handshake as u64));
+            }
+            if let Some(uplink_only) = level.uplink_only {
+                settings.uplink_only =
+                    (uplink_only != 0).then(|| Duration::from_secs(uplink_only as u64));
+            }
+            if let Some(downlink_only) = level.downlink_only {
+                settings.downlink_only =
+                    (downlink_only != 0).then(|| Duration::from_secs(downlink_only as u64));
+            }
+            if let Some(buffer_size) = level.buffer_size {
+                // Xray's bufferSize is in KiB; cap it at 1 MiB.
+                settings.buffer_size = (buffer_size as usize).saturating_mul(1024).min(1024 * 1024);
             }
             settings.stats_user_uplink = level.stats_user_uplink_enabled();
             settings.stats_user_downlink = level.stats_user_downlink_enabled();
@@ -367,5 +400,26 @@ mod tests {
         assert!(!policy.stats_inbound_downlink);
         assert!(policy.stats_outbound_uplink);
         assert!(!policy.stats_outbound_downlink);
+        assert_eq!(policy.handshake, Some(Duration::from_secs(4)));
+        assert_eq!(policy.uplink_only, Some(Duration::from_secs(1)));
+        assert_eq!(policy.downlink_only, Some(Duration::from_secs(1)));
+        assert_eq!(policy.buffer_size, 0);
+    }
+
+    #[test]
+    fn policy_zero_disables_timeouts_and_buffer_size_converts_to_bytes() {
+        let cfg: PolicyConfig = serde_json::from_str(
+            r#"{"levels":{"0":{"handshake":0,"connIdle":0,"uplinkOnly":0,"downlinkOnly":0,"bufferSize":32}}}"#,
+        )
+        .unwrap();
+        let policy = PolicySettings::from_config(Some(&cfg));
+        assert_eq!(policy.handshake, None);
+        assert_eq!(policy.conn_idle, None);
+        assert_eq!(policy.uplink_only, None);
+        assert_eq!(policy.downlink_only, None);
+        assert_eq!(policy.buffer_size, 32 * 1024);
+        let defaults = PolicySettings::from_config(None);
+        assert_eq!(defaults.handshake, Some(Duration::from_secs(4)));
+        assert_eq!(defaults.buffer_size, 0);
     }
 }

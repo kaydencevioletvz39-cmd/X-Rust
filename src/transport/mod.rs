@@ -451,8 +451,8 @@ pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Res
     }
     if security == "tls" {
         let tls = s.tls_settings.clone().unwrap_or_default();
-        let config = tls::build_server_config(&tls, alpn_for(net))?;
-        stream = tls::accept(stream, Arc::new(config)).await?;
+        let config = tls::build_server_config_cached(&tls, alpn_for(net))?;
+        stream = tls::accept(stream, config).await?;
     } else if security == "reality" {
         let rs = s.reality_settings.clone().unwrap_or_default();
         stream = reality::accept(stream, &rs).await?;

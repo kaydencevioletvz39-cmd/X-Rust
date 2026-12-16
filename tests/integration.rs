@@ -1818,3 +1818,120 @@ async fn fingerprint_client_against_xrust_tls_server() -> Result<()> {
     .await?;
     Ok(())
 }
+
+// --- H10: a slow mux sub-stream must not stall the whole mux connection ------
+
+/// TCP target that sends data as fast as it can and never stops.
+async fn firehose_server() -> Result<std::net::SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let chunk = vec![0x5au8; 32 * 1024];
+                while socket.write_all(&chunk).await.is_ok() {}
+            });
+        }
+    });
+    Ok(addr)
+}
+
+/// TCP target that accepts connections and never reads from them.
+async fn sink_server() -> Result<std::net::SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            held.push(socket);
+        }
+    });
+    Ok(addr)
+}
+
+/// VLESS/TCP server + SOCKS client whose VLESS outbound runs over mux.
+async fn start_mux_pair() -> Result<(x_rust::Running, x_rust::Running, SocketAddr)> {
+    let tcp = json!({"network": "tcp"});
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [vless_server(tcp.clone())],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server.start().await?;
+    let server_port = server_running.addrs[0].port();
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [with_mux(vless_client(server_port, tcp.clone()))],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    let proxy = client_running.addrs[0];
+    Ok((server_running, client_running, proxy))
+}
+
+async fn mux_second_session_echo(proxy: SocketAddr, echo: SocketAddr) -> Result<()> {
+    let payload: Vec<u8> = (0..4_096u32).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut stream = socks_connect(proxy, echo).await?;
+        stream.write_all(&payload).await?;
+        let mut got = vec![0u8; payload.len()];
+        stream.read_exact(&mut got).await?;
+        anyhow::ensure!(got == payload, "echoed payload differs");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("second mux sub-stream stalled behind a slow session"))?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_slow_downlink_session_does_not_block_other_sessions() -> Result<()> {
+    init_logging();
+    let echo = echo_server().await?.0;
+    let firehose = firehose_server().await?;
+    let (server, client, proxy) = start_mux_pair().await?;
+
+    // Session 1: the target keeps sending while this client never reads, so
+    // the local socket buffer, the relay buffer and the session channel fill.
+    let slow = socks_connect(proxy, firehose).await?;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // Session 2 on the same mux connection must still echo.
+    let result = mux_second_session_echo(proxy, echo).await;
+    drop(slow);
+    client.shutdown().await;
+    server.shutdown().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_slow_uplink_session_does_not_block_other_sessions() -> Result<()> {
+    init_logging();
+    let echo = echo_server().await?.0;
+    let sink = sink_server().await?;
+    let (server, client, proxy) = start_mux_pair().await?;
+
+    // Session 1: write as fast as possible to a target that never reads. The
+    // server's per-session channel (64 frames) fills and, in the old code, the
+    // server's mux demux loop blocked on it.
+    let mut slow = socks_connect(proxy, sink).await?;
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0x33u8; 64 * 1024];
+        while slow.write_all(&chunk).await.is_ok() {}
+    });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // Session 2 on the same mux connection must still echo.
+    let result = mux_second_session_echo(proxy, echo).await;
+    writer.abort();
+    client.shutdown().await;
+    server.shutdown().await;
+    result
+}

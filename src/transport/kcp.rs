@@ -409,11 +409,19 @@ fn simple_open(cipher: &[u8]) -> Option<Vec<u8>> {
     Some(dst[6..].to_vec())
 }
 
+/// How long a listener remembers that a peer uses Xray v26 plain framing.
+const PEER_PLAIN_TTL: Duration = Duration::from_secs(120);
+/// Upper bound of remembered plain-framing peers per listener.
+const PEER_PLAIN_MAX: usize = 4096;
+
 struct KcpObfs {
     header: Option<Mutex<HeaderState>>,
     mode: Mutex<ObfsMode>,
     auto: bool,
     aes: Option<Aes128Gcm>,
+    /// Listener-side: peers observed sending Xray v26 plain framing, with the
+    /// last time they did (bounded map + TTL). Never changes the shared `mode`.
+    peer_plain: Mutex<HashMap<SocketAddr, Instant>>,
 }
 
 impl KcpObfs {
@@ -442,6 +450,7 @@ impl KcpObfs {
             mode: Mutex::new(mode),
             auto,
             aes,
+            peer_plain: Mutex::new(HashMap::new()),
         })
     }
 
@@ -517,6 +526,91 @@ impl KcpObfs {
                 None
             }
         }
+    }
+
+    /// Listener-side decode of a datagram received from `peer`. In auto mode a
+    /// peer that sends valid Xray v26 plain segments is remembered as a plain
+    /// peer (bounded map + TTL); the shared `mode` is never modified, so an
+    /// unauthenticated datagram can only change how *its own* peer's datagrams
+    /// are framed and can never flip the whole listener.
+    fn decode_from(&self, peer: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        if !self.auto {
+            return self.decode(packet);
+        }
+        let header_len = self.header_size();
+        if packet.len() > header_len {
+            if let Some(plain) = simple_open(&packet[header_len..]) {
+                // v1.8.20 SimpleAuthenticator framing from this peer.
+                self.peer_plain.lock().unwrap().remove(&peer);
+                return Some(plain);
+            }
+        }
+        let now = Instant::now();
+        let mut map = self.peer_plain.lock().unwrap();
+        let remembered = match map.get(&peer) {
+            Some(seen) if now.duration_since(*seen) < PEER_PLAIN_TTL => true,
+            Some(_) => {
+                map.remove(&peer);
+                false
+            }
+            None => false,
+        };
+        let (segs, consumed) = parse_segments(packet);
+        let is_plain = !segs.is_empty() && consumed == packet.len();
+        if remembered {
+            if is_plain {
+                map.insert(peer, now);
+                return Some(packet.to_vec());
+            }
+            map.remove(&peer);
+            return None;
+        }
+        if !is_plain {
+            return None;
+        }
+        // First plain datagram from this peer: remember it (bounded + TTL).
+        if map.len() >= PEER_PLAIN_MAX {
+            map.retain(|_, seen| now.duration_since(*seen) < PEER_PLAIN_TTL);
+            if map.len() >= PEER_PLAIN_MAX {
+                if let Some(oldest) = map.iter().min_by_key(|(_, seen)| **seen).map(|(p, _)| *p) {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(peer, now);
+        Some(packet.to_vec())
+    }
+
+    /// Whether `peer` is currently remembered as a plain-framing peer.
+    fn peer_is_plain(&self, peer: &SocketAddr) -> bool {
+        let mut map = self.peer_plain.lock().unwrap();
+        match map.get(peer) {
+            Some(seen) if seen.elapsed() < PEER_PLAIN_TTL => true,
+            Some(_) => {
+                map.remove(peer);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Per-session obfs handle for a listener peer. In auto mode the session
+    /// gets a fixed framing (Plain for peers detected as v26, LegacySimple
+    /// otherwise) so replies use the framing the peer expects, without any
+    /// shared mutable mode.
+    fn for_listener_peer(&self, peer: &SocketAddr) -> Arc<KcpObfs> {
+        let mode = if self.peer_is_plain(peer) {
+            ObfsMode::Plain
+        } else {
+            ObfsMode::LegacySimple
+        };
+        Arc::new(KcpObfs {
+            header: None,
+            mode: Mutex::new(mode),
+            auto: false,
+            aes: None,
+            peer_plain: Mutex::new(HashMap::new()),
+        })
     }
 }
 
@@ -1403,7 +1497,7 @@ pub fn listen(
                             continue;
                         }
                     };
-                    let Some(plain) = obfs.decode(&buf[..n]) else {
+                    let Some(plain) = obfs.decode_from(peer, &buf[..n]) else {
                         continue;
                     };
                     let (segments, _) = parse_segments(&plain);
@@ -1429,8 +1523,16 @@ pub fn listen(
                             let on_terminate: TerminateFn = Box::new(move || {
                                 sessions_cb.lock().unwrap().remove(&key);
                             });
+                            // Per-peer framing: in auto mode this session gets a
+                            // fixed Plain/LegacySimple mode chosen from this
+                            // peer's own state, never from a shared flag.
+                            let session_obfs = if obfs.auto {
+                                obfs.for_listener_peer(&peer)
+                            } else {
+                                obfs.clone()
+                            };
                             let (stream, shared) =
-                                start_connection(params, conv, obfs.clone(), output, Some(on_terminate));
+                                start_connection(params, conv, session_obfs, output, Some(on_terminate));
                             sessions.lock().unwrap().insert(key, shared.clone());
                             on_conn(stream);
                             shared
@@ -1624,5 +1726,65 @@ mod tests {
         assert!(inner.send_queue.is_empty());
         assert_eq!(inner.first_unacked, 2);
         assert_eq!(inner.remote_next_number, 64);
+    }
+
+    #[test]
+    fn listener_obfs_mode_is_per_peer() {
+        // Default settings: no seed, no header -> auto mode on the listener.
+        let obfs = KcpObfs::from_settings(&KcpSettings::default()).unwrap();
+        assert!(obfs.auto);
+        let peer_a: SocketAddr = "127.0.0.1:1111".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+
+        // Peer A sends a plain (Xray v26) CMD_PING segment.
+        let ping = Segment::Cmd {
+            conv: 7,
+            cmd: CMD_PING,
+            opt: 0,
+            sending_next: 0,
+            receiving_next: 0,
+            peer_rto: 100,
+        }
+        .encode();
+        let decoded_a = obfs
+            .decode_from(peer_a, &ping)
+            .expect("peer A plain datagram");
+        assert_eq!(decoded_a, ping);
+        assert!(obfs.peer_is_plain(&peer_a));
+
+        // Peer B still speaks the v1.8.20 SimpleAuthenticator framing and is
+        // unaffected by A's plain datagram.
+        let legacy_ping = simple_seal(&ping);
+        let decoded_b = obfs
+            .decode_from(peer_b, &legacy_ping)
+            .expect("peer B legacy datagram");
+        assert_eq!(decoded_b, ping);
+        assert!(!obfs.peer_is_plain(&peer_b));
+
+        // A's later plain datagrams keep decoding; the shared mode never flipped.
+        let data = Segment::Data {
+            conv: 7,
+            opt: 0,
+            ts: 1,
+            sn: 0,
+            una: 0,
+            payload: b"hello".to_vec(),
+        }
+        .encode();
+        assert_eq!(obfs.decode_from(peer_a, &data).unwrap(), data);
+        assert_eq!(*obfs.mode.lock().unwrap(), ObfsMode::LegacySimple);
+
+        // Garbage from an unknown peer is dropped and not remembered.
+        assert!(obfs.decode_from(peer_b, b"garbage").is_none());
+        assert!(!obfs.peer_is_plain(&peer_b));
+
+        // Per-session handles use the framing of their own peer, so replies to
+        // the plain peer are plain and replies to the legacy peer are sealed.
+        let plain_session = obfs.for_listener_peer(&peer_a);
+        assert_eq!(*plain_session.mode.lock().unwrap(), ObfsMode::Plain);
+        assert_eq!(plain_session.encode(&data), data);
+        let legacy_session = obfs.for_listener_peer(&peer_b);
+        assert_eq!(*legacy_session.mode.lock().unwrap(), ObfsMode::LegacySimple);
+        assert_eq!(legacy_session.encode(&data), simple_seal(&data));
     }
 }

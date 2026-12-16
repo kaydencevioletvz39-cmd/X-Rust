@@ -8,11 +8,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug)]
 struct NoCertificateVerification;
@@ -313,6 +314,78 @@ pub fn build_server_config(tls: &TlsSettings, default_alpn: &[&str]) -> Result<S
     Ok(config)
 }
 
+/// Cache key for [`build_server_config_cached`]: certificate/key paths, the
+/// effective ALPN list and the file metadata (mtime + size) so rotated
+/// certificate files rebuild the config automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ServerConfigKey {
+    cert_path: String,
+    key_path: String,
+    alpn: Vec<String>,
+    cert_mtime: Option<SystemTime>,
+    cert_len: u64,
+    key_mtime: Option<SystemTime>,
+    key_len: u64,
+}
+
+/// Upper bound of cached server configs (each entry is one rustls config).
+const SERVER_CONFIG_CACHE_MAX: usize = 64;
+
+fn server_config_cache() -> &'static Mutex<HashMap<ServerConfigKey, Arc<ServerConfig>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ServerConfigKey, Arc<ServerConfig>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &str) -> Result<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat TLS file {path}"))?;
+    Ok((meta.modified().ok(), meta.len()))
+}
+
+/// Like [`build_server_config`], but caches the built `ServerConfig` so inbound
+/// connections do not re-read and re-parse the PEM files on every accept. The
+/// cache key includes the certificate/key file mtime and size, so rotating the
+/// files on disk rebuilds the config; the cache is bounded.
+pub fn build_server_config_cached(
+    tls: &TlsSettings,
+    default_alpn: &[&str],
+) -> Result<Arc<ServerConfig>> {
+    validate_server(tls)?;
+    let cert = tls
+        .certificates
+        .iter()
+        .find(|c| !c.certificate_file.is_empty() && !c.key_file.is_empty())
+        .context("tlsSettings.certificates must contain certificateFile and keyFile")?;
+    let (cert_mtime, cert_len) = file_stamp(&cert.certificate_file)?;
+    let (key_mtime, key_len) = file_stamp(&cert.key_file)?;
+    let alpn: Vec<String> = if !tls.alpn.is_empty() {
+        tls.alpn.clone()
+    } else {
+        default_alpn.iter().map(|s| (*s).to_owned()).collect()
+    };
+    let key = ServerConfigKey {
+        cert_path: cert.certificate_file.clone(),
+        key_path: cert.key_file.clone(),
+        alpn,
+        cert_mtime,
+        cert_len,
+        key_mtime,
+        key_len,
+    };
+    {
+        let cache = server_config_cache().lock().unwrap();
+        if let Some(config) = cache.get(&key) {
+            return Ok(config.clone());
+        }
+    }
+    let config = Arc::new(build_server_config(tls, default_alpn)?);
+    let mut cache = server_config_cache().lock().unwrap();
+    if cache.len() >= SERVER_CONFIG_CACHE_MAX && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, config.clone());
+    Ok(config)
+}
+
 pub async fn accept(stream: BoxStream, config: Arc<ServerConfig>) -> Result<BoxStream> {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let tls_stream = acceptor.accept(stream).await.context("TLS accept failed")?;
@@ -322,7 +395,6 @@ pub async fn accept(stream: BoxStream, config: Arc<ServerConfig>) -> Result<BoxS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn client_tls() -> TlsSettings {
         TlsSettings::default()
@@ -372,5 +444,63 @@ mod tests {
         assert!(validate_server(&tls).is_err());
         tls.allow_insecure = false;
         assert!(validate_server(&tls).is_ok());
+    }
+
+    #[test]
+    fn cached_server_config_is_reused_and_rebuilt_after_file_change() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src_cert = manifest.join("tests/fixtures/localhost.crt");
+        let src_key = manifest.join("tests/fixtures/localhost.key");
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-tls-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::copy(&src_cert, &cert_path).unwrap();
+        std::fs::copy(&src_key, &key_path).unwrap();
+        let tls = TlsSettings {
+            certificates: vec![crate::config::Certificate {
+                certificate_file: cert_path.to_string_lossy().into_owned(),
+                key_file: key_path.to_string_lossy().into_owned(),
+                extra: HashMap::new(),
+            }],
+            ..Default::default()
+        };
+
+        let first = build_server_config_cached(&tls, &["http/1.1"]).unwrap();
+        let second = build_server_config_cached(&tls, &["http/1.1"]).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same config must hit the cache"
+        );
+
+        // A different ALPN list is a different entry.
+        let other = build_server_config_cached(&tls, &["h2"]).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+
+        // Touch the certificate file (new mtime, same content): rebuild.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cert_path)
+            .unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        drop(file);
+        let third = build_server_config_cached(&tls, &["http/1.1"]).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "mtime change must rebuild the config"
+        );
+        // And the new entry is cached again.
+        let fourth = build_server_config_cached(&tls, &["http/1.1"]).unwrap();
+        assert!(Arc::ptr_eq(&third, &fourth));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -359,14 +359,35 @@ impl MuxClient {
                             .get(&meta.session_id)
                             .cloned();
                         match sender {
-                            Some(sender) => {
-                                if sender.send(data).await.is_err() {
+                            Some(sender) => match sender.try_send(data) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    // The application stopped reading this
+                                    // sub-stream; drop it instead of stalling
+                                    // every other session on the mux connection.
+                                    tracing::debug!(
+                                        "mux session {} is not being read; closing it",
+                                        meta.session_id
+                                    );
+                                    reader_shared
+                                        .sessions
+                                        .lock()
+                                        .unwrap()
+                                        .remove(&meta.session_id);
+                                    let _ = end_tx.try_send(end_frame(meta.session_id, 0));
+                                }
+                                Err(TrySendError::Closed(_)) => {
                                     tracing::debug!(
                                         "mux session {} receiver gone",
                                         meta.session_id
                                     );
+                                    reader_shared
+                                        .sessions
+                                        .lock()
+                                        .unwrap()
+                                        .remove(&meta.session_id);
                                 }
-                            }
+                            },
                             None => {
                                 // Xray clients answer data for an unknown session with an End frame.
                                 if meta.status == STATUS_KEEP {
@@ -864,11 +885,27 @@ pub async fn serve(
                         .get(&meta.session_id)
                         .and_then(|entry| entry.data_tx.clone());
                     match sender {
-                        Some(sender) => {
-                            if sender.send(data).await.is_err() {
-                                tracing::debug!("mux session {} is closed", meta.session_id);
+                        Some(sender) => match sender.try_send(data) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                // Never apply backpressure for one slow
+                                // sub-stream to the whole mux connection.
+                                tracing::debug!(
+                                    "mux session {} is not draining; closing it",
+                                    meta.session_id
+                                );
+                                if let Some(mut entry) =
+                                    sessions.lock().unwrap().remove(&meta.session_id)
+                                {
+                                    entry.abort();
+                                }
+                                let _ = frame_tx.try_send(end_frame(meta.session_id, 0));
                             }
-                        }
+                            Err(TrySendError::Closed(_)) => {
+                                tracing::debug!("mux session {} is closed", meta.session_id);
+                                sessions.lock().unwrap().remove(&meta.session_id);
+                            }
+                        },
                         None => {
                             // Unknown session: tell the peer to stop, like Xray does.
                             let _ = frame_tx
