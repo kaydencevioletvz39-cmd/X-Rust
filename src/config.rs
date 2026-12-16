@@ -78,6 +78,10 @@ pub struct SniffingConfig {
     /// When true the sniffed domain affects routing only, not the dial target.
     #[serde(default)]
     pub route_only: bool,
+    /// Unknown sniffing fields are captured so validation can reject them
+    /// explicitly instead of silently ignoring configuration.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn default_listen() -> String {

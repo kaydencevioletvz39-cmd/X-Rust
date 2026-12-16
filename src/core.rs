@@ -678,6 +678,30 @@ fn decryption_is_none(settings: &Value) -> bool {
         .unwrap_or(true)
 }
 
+/// Validates the inbound `sniffing` section: unknown fields and unknown
+/// `destOverride` protocol names are configuration errors (like Xray), while
+/// `quic` / `fakedns` are accepted as no-ops because this build only sniffs
+/// TCP HTTP/TLS.
+fn validate_sniffing(cfg: Option<&crate::config::SniffingConfig>) -> Result<()> {
+    let Some(s) = cfg else {
+        return Ok(());
+    };
+    if !s.extra.is_empty() {
+        let keys: Vec<&str> = s.extra.keys().map(String::as_str).collect();
+        bail!(
+            "sniffing uses unsupported field(s): {} (supported: enabled, destOverride, domainsExcluded, ipsExcluded, metadataOnly, routeOnly)",
+            keys.join(", ")
+        );
+    }
+    for raw in &s.dest_override {
+        match raw.to_ascii_lowercase().as_str() {
+            "http" | "tls" | "https" | "ssl" | "quic" | "fakedns" | "fakedns+others" => {}
+            _ => bail!("sniffing.destOverride has unknown protocol \"{raw}\""),
+        }
+    }
+    Ok(())
+}
+
 fn parse_fallback_dest(dest: &Value) -> Result<Target> {
     match dest {
         Value::Number(n) => {
@@ -1074,6 +1098,7 @@ fn fallback_proxy_header(
 
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
+    validate_sniffing(cfg.sniffing.as_ref())?;
     if let Some(s) = &cfg.stream_settings {
         match s.security() {
             "tls" => {

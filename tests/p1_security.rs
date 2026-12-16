@@ -419,3 +419,50 @@ fn fallback_entries_are_validated() {
     };
     assert!(format!("{err:#}").contains("xver"), "{err:#}");
 }
+
+/// Inbound `sniffing` configuration is validated: XrayR-rs/Xray default
+/// destOverride lists (including quic/fakedns no-ops) load; unknown fields
+/// and unknown protocol names are rejected explicitly.
+#[test]
+fn sniffing_config_is_validated() {
+    let base = |sniffing: Value| -> Config {
+        serde_json::from_value(json!({
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+                "settings": {"clients": [{"id": "00112233-4455-6677-8899-aabbccddeeff"}], "decryption": "none"},
+                "sniffing": sniffing
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        }))
+        .unwrap()
+    };
+
+    Instance::from_config(base(json!({
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic", "fakedns"],
+        "domainsExcluded": ["domain:example.com"],
+        "ipsExcluded": ["10.0.0.0/8"],
+        "routeOnly": false,
+        "metadataOnly": false
+    })))
+    .context("XrayR-rs style sniffing config must load")
+    .unwrap();
+
+    let err = match Instance::from_config(base(json!({
+        "enabled": true, "destOverride": ["bogus"]
+    }))) {
+        Ok(_) => panic!("unknown destOverride must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}");
+    assert!(text.contains("bogus"), "{text}");
+
+    let err = match Instance::from_config(base(json!({
+        "enabled": true, "someFutureKnob": true
+    }))) {
+        Ok(_) => panic!("unknown sniffing field must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}");
+    assert!(text.contains("someFutureKnob"), "{text}");
+}
