@@ -353,7 +353,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可，`tests/xray_
 - `cargo test --test p1_security`：3 个用例通过（REALITY 回落把普通 TLS 客户端原样镜像到 `dest`、错误 shortId 不被接受、ECH/未知 TLS 字段/非法 flow 组合在配置阶段报错）。
 - `cargo test --test control_plane`：6 个测试通过（真实连接上的 access 日志行与计数器、被拒绝连接写 `rejected` 行、`policy.levels."0".connIdle` 关闭空闲连接、API 入站上的 `QueryStats` 与 `RestartLogger`、无 `UserStore` 的入站返回 `UNIMPLEMENTED`、`api` 配置校验）。
 - `tests/xray_interop.py`：需要在有 Xray-core 二进制的环境运行（本仓库 CI 会下载 v1.8.20 与 v26.11.9 后跑完整矩阵）。基础场景（36 个场景 × 2 个方向，两个内核各跑一遍）由新的 `--version both --json` 驱动；P1–P3 追加块沿用 `run_pair` 兼容层，使用所选内核中的第一个（`XRAY_BIN`）运行：
-  - **P1 追加（5 个场景 × 2 方向）**：VLESS+Vision+TLS、VLESS+Vision+REALITY、Trojan+REALITY、TLS fingerprint=chrome、TLS fingerprint=firefox。REALITY 用例的 `dest` 为 `www.apple.com:443`（需要外网），Xray 侧 `serverNames`/`serverName` 为 `www.apple.com`；脚本先探测该地址的 TCP 连通性，不可达时打印 `SKIP` 并跳过这两个 REALITY 用例（不会静默通过）。
+  - **P1 追加（5 个场景 × 2 方向）**：VLESS+Vision+TLS、VLESS+Vision+REALITY、Trojan+REALITY、TLS fingerprint=chrome、TLS fingerprint=firefox。REALITY 用例的 `dest` 为 `www.apple.com:443`（Xray REALITY 服务端要从该站点获取真实证书链，需要外网），Xray 侧 `serverNames`/`serverName` 为 `www.apple.com`。这两个 REALITY 用例默认跳过（打印 `SKIP`），设置 `XRUST_INTEROP_REALITY=1` 且本机可完成到 `www.apple.com:443` 的连接时才运行；CI 不设置该变量。
   - **P2 追加（`# --- P2 ---` 块）**：h2/http、XHTTP/SplitHTTP（packet-up、stream-up、stream-one，含 TLS）、gRPC multiMode、mKCP（含 header/seed 变体）、QUIC（含 security/header 变体，仅 v1.8.20）、DomainSocket（本地）、finalmask 的 TCP fragment/header-custom，按 Xray 版本自动跳过该版本已移除的传输。
   - **P3 追加（`# --- P3 ---` 块）**：
     - Mux.Cool/XUDP：VLESS / VMess / Trojan 的 TCP 与 UDP（Xray 客户端开启 `mux.enabled`，x-rust 客户端同样开启），双向通过；

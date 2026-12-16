@@ -865,17 +865,23 @@ def run_p1_cases():
     if filters:
         p1_cases = [c for c in p1_cases if any(f in c[0] for f in filters)]
     # The REALITY cases point the Xray server's `dest` at www.apple.com:443
-    # (the server fetches the real certificate chain from there). On hosts
-    # without outbound HTTPS (e.g. sandboxed CI runners) the handshake cannot
-    # succeed, so skip those two cases instead of failing the whole run.
+    # (the server fetches the real certificate chain from there). They need
+    # outbound TLS to that site and fail in environments where the Xray
+    # REALITY server cannot complete its destination handshake (e.g. hosted CI
+    # runners), so they are opt-in: set XRUST_INTEROP_REALITY=1 to run them.
     reality_cases = {"p1-vless-vision-reality", "p1-trojan-reality"}
     selected_reality = [c for c in p1_cases if c[0] in reality_cases]
-    if selected_reality and not _p1_dest_reachable("www.apple.com", 443):
+    reality_opt_in = os.environ.get("XRUST_INTEROP_REALITY", "") not in ("", "0", "false", "False")
+    if selected_reality and (not reality_opt_in or not _p1_dest_reachable("www.apple.com", 443)):
         skipped = [c[0] for c in selected_reality]
         p1_cases = [c for c in p1_cases if c[0] not in reality_cases]
+        reason = (
+            "requires XRUST_INTEROP_REALITY=1"
+            if not reality_opt_in
+            else "www.apple.com:443 unreachable from this host"
+        )
         print(
-            "SKIP P1 REALITY case(s) requiring www.apple.com:443 (unreachable from this host): "
-            + ", ".join(skipped)
+            f"SKIP P1 REALITY case(s) ({reason}): " + ", ".join(skipped)
         )
     failures = []
     for name, protocol, s, c, srv_stream, cli_stream in p1_cases:
