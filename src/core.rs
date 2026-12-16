@@ -2,7 +2,7 @@ use crate::address::{encode_target_socks, parse_target_socks, Address, Target};
 use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
 };
-use crate::protocol::http::HttpInbound;
+use crate::protocol::http::{self, HttpInbound};
 use crate::protocol::mux;
 use crate::protocol::shadowsocks::{self, SsInbound, SsMethod, SsUdpClient, SsUdpReply};
 use crate::protocol::socks::{self, Socks5Inbound};
@@ -193,6 +193,13 @@ pub(crate) enum UdpTunnel {
         reader: ReadHalf<BoxStream>,
         writer: WriteHalf<BoxStream>,
     },
+    /// SOCKS5 UDP ASSOCIATE outbound: datagrams carry the destination header
+    /// and go over a relay UDP socket while the TCP control link stays open.
+    Socks5Udp {
+        socket: UdpSocket,
+        _control: BoxStream,
+        target: Target,
+    },
 }
 
 pub(crate) enum UdpResponseSink {
@@ -336,6 +343,39 @@ pub(crate) async fn run_udp_flow(
             tokio::select! {
                 result = send => result?,
                 result = receive => result?,
+            }
+        }
+        UdpTunnel::Socks5Udp {
+            socket,
+            _control,
+            target: udp_target,
+        } => {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                tokio::select! {
+                    request = requests.recv() => match request {
+                        Some(data) => {
+                            let mut packet = vec![0, 0, 0];
+                            packet.extend_from_slice(&encode_target_socks(udp_target)?);
+                            packet.extend_from_slice(&data);
+                            socket.send(&packet).await?;
+                        }
+                        None => break,
+                    },
+                    result = socket.recv(&mut buf) => {
+                        let n = result?;
+                        if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                            continue;
+                        }
+                        let Ok((source, used)) = parse_target_socks(&buf[3..n]) else {
+                            continue;
+                        };
+                        let payload = buf[3 + used..n].to_vec();
+                        if !responses.send(&source, &payload).await? {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1027,8 +1067,35 @@ impl Instance {
                 let (reader, writer) = tokio::io::split(stream);
                 Ok(UdpTunnel::Datagram { reader, writer })
             }
+            OutboundKind::Socks5 {
+                server,
+                credentials,
+            } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                let (control, relay) =
+                    socks::connect_udp(stream, target, credentials.clone()).await?;
+                let addr = relay
+                    .resolve()
+                    .await
+                    .context("resolve SOCKS5 UDP relay address")?;
+                let bind = if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                let socket = UdpSocket::bind(bind).await?;
+                socket
+                    .connect(addr)
+                    .await
+                    .with_context(|| format!("connect SOCKS5 UDP relay {addr}"))?;
+                Ok(UdpTunnel::Socks5Udp {
+                    socket,
+                    _control: control,
+                    target: target.clone(),
+                })
+            }
             _ => bail!(
-                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, vmess, shadowsocks, trojan)"
+                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, vmess, shadowsocks, trojan, socks5)"
             ),
         }
     }
@@ -1202,6 +1269,34 @@ impl Instance {
             UdpTunnel::Datagram { .. } => {
                 unreachable!("VLESS UDP sessions never use a datagram tunnel")
             }
+            UdpTunnel::Socks5Udp {
+                socket,
+                _control,
+                target: udp_target,
+            } => {
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    tokio::select! {
+                        request = vless::read_udp_packet(&mut inbound_read) => {
+                            let Ok(packet) = request else { break };
+                            let mut pkt = vec![0, 0, 0];
+                            pkt.extend_from_slice(&encode_target_socks(udp_target)?);
+                            pkt.extend_from_slice(&packet);
+                            socket.send(&pkt).await?;
+                        }
+                        response = socket.recv(&mut buf) => {
+                            let n = response?;
+                            if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                                continue;
+                            }
+                            let Ok((_source, used)) = parse_target_socks(&buf[3..n]) else {
+                                continue;
+                            };
+                            vless::write_udp_packet(&mut inbound_write, &buf[3 + used..n]).await?;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1262,6 +1357,78 @@ impl Instance {
         }
         drop(request_tx);
         flow.abort();
+        Ok(())
+    }
+
+    /// Serves plain (non-CONNECT) HTTP proxy requests on a persistent client
+    /// connection. Request and response bodies are delimited by their HTTP
+    /// framing, so the upstream connection can be reused for subsequent
+    /// requests to the same target.
+    async fn serve_http_plain(
+        self: Arc<Self>,
+        handler: Arc<HttpInbound>,
+        mut client: BoxStream,
+        first_target: Target,
+        out_tag: String,
+        first_head: Vec<u8>,
+    ) -> Result<()> {
+        let mut upstream: Option<BoxStream> = None;
+        let mut upstream_target: Option<Target> = None;
+        let mut pending = Some((first_target, first_head));
+        while let Some((target, head)) = pending.take() {
+            if upstream_target.as_ref() != Some(&target) {
+                upstream = None;
+                upstream_target = Some(target.clone());
+            }
+            if upstream.is_none() {
+                match self.dial(&out_tag, &target).await {
+                    Ok(stream) => upstream = Some(stream),
+                    Err(e) => {
+                        tracing::debug!(target = %target, outbound = %out_tag, error = %format!("{e:#}"), "HTTP upstream dial failed");
+                        let _ = client
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        break;
+                    }
+                }
+            }
+            let up = upstream.as_mut().unwrap();
+            if up.write_all(&head).await.is_err() {
+                break;
+            }
+            let request_framing = http::request_framing(&head);
+            if !http::copy_body(&mut client, up, request_framing)
+                .await
+                .unwrap_or(false)
+            {
+                break;
+            }
+            if up.flush().await.is_err() {
+                break;
+            }
+            let resp_head = match http::read_head(up, 64 * 1024).await {
+                Ok(h) => h,
+                Err(_) => break,
+            };
+            if client.write_all(&resp_head).await.is_err() {
+                break;
+            }
+            let response_framing = http::response_framing(&resp_head);
+            let complete = http::copy_body(up, &mut client, response_framing)
+                .await
+                .unwrap_or(false);
+            let _ = client.flush().await;
+            if !complete
+                || !http::response_allows_keep_alive(&resp_head)
+                || !http::request_wants_keep_alive(&head)
+            {
+                break;
+            }
+            match handler.next_request(&mut client).await {
+                Ok(Some(next)) => pending = Some(next),
+                _ => break,
+            }
+        }
         Ok(())
     }
 
@@ -1490,6 +1657,14 @@ impl Instance {
                     },
                     out_tag,
                 )
+                .await;
+        }
+        if matches!(&session, InboundSession::Http { reply: false }) {
+            let InboundKind::Http(handler) = &inbound.kind else {
+                bail!("plain HTTP session on a non-HTTP inbound");
+            };
+            return self
+                .serve_http_plain(handler.clone(), stream, target, out_tag, early_data)
                 .await;
         }
         let outbound = match self.dial(&out_tag, &target).await {

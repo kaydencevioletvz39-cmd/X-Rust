@@ -1132,3 +1132,103 @@ fn vless_encryption_config_is_validated() -> Result<()> {
     );
     Ok(())
 }
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    loop {
+        let b = stream.read_u8().await?;
+        head.push(b);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(head);
+        }
+        anyhow::ensure!(head.len() < 64 * 1024, "HTTP head too large");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_inbound_reuses_upstream_connection() -> Result<()> {
+    init_logging();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = listener.local_addr()?;
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let body = b"keep-alive-body";
+                loop {
+                    let mut head = Vec::new();
+                    loop {
+                        let Ok(b) = socket.read_u8().await else {
+                            return;
+                        };
+                        head.push(b);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if socket.write_all(resp.as_bytes()).await.is_err()
+                        || socket.write_all(body).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "http", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.start().await?;
+    let proxy = running.addrs[0];
+
+    let mut client = TcpStream::connect(proxy).await?;
+    for i in 0..2 {
+        let req = format!(
+            "GET http://127.0.0.1:{}/path-{i} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            upstream_addr.port(),
+            upstream_addr.port()
+        );
+        client.write_all(req.as_bytes()).await?;
+        let head = read_http_head(&mut client).await?;
+        let text = String::from_utf8_lossy(&head);
+        anyhow::ensure!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected upstream response: {text}"
+        );
+        let mut body = [0u8; 15];
+        client.read_exact(&mut body).await?;
+        anyhow::ensure!(&body == b"keep-alive-body", "unexpected body");
+    }
+    anyhow::ensure!(
+        connections.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "upstream connection was not reused ({} connections)",
+        connections.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    drop(client);
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks5_outbound_udp_associate() -> Result<()> {
+    let server = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}
+    });
+    run_udp_case("socks5-outbound-udp", server, |p| {
+        json!({
+            "tag": "proxy", "protocol": "socks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p, "users": []}]}
+        })
+    })
+    .await
+}

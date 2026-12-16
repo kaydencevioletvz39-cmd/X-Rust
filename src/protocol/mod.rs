@@ -2,6 +2,7 @@ use crate::address::Target;
 use crate::stream::BoxStream;
 
 pub mod http;
+pub mod legacy_vmess;
 pub mod mux;
 pub mod shadowsocks;
 pub mod socks;

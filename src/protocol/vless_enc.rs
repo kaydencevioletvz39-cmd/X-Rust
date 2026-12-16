@@ -1,4 +1,4 @@
-//! VLESS Encryption (Xray-core v26 `mlkem768x25519plus`).
+﻿//! VLESS Encryption (Xray-core v26 `mlkem768x25519plus`).
 //!
 //! The handshake runs on the raw transport stream *before* the VLESS request
 //! header. It mirrors `proxy/vless/encryption` from Xray-core:
@@ -1231,7 +1231,7 @@ pub async fn client_handshake(
     if padding_lens.is_empty() {
         padding_lens.push(padding_len);
     }
-    padding_lens[0] = iv_and_relays_len + PFS_KEY_EXCHANGE_LEN + padding_lens[0];
+    padding_lens[0] += iv_and_relays_len + PFS_KEY_EXCHANGE_LEN;
     send_fragmented(&mut stream, &hello, &padding_lens, &padding_gaps).await?;
 
     let mut server_pfs = vec![0u8; SERVER_PFS_LEN];
@@ -1503,7 +1503,7 @@ pub async fn server_handshake(
     if padding_lens.is_empty() {
         padding_lens.push(padding_len);
     }
-    padding_lens[0] = SERVER_PFS_LEN + TICKET_LEN + padding_lens[0];
+    padding_lens[0] += SERVER_PFS_LEN + TICKET_LEN;
     send_fragmented(&mut stream, &server_hello, &padding_lens, &padding_gaps).await?;
 
     // Client padding.
