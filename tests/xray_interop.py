@@ -817,6 +817,16 @@ def p1_case(name, protocol, server_settings, client_settings, srv_stream, cli_st
     print("OK")
 
 
+def _p1_dest_reachable(host, port, timeout=4.0):
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def run_p1_cases():
     tls_srv = {"network": "tcp", "security": "tls", "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
     tls_cli = {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True}}
@@ -854,6 +864,19 @@ def run_p1_cases():
     filters = _legacy_filters()
     if filters:
         p1_cases = [c for c in p1_cases if any(f in c[0] for f in filters)]
+    # The REALITY cases point the Xray server's `dest` at www.apple.com:443
+    # (the server fetches the real certificate chain from there). On hosts
+    # without outbound HTTPS (e.g. sandboxed CI runners) the handshake cannot
+    # succeed, so skip those two cases instead of failing the whole run.
+    reality_cases = {"p1-vless-vision-reality", "p1-trojan-reality"}
+    selected_reality = [c for c in p1_cases if c[0] in reality_cases]
+    if selected_reality and not _p1_dest_reachable("www.apple.com", 443):
+        skipped = [c[0] for c in selected_reality]
+        p1_cases = [c for c in p1_cases if c[0] not in reality_cases]
+        print(
+            "SKIP P1 REALITY case(s) requiring www.apple.com:443 (unreachable from this host): "
+            + ", ".join(skipped)
+        )
     failures = []
     for name, protocol, s, c, srv_stream, cli_stream in p1_cases:
         try:
