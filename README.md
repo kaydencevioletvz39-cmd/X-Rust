@@ -300,7 +300,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可，`tests/xray_
 - UDP 用例经 SOCKS5 `UDP ASSOCIATE` 发送数据报并由 UDP 回显服务器逐字节校验（互通脚本每例发送两条数据报）。Xray 的 Shadowsocks 入站默认只开 TCP，脚本在服务端 `settings.network` 中写入 `"tcp,udp"`。脚本给 Xray 进程设置 `XRAY_CONE_DISABLED=true`，让 VLESS/Trojan 用例发送直连 UDP；Xray 默认的 Mux.Cool/XUDP 模式不在覆盖范围内。Xray 客户端同时开启 SOCKS `udp: true`。
 - Xray v26.11.9 的配置解析器只接受 AEAD-2017 与 Shadowsocks 2022；legacy stream cipher 与 `none` 由本地集成测试验证，不能与 v26.11.9 做配置级互通。
 
-`tests/xray_interop.py` 不会在 `cargo test` 中自动运行，它需要外部 Xray 二进制（`XRAY_BIN`、`XRAY_BIN_1_8_20`、`XRAY_BIN_26_11_9`，或 `--xray-bin` / `--xray-bin-1.8.20` / `--xray-bin-26.11.9`）。`--version auto` 默认行为：给了哪个版本的环境变量就跑哪个版本，只有一个通用 `XRAY_BIN` 时按 v26.11.9 的配置语义跑（TLS 用 `pinnedPeerCertSha256`、freedom 加 `finalRules`）；`--version 1.8.20` 则用 `allowInsecure`。脚本每个场景两个方向各起一对进程，把结果写进 JSON（`results[].ok` / `error` / `duration_ms`、按内核汇总的 `summary`），最后一行是 `XRAY_INTEROP_RESULT <json>`，退出码 0 表示全部通过。P1–P3 追加的场景通过文件末尾的扩展点 `register(...)`（或 `CASES.append(...)`）注册，会同时对两个内核、两个方向运行。
+`tests/xray_interop.py` 不会在 `cargo test` 中自动运行，它需要外部 Xray 二进制（`XRAY_BIN`、`XRAY_BIN_1_8_20`、`XRAY_BIN_26_11_9`，或 `--xray-bin` / `--xray-bin-1.8.20` / `--xray-bin-26.11.9`）。`--version auto`（默认）：给了哪个版本的环境变量就跑哪个版本；只有一个通用 `XRAY_BIN` 时跑一次，版本与配置语义由 `xray version` 的输出决定——检测到 26.x 时 TLS 用 `pinnedPeerCertSha256`、freedom 加 `finalRules`，检测到 1.x 时用 `allowInsecure`。`--version 1.8.20` / `--version 26.11.9` 强制指定，`--version both` 两个固定版本都跑。脚本每个场景两个方向各起一对进程，把结果写进 JSON（`results[].ok` / `error` / `duration_ms`、按内核汇总的 `summary`），最后一行是 `XRAY_INTEROP_RESULT <json>`，退出码 0 表示全部通过。P1–P3 追加的场景通过文件末尾的扩展点 `register(...)`（或 `CASES.append(...)`）注册，会同时对所选内核、两个方向运行。
 
 ## 架构
 

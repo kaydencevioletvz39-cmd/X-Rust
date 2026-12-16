@@ -586,7 +586,9 @@ def resolve_kernels(args):
         if explicit:
             selected = list(explicit)
         elif generic:
-            selected = ["26.11.9"]
+            # A generic XRAY_BIN is not tied to a version: the detected
+            # `xray version` decides the configuration semantics.
+            selected = ["auto"]
         else:
             return []
     elif wanted == "both":
