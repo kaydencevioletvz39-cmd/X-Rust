@@ -1,0 +1,220 @@
+# X-Rust
+
+用 Rust 编写的、与 Xray 线路格式互通的新代理内核。`x-rust` 读取 Xray 风格的 JSON 配置，同时实现了服务端入站与客户端出站，可组成完整的 SOCKS/HTTP → 代理协议 → 目标 链路。
+
+项目路线图见 [docs/ROADMAP.md](docs/ROADMAP.md)；协议兼容性和缺口以本 README 为准。
+
+> **状态：v0.1，能用但不是 Xray 的功能超集。** 核心代理协议、Shadowsocks 2022（TCP）、VLESS 直连 UDP 与常用传输已经和真实 Xray-core v26.11.9 双向互通；XTLS Vision、REALITY、XHTTP、mKCP、QUIC、Hysteria2、WireGuard、TUN、Mux/XUDP、其它代理协议的 UDP 等尚未实现，详见[未实现清单](#未实现清单)。把当前版本称为“支持 Xray 所有协议”是不准确的。
+
+## 已验证的能力
+
+测试环境：Windows，Rust 1.100.1；对照内核为 Xray-core **v26.11.9**（官方 Windows x64 发布包）。
+
+| 协议 | 入站（服务端） | 出站（客户端） | 已与 Xray 对照 |
+| --- | :---: | :---: | --- |
+| VLESS（明文 `encryption: none`、`flow` 为空） | ✅ | ✅ | TCP、TLS、WS、WS+TLS、gRPC，以及直连 UDP（TCP 与 WS+TLS），双向通过 |
+| VMess（AEAD，`auto` / `aes-128-gcm` / `chacha20-poly1305`） | ✅ | ✅ | TCP、WS、gRPC，双向通过 |
+| Trojan（密码认证） | ✅ | ✅ | TLS、WS+TLS，双向通过 |
+| Shadowsocks（AEAD-2017 四种；2022：`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`） | ✅ | ✅ | AEAD-2017 四种 + 2022 三种，TCP 双向通过 |
+| SOCKS5 / SOCKS4 / SOCKS4a | ✅ | ✅（SOCKS5） | CONNECT 双向通过；SOCKS5 `UDP ASSOCIATE` 出站支持 freedom / VLESS |
+| HTTP 代理（CONNECT + 明文 HTTP 转发，可选 Basic 认证） | ✅ | ✅（CONNECT） | 双向通过 |
+| freedom / blackhole 出站 | — | ✅ | 本机集成测试 |
+
+传输与安全：
+
+| 传输/安全 | 状态 | 说明 |
+| --- | :---: | --- |
+| RAW TCP / `network: "tcp"` 或 `"raw"` | ✅ | 与 Xray 的 RAW 对应 |
+| TLS | ✅ | rustls；支持 ALPN、SNI、`allowInsecure`、自定义证书、`pinnedPeerCertSha256` 的测试对照 |
+| WebSocket | ✅ | 路径校验、自定义 header、文本/二进制帧 |
+| HTTPUpgrade | ✅ | `Connection: Upgrade` + `Upgrade: websocket`，101 后裸字节流 |
+| gRPC | ✅ | HTTP/2 + gRPC 5 字节帧 + Xray `Hunk{bytes data=1}` protobuf；路径 `/{serviceName}/Tun` |
+| XHTTP / SplitHTTP | ❌ | |
+| mKCP / QUIC / Hysteria2 / DomainSocket | ❌ | |
+| XTLS Vision / REALITY / TLS 指纹伪装 | ❌ | 需要定制 TLS 握手与记录层，当前 rustls 标准栈不支持 |
+
+路由：`routing.rules` 中按顺序匹配的首条规则生效；支持 `domain`（`domain:` / `full:` / `keyword:` / 裸域名）、`ip`（CIDR 或单个 IP）、`port`（数字、`80,443,8000-9000`、数组）、`network`（仅 tcp/raw）、`inboundTag` 与 `outboundTag`。不支持 `geosite:`、`geoip:`、`regexp:`、DNS 解析后 IP 匹配（`IPIfNonMatch`）等。
+
+## 未实现清单
+
+以下内容是 Xray 完整功能的一部分，v0.1 不提供，因此不能声称“全协议”：
+
+- **VLESS**：`xtls-rprx-vision`、VLESS Encryption（ML-KEM-768/X25519）、`flow`、Mux/XUDP、reverse。直连 UDP（命令 2 + 2 字节长度分帧）已支持，但 Xray 默认会把 UDP 包进 Mux.Cool/XUDP，这部分未实现。
+- **VMess**：legacy（MD5 认证 / alterId）模式、UDP、Mux、`none` 加密。
+- **Trojan**：UDP、flow 扩展。
+- **Shadowsocks**：2022 的 UDP、多用户/PSK 列表、legacy stream cipher、`none`。2022 的 TCP 三种方法已支持。
+- **传输**：XHTTP（stream-one/stream-up/packet-up）、mKCP、QUIC、DomainSocket、Hysteria2、最终的 `finalmask`。
+- **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
+- **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE、freedom UDP、VLESS 直连 UDP；VMess、Trojan、Shadowsocks 的 UDP 出站/入站，以及 HTTP 代理的 UDP 尚未实现。
+- **本地代理**：mixed 自动识别入站、Dokodemo-door、HTTP 透明代理。
+- **出站/控制面**：DNS 出站与 DNS 服务、loopback、selector/fallback/URLTest/load-balance、observatory、统计/API、反向代理、Mux/XUDP。
+- **路由**：geosite/geoip 数据文件、regexp、IPIfNonMatch 解析匹配、嗅探（sniffing）、fake DNS。
+
+后续优先级建议：Trojan/VMess/Shadowsocks UDP、XHTTP、Mux.Cool/XUDP、REALITY（客户端/服务端）、TUN。REALITY 与 Vision 建议单独设计，不宜在现有流抽象上打补丁。
+
+## 快速开始
+
+构建需要 Rust 稳定版和一个可用的 C 编译器（`ring` 会编译少量 C/汇编；Windows 可用 MSVC Build Tools 或 MinGW-w64）。
+
+```powershell
+cargo build --release
+# 校验配置，不打开端口
+target\release\x-rust.exe check -c examples\client.json
+# 运行
+target\release\x-rust.exe run -c examples\client.json
+```
+
+```bash
+cargo build --release
+./target/release/x-rust check -c examples/client.json
+./target/release/x-rust run -c examples/server.json
+```
+
+客户端默认开启：
+
+- `127.0.0.1:1080` SOCKS5；
+- `127.0.0.1:8081` HTTP 代理；
+- 第一条出站为默认出站，`examples/client.json` 中为 VLESS over WebSocket+TLS；
+- 私网 IP 和 `domain:local` 走 `direct`。
+
+示例中的服务器地址、UUID、证书路径都是占位符，使用前替换。UUID 可用 `xray uuid` 或任意 UUID v4 工具生成。
+
+## 配置子集
+
+配置结构与 Xray 相同，未知字段会被忽略（因此从 Xray 配置中删掉不支持的出站/传输后通常可直接使用）。
+
+入站通用字段：`tag`、`listen`、`port`、`protocol`、`settings`、`streamSettings`。
+
+出站通用字段：`tag`、`protocol`、`settings`、`streamSettings`。**出站列表第一项是默认出站**，不支持 `proxySettings`、`sendThrough`、`mux`、`sockopt`、`dialerProxy`。
+
+各协议 `settings`：
+
+```jsonc
+// VLESS 入站
+{"clients": [{"id": "<uuid>"}], "decryption": "none"}
+// VLESS 出站
+{"vnext": [{"address": "proxy.example.com", "port": 443,
+            "users": [{"id": "<uuid>", "encryption": "none"}]}]}
+
+// VMess 入站 / 出站
+{"clients": [{"id": "<uuid>"}]}
+{"vnext": [{"address": "proxy.example.com", "port": 443,
+            "users": [{"id": "<uuid>", "security": "auto"}]}]}
+
+// Trojan
+{"clients": [{"password": "..."}]}
+{"servers": [{"address": "proxy.example.com", "port": 443, "password": "..."}]}
+
+// Shadowsocks
+{"method": "aes-256-gcm", "password": "..."}
+{"servers": [{"address": "proxy.example.com", "port": 8388,
+              "method": "aes-256-gcm", "password": "..."}]}
+// Shadowsocks 2022：password 是 16/32 字节 PSK 的标准 Base64
+{"method": "2022-blake3-aes-256-gcm", "password": "<44 字符 Base64 PSK>"}
+
+// SOCKS / HTTP 入站：settings.accounts = [{"user":"u","pass":"p"}]
+// SOCKS / HTTP 出站：settings.servers[0] = {"address":"...","port":1080,
+//                     "users":[{"user":"u","pass":"p"}]}
+
+// freedom 出站（当前只支持直连）
+{"protocol": "freedom", "settings": {}}
+// blackhole 出站
+{"protocol": "blackhole", "settings": {}}
+```
+
+`streamSettings` 支持：
+
+```jsonc
+{
+  "network": "tcp",              // tcp | raw | ws | httpupgrade | grpc
+  "security": "none",            // none | tls
+  "tlsSettings": {
+    "serverName": "example.com",
+    "allowInsecure": false,
+    "alpn": ["http/1.1"],
+    "certificates": [{"certificateFile": "cert.pem", "keyFile": "key.pem"}]
+  },
+  "wsSettings": {"path": "/x-rust", "host": "example.com", "headers": {"X-Test": "1"}},
+  "httpupgradeSettings": {"path": "/up", "host": "example.com", "headers": {}},
+  "grpcSettings": {"serviceName": "xrust.Grpc", "authority": "example.com"}
+}
+```
+
+对入站，`tlsSettings.certificates` 必填；对出站，省略 `tlsSettings.serverName` 时使用服务器地址作为 SNI。`grpcSettings.multiMode` 明确拒绝。`security` 为 `xtls` 或 `reality` 时在启动前报错，不会静默降级。
+
+## 测试与 Xray 对照
+
+```powershell
+# 单元测试（包含来自 Go oracle 的 VMess KDF/AuthID/记录层向量）
+cargo test --lib
+
+# 自包含端到端测试：本地 SOCKS -> 代理协议 -> 回显服务器
+cargo test --test integration
+
+# 与真实 Xray-core 双向互通（需要下载官方 xray 可执行文件）
+$env:XRAY_BIN = 'D:\tools\xray\xray.exe'
+$env:XRUST_BIN = 'target\debug\x-rust.exe'
+python tests\xray_interop.py
+```
+
+2026-12-16 的实测结果：
+
+- `cargo test --lib`：4 个测试通过（路由规则、VMess KDF/AuthID 对照 Go 固定向量、VMess 记录层解码对照 Go 固定向量）。
+- `cargo test --test integration`：3 个测试函数内的 20 个端到端用例通过（VLESS TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC，VMess AES/ChaCha 的 TCP/WS+TLS/gRPC，Trojan TLS/WS+TLS，Shadowsocks AEAD-2017 四种与 2022 三种，每例 120000 字节回显）。
+- `tests/xray_interop.py`：**21 个场景 × 2 个方向 = 42 次通过**（Xray 服务端 ← X-Rust 客户端，以及 X-Rust 服务端 → Xray 客户端）。覆盖：
+  - VLESS：TCP、WS、TLS、WS+TLS、gRPC；直连 UDP over TCP、直连 UDP over WS+TLS；
+  - VMess：TCP（AES）、WS（ChaCha20-Poly1305）、gRPC（ChaCha20-Poly1305）；
+  - Trojan：TLS、WS+TLS；
+  - SOCKS5、HTTP 代理；
+  - Shadowsocks：`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`xchacha20-ietf-poly1305`，以及 2022 的 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。
+- 传输测试每次传输 90000 字节随机化负载并逐字节比对。Xray 侧使用 `freedom` 的 `finalRules: allow` 以允许回环目标；TLS 使用自签 ECDSA 证书，Xray 客户端用 `pinnedPeerCertSha256` 固定该证书。
+- UDP 用例经 SOCKS5 `UDP ASSOCIATE` 发送两条数据报并由 UDP 回显服务器逐字节校验。脚本给 Xray 进程设置 `XRAY_CONE_DISABLED=true`，让它发送 VLESS 直连 UDP；Xray 默认的 Mux.Cool/XUDP 模式不在覆盖范围内。Xray 客户端同时开启 SOCKS `udp: true`。
+
+`tests/xray_interop.py` 不会在 `cargo test` 中自动运行，它需要外部 Xray 二进制。
+
+## 架构
+
+```text
+src/
+├── main.rs            CLI：run / check
+├── config.rs          Xray 风格 JSON 配置（serde）
+├── address.rs         Address/Target 与 VLESS、SOCKS 两套地址编码
+├── stream.rs          BoxStream = AsyncRead + AsyncWrite + Send + Unpin
+├── router.rs          域名/IP/端口/入站标签路由
+├── core.rs            实例构建、监听、入站握手、出站调度、双向转发
+├── protocol/
+│   ├── vless.rs       VLESS 请求/响应（响应头在首次读取时剥离）
+│   ├── vmess.rs       VMess AEAD：KDF、AuthID、ChaCha key 派生、记录层、响应头延迟剥离
+│   ├── trojan.rs      Trojan SHA-224 密码与请求头
+│   ├── shadowsocks.rs Shadowsocks AEAD-2017 + 2022（三套加密、新握手头、BLAKE3 子密钥）
+│   ├── socks.rs       SOCKS5 / SOCKS4 / SOCKS4a 入站与 SOCKS5 出站
+│   └── http.rs        HTTP CONNECT / 明文转发入站与 HTTP CONNECT 出站
+└── transport/
+    ├── mod.rs         TCP 连接 + TLS + 传输层组合
+    ├── tls.rs         rustls 客户端/服务端
+    ├── ws.rs          WebSocket（tokio-tungstenite）字节流适配
+    ├── httpupgrade.rs HTTPUpgrade 握手
+    └── grpc.rs        HTTP/2 + Hunk protobuf + gRPC 帧
+```
+
+设计要点：
+
+1. **协议与传输分离**：代理协议只读写裸字节流，传输层负责 TCP/TLS/WS/HTTPUpgrade/gRPC 的包装，`core` 只处理“解析目标 → 选路 → 拨号 → 回包 → 双向转发”。
+2. **按 Xray 的真实时序处理响应**：Xray 的 VLESS 和 VMess 响应头都会与第一份目标数据一起延迟发送。客户端不能先阻塞等待响应头，否则双方死锁；本实现把响应头校验/剥离放在读取路径上（`VlessResponseStream`、`ResponseHeaderStream`）。
+3. **VMess AEAD 不做整段缓冲**：记录层在 `AsyncRead`/`AsyncWrite` 上流式处理，支持逐块补齐、认证长度、SHAKE128 长度掩码、全局填充和零长度结束记录。
+4. **TLS/WS 等包装流的半关闭语义**：WebSocket 的 Close 是双向拆除，所以 `WsByteStream::poll_shutdown` 只 flush、不发 Close，避免单方向 EOF 提前终止反向数据。HTTPUpgrade 和原始 TCP 则保留真实的半关闭。
+5. **gRPC 不等待响应头**：客户端先启动上传泵，再异步等待 HTTP/2 响应头；下载泵显式调用 `RecvStream::flow_control().release_capacity`，否则 64 KiB 窗口用尽后会死锁。发送侧只在 h2 已授予的容量内读取下一块，避免积压。
+
+## 已知限制与注意
+
+- UDP 目前只打通了 SOCKS5 `UDP ASSOCIATE`、freedom 和 VLESS 直连 UDP；VMess/Trojan/Shadowsocks 的 UDP、Mux.Cool/XUDP、SOCKS4/HTTP 的 UDP 未实现或会被拒绝。
+- Shadowsocks 入站每个监听端口只使用一份 `method/password`；2022 不支持冒号分隔的多 PSK、没有多用户尝试能力；2022 的盐值防重放缓存在进程内保留 60 秒。
+- HTTP 入站仅对普通 HTTP 请求重建请求行并转发，连接级 keep-alive 不复用上游；HTTPS 必须走 `CONNECT`。不支持 HTTP/2 入站。
+- 路由只对目标地址本身做匹配；不会为了 IP 规则提前解析域名。
+- 配置里 `log.loglevel` 仅控制 stderr 日志级别，不支持 `access`/`error` 输出到文件。
+- 未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速、防重放之外的抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
+- 本项目与 XTLS/Xray-core、xray-rust 项目没有隶属关系。测试向量和协议细节参考了 Xray-core 与 xray-rust（MPL-2.0）；详见 `tests/fixtures/README.md`。
+
+## License
+
+MPL-2.0。见 `LICENSE`。

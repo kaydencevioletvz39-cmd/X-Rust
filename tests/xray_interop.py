@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Cross-check x-rust against a real Xray-core binary over loopback.
+
+Usage:
+    set XRAY_BIN=D:\\tools\\xray\\xray.exe
+    set XRUST_BIN=target\\debug\\x-rust.exe
+    python tests\\xray_interop.py
+
+Every case starts a TCP echo target, then tests both directions:
+  * Xray server  <- x-rust client (SOCKS inbound)
+  * x-rust server -> Xray client (SOCKS inbound)
+"""
+import json
+import hashlib
+import os
+import socket
+import ssl
+import base64
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+XRAY = Path(os.environ.get("XRAY_BIN", r"D:\tools\xray\xray.exe"))
+XRUST = Path(os.environ.get("XRUST_BIN", ROOT / "target" / "debug" / "x-rust.exe"))
+CERT = ROOT / "tests" / "fixtures" / "localhost.crt"
+KEY = ROOT / "tests" / "fixtures" / "localhost.key"
+UUID = "00112233-4455-6677-8899-aabbccddeeff"
+CERT_SHA256 = hashlib.sha256(ssl.PEM_cert_to_DER_cert(CERT.read_text())).hexdigest()
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class Echo:
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(64)
+        self.addr = self.listener.getsockname()
+        threading.Thread(target=self._accept, daemon=True).start()
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.udp_addr = self.udp.getsockname()
+        threading.Thread(target=self._udp_echo, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._echo, args=(c,), daemon=True).start()
+
+    @staticmethod
+    def _echo(c):
+        try:
+            while True:
+                data = c.recv(65536)
+                if not data:
+                    return
+                c.sendall(data)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def _udp_echo(self):
+        while True:
+            try:
+                data, peer = self.udp.recvfrom(65535)
+                self.udp.sendto(data, peer)
+            except OSError:
+                return
+
+
+def wait_port(port, timeout=8.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def probe(proxy_port, target_addr, timeout=15):
+    payload = bytes((i * 37 + 11) & 0xFF for i in range(90_000))
+    s = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+    s.settimeout(timeout)
+    try:
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00", "SOCKS greeting failed"
+        host = socket.inet_aton(target_addr[0])
+        s.sendall(b"\x05\x01\x00\x01" + host + target_addr[1].to_bytes(2, "big"))
+        reply = s.recv(10)
+        assert len(reply) == 10 and reply[:2] == b"\x05\x00", f"SOCKS CONNECT failed: {reply!r}"
+
+        sender_error = []
+
+        def sender():
+            try:
+                s.sendall(payload)
+            except OSError as e:
+                sender_error.append(e)
+
+        t = threading.Thread(target=sender, daemon=True)
+        t.start()
+        got = bytearray()
+        while len(got) < len(payload):
+            chunk = s.recv(65536)
+            if not chunk:
+                raise AssertionError(f"early EOF after {len(got)}/{len(payload)} bytes")
+            got.extend(chunk)
+        t.join(timeout)
+        assert not sender_error, f"sender failed: {sender_error!r}"
+        assert bytes(got) == payload, "payload mismatch"
+    finally:
+        s.close()
+
+
+def recv_exact(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise AssertionError(f"EOF after {len(data)}/{n}")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def probe_udp(proxy_port, target_addr, timeout=15):
+    control = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+    control.settimeout(timeout)
+    relay = None
+    try:
+        control.sendall(b"\x05\x01\x00")
+        assert recv_exact(control, 2) == b"\x05\x00", "SOCKS greeting failed"
+        control.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
+        head = recv_exact(control, 4)
+        assert head[0] == 5 and head[1] == 0, f"SOCKS UDP ASSOCIATE failed: {head!r}"
+        if head[3] == 1:
+            host = socket.inet_ntoa(recv_exact(control, 4))
+        elif head[3] == 4:
+            host = socket.inet_ntop(socket.AF_INET6, recv_exact(control, 16))
+        elif head[3] == 3:
+            n = recv_exact(control, 1)[0]
+            host = recv_exact(control, n).decode()
+        else:
+            raise AssertionError(f"bad BND address type {head[3]}")
+        port = int.from_bytes(recv_exact(control, 2), "big")
+        relay = ("127.0.0.1" if host in ("0.0.0.0", "::") else host, port)
+        if ":" in relay[0]:
+            relay = ("::1", port)
+
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(timeout)
+        try:
+            header = b"\x00\x00\x00\x01" + socket.inet_aton(target_addr[0]) + target_addr[1].to_bytes(2, "big")
+            for payload in (b"udp-interop", bytes((i * 17 + 3) & 0xFF for i in range(1137))):
+                udp.sendto(header + payload, relay)
+                deadline = time.time() + timeout
+                while True:
+                    data, _ = udp.recvfrom(65535)
+                    if len(data) >= len(header) and data[:len(header)] == header:
+                        body = data[len(header):]
+                        if body == payload:
+                            break
+                    if time.time() > deadline:
+                        raise AssertionError("SOCKS5 UDP echo did not return matching datagram")
+        finally:
+            udp.close()
+    finally:
+        control.close()
+
+
+def stream_for(kind):
+    if kind == "tcp":
+        return {}, {}
+    if kind == "ws":
+        return {"network": "ws", "wsSettings": {"path": "/x-rust"}}, {"network": "ws", "wsSettings": {"path": "/x-rust"}}
+    if kind == "tls":
+        srv = {"network": "tcp", "security": "tls", "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
+        cli = {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True}}
+        return srv, cli
+    if kind == "ws-tls":
+        srv = {"network": "ws", "security": "tls", "wsSettings": {"path": "/x-rust"}, "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
+        cli = {"network": "ws", "security": "tls", "wsSettings": {"path": "/x-rust"}, "tlsSettings": {"serverName": "localhost", "allowInsecure": True}}
+        return srv, cli
+    if kind == "grpc":
+        opts = {"network": "grpc", "grpcSettings": {"serviceName": "xrust.Grpc"}}
+        return opts, dict(opts)
+    raise ValueError(kind)
+
+
+def case(name, protocol, server_settings, client_settings, transport):
+    udp = "-udp" in name
+    srv_stream, cli_stream = stream_for(transport)
+    print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        }
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
+        }
+        run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, udp)
+
+    print("OK")
+    print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
+        }
+        run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, udp)
+    print("OK")
+
+
+def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
+    configs = {server_kind: td / f"{server_kind}.json", client_kind: td / f"{client_kind}.json"}
+    if server_kind == "xray-server":
+        # Xray 26+ blocks private targets by default in freedom. Loopback echo
+        # targets are intentional here.
+        server_cfg["outbounds"][0]["settings"] = {"finalRules": [{"action": "allow"}]}
+    if client_kind == "xray-client":
+        stream = client_cfg.get("outbounds", [{}])[0].get("streamSettings", {})
+        if stream.get("security") == "tls":
+            # Xray 26 removed allowInsecure in favour of certificate pinning.
+            tls = stream.setdefault("tlsSettings", {})
+            tls.pop("allowInsecure", None)
+            tls["pinnedPeerCertSha256"] = CERT_SHA256
+    procs = []
+    logs = []
+    try:
+        for kind, cfg in ((server_kind, server_cfg), (client_kind, client_cfg)):
+            path = configs[kind]
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            exe = XRAY if kind.startswith("xray") else XRUST
+            log = open(td / f"{kind}.log", "wb")
+            logs.append(log)
+            env = os.environ.copy()
+            if kind.startswith("xray"):
+                # Xray otherwise wraps UDP in Mux.Cool/XUDP cone mode; this
+                # harness tests the direct VLESS UDP command.
+                env["XRAY_CONE_DISABLED"] = "true"
+            procs.append(subprocess.Popen([str(exe), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env))
+        echo = Echo()
+        if not wait_port(client_port):
+            raise AssertionError("client SOCKS port did not open")
+        time.sleep(0.2)
+        if udp:
+            probe_udp(client_port, echo.udp_addr)
+        else:
+            probe(client_port, echo.addr)
+    except Exception as e:
+        for log in logs:
+            log.flush()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+        detail = ""
+        for kind in (server_kind, client_kind):
+            p = td / f"{kind}.log"
+            if p.exists():
+                detail += f"\n--- {kind} log ---\n" + p.read_text(errors="replace")[-3000:]
+        raise AssertionError(f"{name}: {e}{detail}")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+
+
+def main():
+    if not XRAY.exists() or not XRUST.exists():
+        print(f"missing binary: XRAY_BIN={XRAY} XRUST_BIN={XRUST}")
+        return 2
+
+    vless_server = {"clients": [{"id": UUID}], "decryption": "none"}
+    vless_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "encryption": "none"}]}]}
+    vmess_server = {"clients": [{"id": UUID}]}
+    vmess_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "security": "auto"}]}]}
+    vmess_chacha_client = lambda p: {"vnext": [{"address": "127.0.0.1", "port": p, "users": [{"id": UUID, "security": "chacha20-poly1305"}]}]}
+    trojan_server = {"clients": [{"password": "interop-password"}]}
+    trojan_client = lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "password": "interop-password"}]}
+    def proxy_client(p):
+        return {"servers": [{"address": "127.0.0.1", "port": p, "users": []}]}
+
+    def ss(method):
+        return ({"method": method, "password": "interop-ss-password"},
+                lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": "interop-ss-password"}]})
+
+    cases = [
+        ("vless-tcp", "vless", vless_server, vless_client, "tcp"),
+        ("vless-ws", "vless", vless_server, vless_client, "ws"),
+        ("vless-tls", "vless", vless_server, vless_client, "tls"),
+        ("vless-ws-tls", "vless", vless_server, vless_client, "ws-tls"),
+        ("vless-grpc", "vless", vless_server, vless_client, "grpc"),
+        ("vless-udp-tcp", "vless", vless_server, vless_client, "tcp"),
+        ("vless-udp-ws-tls", "vless", vless_server, vless_client, "ws-tls"),
+        ("vmess-aes-tcp", "vmess", vmess_server, vmess_client, "tcp"),
+        ("vmess-chacha-ws", "vmess", vmess_server, vmess_chacha_client, "ws"),
+        ("vmess-grpc", "vmess", vmess_server, vmess_chacha_client, "grpc"),
+        ("trojan-tls", "trojan", trojan_server, trojan_client, "tls"),
+        ("trojan-ws-tls", "trojan", trojan_server, trojan_client, "ws-tls"),
+        ("socks5-tcp", "socks", {"auth": "noauth"}, proxy_client, "tcp"),
+        ("http-tcp", "http", {}, proxy_client, "tcp"),
+    ]
+    for method in ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"):
+        s, c = ss(method)
+        cases.append((f"shadowsocks-{method}", "shadowsocks", s, c, "tcp"))
+    for method, key_len in (
+        ("2022-blake3-aes-128-gcm", 16),
+        ("2022-blake3-aes-256-gcm", 32),
+        ("2022-blake3-chacha20-poly1305", 32),
+    ):
+        key = base64.b64encode(os.urandom(key_len)).decode()
+        settings = {"method": method, "password": key}
+        client_settings = lambda p, method=method, key=key: {
+            "servers": [{"address": "127.0.0.1", "port": p, "method": method, "password": key}]
+        }
+        cases.append((f"shadowsocks-{method}", "shadowsocks", settings, client_settings, "tcp"))
+
+    filters = sys.argv[1:]
+    if filters:
+        cases = [c for c in cases if any(f in c[0] for f in filters)]
+
+    failures = []
+    for name, protocol, s, c, t in cases:
+        try:
+            case(name, protocol, s, c, t)
+        except Exception as e:
+            failures.append((name, e))
+            print("FAIL")
+            print(e)
+    if failures:
+        print(f"\n{len(failures)} failure(s): {', '.join(n for n, _ in failures)}")
+        return 1
+    print(f"\nAll {len(cases)} Xray interop cases passed in both directions.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
