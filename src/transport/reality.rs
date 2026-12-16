@@ -11,6 +11,9 @@
 //! Authentication failures are transparently mirrored to `dest` byte for
 //! byte, so a probe sees the real target's TLS server. Successful connections
 //! are handed to rustls as a TLS 1.3 server using a replayed ClientHello.
+//! The fallback path uses bounded buffers and per-I/O timeouts: it opens
+//! `dest`, writes the bytes already read from the probe, then streams dest's
+//! real server flight back while forwarding any further client bytes.
 
 #![allow(deprecated)] // rustls 0.23 marks the infallible builder helpers deprecated.
 
@@ -37,7 +40,7 @@ use sha2::Sha256;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -47,6 +50,11 @@ use zeroize::Zeroize;
 const REALITY_CERT_SIGNATURE_LEN: usize = 64;
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+
+const REALITY_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const REALITY_DEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REALITY_RELAY_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const REALITY_RELAY_BUFFER: usize = 16 * 1024;
 
 fn dest_string(settings: &RealitySettings) -> Result<Option<String>> {
     let value = settings.dest.as_ref().or(settings.target.as_ref());
@@ -497,17 +505,95 @@ fn empty_stream() -> BoxStream {
     boxed(tokio::io::empty())
 }
 
-async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> Result<()> {
-    let mut target = TcpStream::connect(dest)
-        .await
-        .with_context(|| format!("REALITY fallback connect to {dest} failed"))?;
-    let _ = target.set_nodelay(true);
-    if !initial.is_empty() {
-        target.write_all(&initial).await?;
+/// Reads at most `len` bytes, returning the bytes already read together with
+/// an optional error (EOF is reported as a short, error-free read). This keeps
+/// partial ClientHello bytes available for the transparent dest fallback.
+async fn read_exact_or_partial<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    len: usize,
+) -> (Vec<u8>, Option<anyhow::Error>) {
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    let deadline = std::time::Instant::now() + REALITY_INITIAL_READ_TIMEOUT;
+    while filled < len {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap_or_default();
+        if remaining.as_nanos() == 0 {
+            buf.truncate(filled);
+            return (buf, Some(anyhow!("REALITY initial read timed out")));
+        }
+        match timeout(remaining, stream.read(&mut buf[filled..])).await {
+            Ok(Ok(0)) => {
+                buf.truncate(filled);
+                return (buf, None);
+            }
+            Ok(Ok(n)) => filled += n,
+            Ok(Err(e)) => {
+                buf.truncate(filled);
+                return (buf, Some(e.into()));
+            }
+            Err(_) => {
+                buf.truncate(filled);
+                return (buf, Some(anyhow!("REALITY initial read timed out")));
+            }
+        }
     }
-    let mut target: BoxStream = boxed(target);
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
-    Ok(())
+    (buf, None)
+}
+
+/// Opens the REALITY `dest` for an unauthenticated connection and relays both
+/// directions with fixed-size buffers. The first bytes already consumed from
+/// the probe are written before selecting on the two directions; every relay
+/// read/write has a timeout and EOF closes the tunnel by dropping both sides.
+async fn mirror_to_dest(initial: Vec<u8>, mut client: BoxStream, dest: &str) -> Result<()> {
+    let tcp = timeout(REALITY_DEST_CONNECT_TIMEOUT, TcpStream::connect(dest))
+        .await
+        .with_context(|| format!("REALITY fallback connect to {dest} timed out"))?
+        .with_context(|| format!("REALITY fallback connect to {dest} failed"))?;
+    let _ = tcp.set_nodelay(true);
+    let mut target: BoxStream = boxed(tcp);
+    if !initial.is_empty() {
+        timeout(REALITY_RELAY_IO_TIMEOUT, target.write_all(&initial))
+            .await
+            .context("REALITY fallback write to dest timed out")?
+            .context("REALITY fallback write to dest")?;
+    }
+
+    let mut client_buf = vec![0u8; REALITY_RELAY_BUFFER];
+    let mut dest_buf = vec![0u8; REALITY_RELAY_BUFFER];
+    loop {
+        tokio::select! {
+            result = timeout(REALITY_RELAY_IO_TIMEOUT, client.read(&mut client_buf)) => {
+                let n = match result {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e).context("REALITY fallback read from client"),
+                    Err(_) => bail!("REALITY fallback read from client timed out"),
+                };
+                if n == 0 {
+                    return Ok(());
+                }
+                timeout(REALITY_RELAY_IO_TIMEOUT, target.write_all(&client_buf[..n]))
+                    .await
+                    .context("REALITY fallback write to dest timed out")?
+                    .context("REALITY fallback write to dest")?;
+            }
+            result = timeout(REALITY_RELAY_IO_TIMEOUT, target.read(&mut dest_buf)) => {
+                let n = match result {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e).context("REALITY fallback read from dest"),
+                    Err(_) => bail!("REALITY fallback read from dest timed out"),
+                };
+                if n == 0 {
+                    return Ok(());
+                }
+                timeout(REALITY_RELAY_IO_TIMEOUT, client.write_all(&dest_buf[..n]))
+                    .await
+                    .context("REALITY fallback write to client timed out")?
+                    .context("REALITY fallback write to client")?;
+            }
+        }
+    }
 }
 
 async fn build_server_tls(
@@ -787,22 +873,34 @@ pub async fn accept(raw: BoxStream, settings: &RealitySettings) -> Result<BoxStr
     validate_server(settings)?;
     let dest = dest_string(settings)?.context("REALITY server missing dest")?;
     let mut stream = raw;
-    let mut header = [0u8; 5];
-    if let Err(e) = stream.read_exact(&mut header).await {
-        tracing::debug!("REALITY initial record header read failed: {e}");
+    let (header, read_error) = read_exact_or_partial(&mut stream, 5).await;
+    if let Some(e) = read_error {
+        tracing::debug!("REALITY initial record header read failed: {e:#}");
+        if !header.is_empty() {
+            mirror_to_dest(header, stream, &dest).await?;
+        }
+        return Ok(empty_stream());
+    }
+    if header.len() < 5 {
+        mirror_to_dest(header, stream, &dest).await?;
         return Ok(empty_stream());
     }
     let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
     let looks_tls = header[0] == 0x16 && header[1] == 0x03 && record_len > 0 && record_len <= 16384;
     if !looks_tls {
-        mirror_to_dest(header.to_vec(), stream, &dest).await?;
+        mirror_to_dest(header, stream, &dest).await?;
         return Ok(empty_stream());
     }
-    let mut record = vec![0u8; 5 + record_len];
-    record[..5].copy_from_slice(&header);
-    if let Err(e) = stream.read_exact(&mut record[5..]).await {
-        tracing::debug!("REALITY ClientHello read failed: {e}");
-        mirror_to_dest(record[..5].to_vec(), stream, &dest).await?;
+    let (mut payload, read_error) = read_exact_or_partial(&mut stream, record_len).await;
+    let mut record = header;
+    record.append(&mut payload);
+    if let Some(e) = read_error {
+        tracing::debug!("REALITY ClientHello read failed: {e:#}");
+        mirror_to_dest(record, stream, &dest).await?;
+        return Ok(empty_stream());
+    }
+    if record.len() < 5 + record_len {
+        mirror_to_dest(record, stream, &dest).await?;
         return Ok(empty_stream());
     }
     let handshake = &record[5..];
@@ -911,5 +1009,47 @@ mod tests {
             .any(|(g, d)| *g == GROUP_X25519 && d.len() == 32));
         assert_eq!(parsed.alpn, vec!["h2".to_owned()]);
         assert_eq!(parsed.raw_handshake, hello);
+    }
+
+    #[tokio::test]
+    async fn initial_read_keeps_partial_bytes_on_eof() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"ab").await.unwrap();
+        drop(writer);
+        let (data, error) = read_exact_or_partial(&mut reader, 5).await;
+        assert_eq!(data, b"ab");
+        assert!(error.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_fallback_streams_dest_server_flight() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = listener.local_addr().unwrap();
+        let dest_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut initial = [0u8; 5];
+            socket.read_exact(&mut initial).await.unwrap();
+            socket.write_all(b"REAL-SERVER-FLIGHT").await.unwrap();
+            socket.shutdown().await.unwrap();
+            initial
+        });
+        let settings = RealitySettings {
+            dest: Some(serde_json::json!(dest_addr.to_string())),
+            server_names: vec!["localhost".to_owned()],
+            private_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+            short_ids: vec!["0123456789abcdef".to_owned()],
+            ..Default::default()
+        };
+        let (mut client_peer, client_half) = tokio::io::duplex(4096);
+        client_peer.write_all(b"PROBE").await.unwrap();
+
+        let returned = accept(boxed(client_half), &settings).await.unwrap();
+        drop(returned);
+
+        let mut flight = [0u8; b"REAL-SERVER-FLIGHT".len()];
+        client_peer.read_exact(&mut flight).await.unwrap();
+        assert_eq!(&flight, b"REAL-SERVER-FLIGHT");
+        let initial = dest_task.await.unwrap();
+        assert_eq!(&initial, b"PROBE");
     }
 }
