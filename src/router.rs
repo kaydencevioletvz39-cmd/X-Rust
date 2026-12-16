@@ -438,15 +438,11 @@ impl CompiledRule {
                 return false;
             }
         }
-        if self.port_field
+        !(self.port_field
             && !self
                 .ports
                 .iter()
-                .any(|(a, b)| target.port >= *a && target.port <= *b)
-        {
-            return false;
-        }
-        true
+                .any(|(a, b)| target.port >= *a && target.port <= *b))
     }
 }
 

@@ -1336,13 +1336,14 @@ def p2_build_cases(major):
         add("vless-xhttp-tls", "xhttp-tls")
     add("vless-xhttp-packet-up", "xhttp-packet-up")
     if major >= 26:
-        # Our client implements stream-up/stream-one, but the Xray server only
-        # keeps reading the upload body when the peer is its own Go client, so
-        # those two modes are verified with Xray as the client.
-        add("vless-xhttp-stream-up", "xhttp-stream-up", "xray-client-only")
-        add("vless-xhttp-stream-up-tls", "xhttp-stream-up-tls", "xray-client-only")
-        add("vless-xhttp-stream-one", "xhttp-stream-one", "xray-client-only")
-        add("vless-xhttp-stream-one-tls", "xhttp-stream-one-tls", "xray-client-only")
+        # stream-up/stream-one are verified in both directions against Xray 26+:
+        # the x-rust client sends `Connection: close` on every XHTTP request,
+        # matching the Xray client, so the Xray server keeps reading the upload
+        # body. (Xray 1.8.20's splithttp has no mode field.)
+        add("vless-xhttp-stream-up", "xhttp-stream-up")
+        add("vless-xhttp-stream-up-tls", "xhttp-stream-up-tls")
+        add("vless-xhttp-stream-one", "xhttp-stream-one")
+        add("vless-xhttp-stream-one-tls", "xhttp-stream-one-tls")
     add("vless-grpc-multimode", "grpc-multi")
     add("vless-grpc-multimode-tls", "grpc-multi-tls")
     add("vless-kcp", "kcp")

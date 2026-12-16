@@ -155,28 +155,32 @@ impl SsMethod {
     }
 }
 
+/// AEAD cipher used by every Shadowsocks stream and UDP codec. The key
+/// schedules are large (an AES-256-GCM instance is ~1 KiB), and one of these
+/// is stored per direction of every stream and per UDP association, so the
+/// schedules are boxed to keep the enum (and its containers) small.
 enum AeadCipher {
-    Aes128(Aes128Gcm),
-    Aes256(Aes256Gcm),
-    ChaCha(ChaCha20Poly1305),
-    XChaCha(XChaCha20Poly1305),
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+    ChaCha(Box<ChaCha20Poly1305>),
+    XChaCha(Box<XChaCha20Poly1305>),
 }
 
 impl AeadCipher {
     fn new(method: SsMethod, subkey: &[u8]) -> Result<Self> {
         Ok(match method {
-            SsMethod::Aes128Gcm | SsMethod::Ss2022Aes128Gcm => {
-                Self::Aes128(Aes128Gcm::new_from_slice(subkey).context("bad AES-128-GCM key")?)
-            }
-            SsMethod::Aes256Gcm | SsMethod::Ss2022Aes256Gcm => {
-                Self::Aes256(Aes256Gcm::new_from_slice(subkey).context("bad AES-256-GCM key")?)
-            }
-            SsMethod::ChaCha20IetfPoly1305 | SsMethod::Ss2022ChaCha20Poly1305 => {
-                Self::ChaCha(ChaCha20Poly1305::new_from_slice(subkey).context("bad ChaCha20 key")?)
-            }
-            SsMethod::XChaCha20IetfPoly1305 => Self::XChaCha(
-                XChaCha20Poly1305::new_from_slice(subkey).context("bad XChaCha20 key")?,
+            SsMethod::Aes128Gcm | SsMethod::Ss2022Aes128Gcm => Self::Aes128(Box::new(
+                Aes128Gcm::new_from_slice(subkey).context("bad AES-128-GCM key")?,
+            )),
+            SsMethod::Aes256Gcm | SsMethod::Ss2022Aes256Gcm => Self::Aes256(Box::new(
+                Aes256Gcm::new_from_slice(subkey).context("bad AES-256-GCM key")?,
+            )),
+            SsMethod::ChaCha20IetfPoly1305 | SsMethod::Ss2022ChaCha20Poly1305 => Self::ChaCha(
+                Box::new(ChaCha20Poly1305::new_from_slice(subkey).context("bad ChaCha20 key")?),
             ),
+            SsMethod::XChaCha20IetfPoly1305 => Self::XChaCha(Box::new(
+                XChaCha20Poly1305::new_from_slice(subkey).context("bad XChaCha20 key")?,
+            )),
             other => bail!("{other:?} is not an AEAD method"),
         })
     }
@@ -1069,8 +1073,13 @@ pub struct SsUdpServerPacket {
 }
 
 enum SsUdpClientInner {
-    Classic { method: SsMethod, key: Vec<u8> },
-    S2022(S2022ClientUdpState),
+    Classic {
+        method: SsMethod,
+        key: Vec<u8>,
+    },
+    /// `S2022ClientUdpState` embeds an AEAD key schedule and the PSK list;
+    /// boxing it keeps `SsUdpClient` (one per UDP association) small.
+    S2022(Box<S2022ClientUdpState>),
 }
 
 /// Per-association Shadowsocks UDP client state.
@@ -1081,7 +1090,7 @@ pub struct SsUdpClient {
 impl SsUdpClient {
     pub fn new(method: SsMethod, password: &str) -> Result<Self> {
         let inner = if method.is_2022() {
-            SsUdpClientInner::S2022(S2022ClientUdpState::new(method, password)?)
+            SsUdpClientInner::S2022(Box::new(S2022ClientUdpState::new(method, password)?))
         } else {
             SsUdpClientInner::Classic {
                 method,
@@ -1417,7 +1426,7 @@ impl AsyncWrite for SsStream {
 }
 
 fn to_io(e: anyhow::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,8 +1784,7 @@ impl AsyncWrite for Ss2022Stream {
         let mut offset = 0;
         if !self.enc_started {
             if !self.is_server {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                return Poll::Ready(Err(std::io::Error::other(
                     "SS2022 client writer not initialized",
                 )));
             }
@@ -1880,10 +1888,18 @@ struct RelayDestination {
     email: String,
 }
 
+/// Key of the Shadowsocks 2022 UDP session table: the client's socket address,
+/// the user PSK in use, and the client session id from the packet header.
+type SsUdpSessionKey = (SocketAddr, Vec<u8>, u64);
+
+/// Live Shadowsocks 2022 UDP sessions, one entry per `(peer, user PSK, client
+/// session id)`.
+type SsUdpSessions = HashMap<SsUdpSessionKey, Arc<Mutex<S2022ServerUdpSession>>>;
+
 pub struct SsInbound {
     mode: SsInboundMode,
     replay: Mutex<HashMap<Vec<u8>, Instant>>,
-    udp_sessions: Mutex<HashMap<(SocketAddr, Vec<u8>, u64), Arc<Mutex<S2022ServerUdpSession>>>>,
+    udp_sessions: Mutex<SsUdpSessions>,
     /// Live user tables: users from the configuration plus users added at
     /// runtime through the P4 `HandlerService.AddUser` path.
     dynamic: SsDynamicUsers,

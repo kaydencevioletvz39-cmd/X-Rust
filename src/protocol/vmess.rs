@@ -229,24 +229,26 @@ fn fnv1a(data: &[u8]) -> u32 {
 }
 
 fn to_io(e: anyhow::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Record layer
 
 enum VmCipher {
-    Aes128(Aes128Gcm),
+    // AES-GCM keeps a large hardware-backed cipher state; boxing it keeps the
+    // enum (and every `VmBodyCodec` holding it) small.
+    Aes128(Box<Aes128Gcm>),
     ChaCha(ChaCha20Poly1305),
 }
 
 impl VmCipher {
     fn new(security: u8, key: &[u8; 16]) -> Result<Self> {
         match security {
-            SEC_AES128_GCM => Ok(Self::Aes128(
+            SEC_AES128_GCM => Ok(Self::Aes128(Box::new(
                 <Aes128Gcm as AeadKeyInit>::new_from_slice(key)
                     .map_err(|_| anyhow!("bad AES key"))?,
-            )),
+            ))),
             SEC_CHACHA20_POLY1305 => {
                 let first = md5(key);
                 let second = md5(&first);
@@ -774,10 +776,7 @@ impl AsyncWrite for VmessStream {
             self.termination_queued = true;
             if self.write_codec.is_some() {
                 if let Err(e) = self.queue_records(&[]) {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )));
+                    return Poll::Ready(Err(std::io::Error::other(e.to_string())));
                 }
             }
         }
@@ -1166,7 +1165,7 @@ impl VmessInbound {
         let now = now_secs();
         for user in self.users.read().unwrap().iter() {
             if let Some(t) = open_auth_id(&user.command_key, auth) {
-                let skew = if t > now { t - now } else { now - t };
+                let skew = t.abs_diff(now);
                 if skew <= 120 {
                     return Some((user.command_key, user.email.clone()));
                 }

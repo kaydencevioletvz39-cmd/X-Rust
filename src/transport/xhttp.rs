@@ -268,9 +268,17 @@ fn build_request_head(
     headers: &HashMap<String, String>,
     options: &HeadOptions,
 ) -> String {
-    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
+    // Every XHTTP request uses its own TCP connection, so ask the server to
+    // close it after the response. This is also what Xray's client does
+    // (`http.Transport{DisableKeepAlives: true}`) and it matters for
+    // stream-up/stream-one: Go's net/http server drains an unread request body
+    // before writing the response head unless the client sent
+    // `Connection: close`. In stream-one the server writes the 200 head before
+    // it starts reading the upload body, so a keep-alive request deadlocks; in
+    // stream-up the drain would race with the handler reading the upload.
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("host") {
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
             continue;
         }
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -1418,6 +1426,49 @@ mod tests {
             filter.push(b"\x00\x01", &tx, false).await;
             assert_eq!(rx.recv().await.unwrap(), b"\x00\x01");
         });
+    }
+
+    #[test]
+    fn request_head_asks_the_server_to_close() {
+        // Xray's XHTTP server (Go net/http) drains an unread request body before
+        // writing the response head unless the request says `Connection: close`;
+        // stream-up/stream-one keep the upload body open, so without this header
+        // stream-one deadlocks and stream-up races the upload reader.
+        let mut headers = HashMap::new();
+        headers.insert("X-Test".to_owned(), "1".to_owned());
+        headers.insert("Connection".to_owned(), "keep-alive".to_owned());
+        let head = build_request_head(
+            "POST",
+            "/x/",
+            "example.com",
+            &headers,
+            &HeadOptions {
+                chunked: true,
+                grpc_content_type: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            head.starts_with("POST /x/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"),
+            "{head}"
+        );
+        assert!(!head.to_ascii_lowercase().contains("keep-alive"), "{head}");
+        assert!(head.contains("X-Test: 1\r\n"), "{head}");
+        assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+        assert!(
+            head.contains("Content-Type: application/grpc\r\n"),
+            "{head}"
+        );
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+        // GET download requests (no body) carry the header too.
+        let get = build_request_head(
+            "GET",
+            "/x/session",
+            "example.com",
+            &HashMap::new(),
+            &HeadOptions::default(),
+        );
+        assert!(get.contains("Connection: close\r\n"), "{get}");
     }
 
     #[test]

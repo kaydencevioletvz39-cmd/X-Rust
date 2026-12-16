@@ -361,17 +361,17 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 ### 最近一次验证结果
 
-2026-12-16，`main` 分支（逐用户流量归属改动后），Windows + Rust 1.100.1：
+2026-12-16，`main` 分支（clippy 清零、policy/传输加固与 XHTTP `stream-up`/`stream-one` 双向互通后），Windows + Rust 1.100.1：
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **128 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存与 policy 单测） |
+| `cargo test --lib` | **129 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存与 policy 单测） |
 | `cargo test --test integration` | **24 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞） |
 | `cargo test --test control_plane` | **16 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭） |
 | `cargo test --test p1_security` | **3 passed** |
 | `cargo fmt --all --check` | 通过 |
-| `cargo clippy --locked --all-targets -- -D warnings`（CI 基线 `-A`） | 通过 |
-| `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过；离线 REALITY 两个用例双向通过 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过（无 `-A` 放行） |
+| `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过（P2 的 7 个 XHTTP 用例在 26.11.9 上双向通过，含 `stream-up`/`stream-one` 及 TLS 变体）；离线 REALITY 两个用例双向通过 |
 | `scripts/verify_control_plane.py` | **16/16** 检查通过 |
 
 ### 互通矩阵覆盖
@@ -383,7 +383,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
   - SOCKS5、HTTP 代理
   - Shadowsocks：AEAD-2017 四种与 2022 三种的 TCP/UDP；2022 多用户（master PSK + user PSK，AES-128/256，TCP/UDP）；经典 AEAD 多用户（TCP/UDP）
 - **P1 追加**：VLESS+Vision+TLS、TLS fingerprint=chrome、TLS fingerprint=firefox（外部场景 × 2 方向）；VLESS+Vision+REALITY、Trojan+REALITY（外部场景，`dest` 为 `www.apple.com:443`，默认跳过；设置 `XRUST_INTEROP_REALITY=1` 且可访问该站点时才运行；也可用 `XRUST_INTEROP_REALITY_DEST=host:port` 指向本地 dest）。此外默认运行两个**离线 REALITY** 场景 `p1-offline-vless-vision-reality`、`p1-offline-trojan-reality`：`dest` 是 `tests/reality_dest` 的本地 Go TLS 1.3 服务（仅 X25519，`GODEBUG=tlsmlkem=0`），两个方向都跑；没有 Go 时回退到 Python 本地 TLS dest，只跑 x-rust-server 方向并 SKIP 另一方向。
-- **P2 追加**：h2/http、XHTTP/SplitHTTP（packet-up、stream-up、stream-one，含 TLS）、gRPC multiMode、mKCP（含 header/seed 变体）、QUIC（含 security/header 变体，仅 v1.8.20）、DomainSocket（本地）、finalmask 的 TCP fragment/header-custom；按 Xray 版本自动跳过该版本已移除的传输。
+- **P2 追加**：h2/http、XHTTP/SplitHTTP（packet-up、stream-up、stream-one，含 TLS；`stream-up`/`stream-one` 在 Xray 26.11.9 上双向互通）、gRPC multiMode、mKCP（含 header/seed 变体）、QUIC（含 security/header 变体，仅 v1.8.20）、DomainSocket（本地）、finalmask 的 TCP fragment/header-custom；按 Xray 版本自动跳过该版本已移除的传输。
 - **P3 追加**：
   - Mux.Cool/XUDP：VLESS / VMess / Trojan 的 TCP 与 UDP（Xray 客户端开启 `mux.enabled`，x-rust 客户端同样开启）
   - VMess 直连 UDP：TCP、WS+TLS；VMess `security: "none"` 与 v1.8.20 的 TCP/UDP（v26 跳过）
@@ -497,7 +497,7 @@ scripts/
 ### 传输与安全
 
 - **传输**：Hysteria2、MASQUE、xdrive、XTLS Vision 的 finalmask 扩展（`udp` 侧 mask、`header-custom` 的 `transform` 表达式、`sudoku`/`xmc`/`noise`/`salamander` 等）未实现；XHTTP 的 `xmux`、`downloadSettings`、HTTP/3 与自定义 `xPaddingObfsMode` 未实现，且仅支持 HTTP/1.1。
-- XHTTP `stream-up`/`stream-one` 目前只在 Xray 作为客户端（X-Rust 服务端）方向与 Xray 互通——Xray 服务端只在请求体与其 Go 客户端一并到达时持续读取上传流，X-Rust 客户端在这两个模式下连接 Xray 服务端会卡住，请使用默认的 `auto`/`packet-up`。
+- XHTTP `stream-up`/`stream-one` 已与 Xray 26.11.9 **双向互通**：X-Rust 客户端在每个 XHTTP 请求上带 `Connection: close`（与 Xray 客户端一致），Xray 服务端因此会持续读取上传流。Xray 1.8.20 的 `splithttp` 没有 `mode` 字段，所以这两个模式只在 Xray 26+ 上验证。
 - Xray v1.8.20 的 `splithttp` 服务端即使配置了 TLS 也只提供明文 HTTP（Xray 自身客户端也报 `server gave HTTP response to HTTPS client`），因此 XHTTP+TLS 的互通只在 Xray v26 上验证；`mKCP`/`QUIC`/`h2` 则只在 v1.8.20 上验证（v26 已移除 QUIC 与 h2，v26 的 mKCP 不带 header/seed）。
 - **安全层**：ECH 未实现；TLS 指纹为近似实现而非字节级 uTLS 复刻；自实现 TLS 1.3 客户端支持 ECDSA P-256/P-384、Ed25519 与 RSA-PSS（`rsa_pss_rsae_*` / `rsa_pss_pss_*`）证书的 CertificateVerify；`allowInsecure` 只跳过证书链校验，仍验证握手签名。REALITY 的 `xver` 1/2（PROXY protocol）、unix `dest`、`mldsa65Seed`/`mldsa65Verify` 未实现，配置时明确报错；REALITY 服务端不拨号/回放 dest 的 server flight（自造 ServerHello 与 EncryptedExtensions），抗主动探测能力弱于 Xray 官方实现；Vision 不支持 UDP，也没有 direct/splice。
 
@@ -512,7 +512,7 @@ scripts/
 - **连接限制**：入站握手阶段（传输层 + 协议层）有并发上限（512）与 `policy.levels."0".handshake` 超时（默认 4 秒，每个阶段各计一次）；已建立的连接不占握手名额。mux 子流中单个不读取数据的会话在通道满时会被关闭（发送 `End`），不会阻塞同一条 mux 连接上的其它会话。`bufferSize` 只作用于 TCP 中继（UDP 与 mux 子流使用固定缓冲）。
 - **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
 - **安全审计**：未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速等抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
-- **clippy 基线**：`cargo clippy --all-targets -- -D warnings` 在 main 基线上有既有告警（`protocol/*`、`transport/ws.rs`、`router.rs`、`core.rs` 的枚举大小等）以及 `tests/integration.rs` 的 `let_unit_value`；CI 用 `-A` 列出这些 lint 使门禁只对新增告警生效，清理后应删除这些 `-A`。
+- **clippy**：`cargo clippy --locked --all-targets -- -D warnings` 已清零（全仓无告警），CI 直接以 `-D warnings` 运行、不再用 `-A` 放行任何 lint；出现新告警即门禁失败。
 - **归属声明**：本项目与 XTLS/Xray-core、xray-rust 项目没有隶属关系。测试向量和协议细节参考了 Xray-core 与 xray-rust（MPL-2.0）；详见 `tests/fixtures/README.md`。
 
 **后续优先级建议**：Vision 直通/拼接、ECH、TUN、WireGuard。
@@ -521,9 +521,9 @@ scripts/
 
 - `.github/workflows/ci.yml`：
   - `rustfmt`：`cargo fmt --all --check`
-  - `clippy`：`cargo clippy --all-targets -- -D warnings`（带基线 `-A` 列表，见文件内注释）
+  - `clippy`：`cargo clippy --locked --all-targets -- -D warnings`（无 `-A` 放行，告警即失败）
   - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
-  - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块
+  - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块、用 `xhttp` 过滤跑一遍 XHTTP 块（含 `stream-up`/`stream-one` 双向）
 - `.github/workflows/release.yml`：推送 `v*` 标签（或 `workflow_dispatch` 的 dry-run）构建并发布 7 个预编译资产，文件名固定：
 
   | 资产 | Rust target |

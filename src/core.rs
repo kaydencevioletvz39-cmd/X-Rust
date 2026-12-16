@@ -178,7 +178,7 @@ pub(crate) enum UdpTunnel {
     },
     Shadowsocks {
         socket: UdpSocket,
-        codec: SsUdpClient,
+        codec: Box<SsUdpClient>,
     },
     Trojan {
         reader: ReadHalf<BoxStream>,
@@ -1505,7 +1505,10 @@ impl Instance {
                     .await
                     .with_context(|| format!("UDP connect to Shadowsocks server {server} failed"))?;
                 let codec = SsUdpClient::new(*method, password)?;
-                Ok(UdpTunnel::Shadowsocks { socket, codec })
+            Ok(UdpTunnel::Shadowsocks {
+                socket,
+                codec: Box::new(codec),
+            })
             }
             OutboundKind::Trojan { server, password } => {
                 let stream = transport::connect(server, stream_cfg).await?;

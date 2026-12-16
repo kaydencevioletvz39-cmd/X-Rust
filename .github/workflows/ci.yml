@@ -35,22 +35,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy --all-targets -- -D warnings
-        # The main branch (2580818) is not clippy-clean: 13 pre-existing
-        # warnings live in files owned by other branches (protocol/*,
-        # transport/ws.rs, router.rs, core.rs enum sizes) plus 4
-        # clippy::let_unit_value hits in tests/integration.rs. They are allowed
-        # here so this gate fails on *new* warnings only; remove the -A flags
-        # as the owning branches clean their files up.
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings \
-            -A clippy::large_enum_variant \
-            -A clippy::io_other_error \
-            -A clippy::type_complexity \
-            -A clippy::bool_comparison \
-            -A clippy::manual_abs_diff \
-            -A clippy::needless_bool \
-            -A clippy::useless_conversion \
-            -A clippy::let_unit_value
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test and build (${{ matrix.os }})
@@ -127,6 +112,13 @@ jobs:
         env:
           XRUST_BIN: target/debug/x-rust
         run: python3 tests/xray_interop.py --version 26.11.9 --xray-bin-26.11.9 "$XRAY_BIN_26_11_9" p1-
+      # The P2 block runs against the first selected kernel above, so the
+      # Xray-26-only XHTTP modes (incl. stream-up/stream-one, now both
+      # directions) are covered explicitly against 26.11.9.
+      - name: Interop XHTTP cases against Xray 26.11.9 (both directions)
+        env:
+          XRUST_BIN: target/debug/x-rust
+        run: python3 tests/xray_interop.py --version 26.11.9 --xray-bin-26.11.9 "$XRAY_BIN_26_11_9" xhttp
       - uses: actions/upload-artifact@v4
         if: always()
         with:

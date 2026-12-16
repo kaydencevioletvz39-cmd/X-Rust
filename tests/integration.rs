@@ -344,7 +344,7 @@ async fn run_case(
     let payload: Vec<u8> = (0..120_000u32)
         .map(|i| ((i * 31 + 7) % 251) as u8)
         .collect();
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         let stream = socks_connect(proxy_addr, echo_addr).await?;
         let (mut reader, mut writer) = stream.into_split();
         let sent = payload.clone();
@@ -365,7 +365,6 @@ async fn run_case(
     .await
     .map_err(|_| anyhow::anyhow!("{name} timed out"))?
     .with_context(|| format!("case {name}"))?;
-    let _ = result;
 
     client_running.shutdown().await;
     server_running.shutdown().await;
@@ -403,14 +402,13 @@ async fn run_udp_case(
         .with_context(|| format!("start UDP client for {name}"))?;
     let proxy_addr = client_running.addrs[0];
     let payload: Vec<u8> = (0..137u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
-    let result = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(10),
         socks_udp_echo(proxy_addr, echo_addr, &payload),
     )
     .await
     .map_err(|_| anyhow::anyhow!("{name} timed out"))?
     .with_context(|| format!("UDP case {name}"))?;
-    let _ = result;
 
     client_running.shutdown().await;
     server_running.shutdown().await;
