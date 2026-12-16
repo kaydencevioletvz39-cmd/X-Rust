@@ -2280,6 +2280,7 @@ impl Instance {
                                 source: Some(peer),
                                 protocol: None,
                                 user: None,
+                                local: None,
                             },
                             )
                             .await
@@ -2623,6 +2624,7 @@ impl Instance {
                             source: None,
                             protocol: None,
                             user: email.clone(),
+                            local: None,
                         },
                     )
                     .await
@@ -2953,6 +2955,7 @@ impl Instance {
                     source: peer,
                     protocol: sniff_protocol,
                     user: email.clone(),
+                    local,
                 },
             )
             .await
@@ -3163,6 +3166,7 @@ impl Instance {
                                     source: Some(peer),
                                     protocol: None,
                                     user: decoded.email.clone(),
+                                    local: None,
                                 },
                             )
                             .await

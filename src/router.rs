@@ -307,6 +307,12 @@ struct CompiledRule {
     users: Vec<String>,
     user_regexps: Vec<Regex>,
     user_field: bool,
+    source_ports: Vec<(u16, u16)>,
+    source_port_field: bool,
+    local_ips: Vec<IpMatcher>,
+    local_ip_field: bool,
+    local_ports: Vec<(u16, u16)>,
+    local_port_field: bool,
     ports: Vec<(u16, u16)>,
     port_field: bool,
     network: String,
@@ -320,6 +326,8 @@ struct CompiledRule {
 pub struct RouteContext {
     /// Source/peer address of the inbound connection, when known.
     pub source: Option<SocketAddr>,
+    /// Local address of the accepted inbound socket, when known.
+    pub local: Option<SocketAddr>,
     /// Sniffed content protocol (`http` / `tls`), when sniffing is enabled.
     pub protocol: Option<&'static str>,
     /// Authenticated user's email, when the inbound reported one.
@@ -382,6 +390,9 @@ impl CompiledRule {
         let source_raw = extra.remove("source").or_else(|| extra.remove("sourceIP"));
         let protocol_raw = extra.remove("protocol");
         let user_raw = extra.remove("user");
+        let source_port_raw = extra.remove("sourcePort");
+        let local_ip_raw = extra.remove("localIP");
+        let local_port_raw = extra.remove("localPort");
         let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
@@ -389,7 +400,7 @@ impl CompiledRule {
             .collect();
         if !unsupported.is_empty() {
             bail!(
-                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, protocol, user, port, network, inboundTag, outboundTag)",
+                "routing rule uses unsupported field(s): {} (supported: domain, ip, source, sourcePort, localIP, localPort, protocol, user, port, network, inboundTag, outboundTag)",
                 unsupported.join(", ")
             );
         }
@@ -453,6 +464,31 @@ impl CompiledRule {
             }
         }
         let user_field = !users.is_empty() || !user_regexps.is_empty();
+        let source_port_field = source_port_raw.is_some();
+        let source_ports = match &source_port_raw {
+            Some(v) => parse_port_ranges(v)?,
+            None => Vec::new(),
+        };
+        let local_ip_field = local_ip_raw.is_some();
+        let mut local_ips = Vec::new();
+        if let Some(raw) = local_ip_raw {
+            match &raw {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            local_ips.extend(compiler.ip_matchers(s)?);
+                        }
+                    }
+                }
+                Value::String(s) => local_ips.extend(compiler.ip_matchers(s)?),
+                _ => bail!("localIP must be a string or array of IP/CIDR/geoip rules"),
+            }
+        }
+        let local_port_field = local_port_raw.is_some();
+        let local_ports = match &local_port_raw {
+            Some(v) => parse_port_ranges(v)?,
+            None => Vec::new(),
+        };
         if rule.domain.is_empty()
             && rule.ip.is_empty()
             && rule.port.is_none()
@@ -461,9 +497,12 @@ impl CompiledRule {
             && !source_field
             && !protocol_field
             && !user_field
+            && !source_port_field
+            && !local_ip_field
+            && !local_port_field
         {
             bail!(
-                "routing rule has no supported condition (domain, ip, source, protocol, user, port, network or inboundTag); \
+                "routing rule has no supported condition (domain, ip, source, sourcePort, localIP, localPort, protocol, user, port, network or inboundTag); \
                  a rule without conditions would match all traffic"
             );
         }
@@ -494,6 +533,12 @@ impl CompiledRule {
             users,
             user_regexps,
             user_field,
+            source_ports,
+            source_port_field,
+            local_ips,
+            local_ip_field,
+            local_ports,
+            local_port_field,
             ports,
             port_field,
             network: rule.network.to_ascii_lowercase(),
@@ -525,6 +570,38 @@ impl CompiledRule {
                 return false;
             };
             if !self.sources.iter().any(|m| m.matches(ip)) {
+                return false;
+            }
+        }
+        if self.source_port_field {
+            let Some(port) = ctx.source.map(|s| s.port()) else {
+                return false;
+            };
+            if !self
+                .source_ports
+                .iter()
+                .any(|(a, b)| port >= *a && port <= *b)
+            {
+                return false;
+            }
+        }
+        if self.local_ip_field {
+            let Some(ip) = ctx.local.map(|s| s.ip()) else {
+                return false;
+            };
+            if !self.local_ips.iter().any(|m| m.matches(ip)) {
+                return false;
+            }
+        }
+        if self.local_port_field {
+            let Some(port) = ctx.local.map(|s| s.port()) else {
+                return false;
+            };
+            if !self
+                .local_ports
+                .iter()
+                .any(|(a, b)| port >= *a && port <= *b)
+            {
                 return false;
             }
         }
@@ -903,6 +980,7 @@ mod tests {
             source: Some("192.168.1.5:1234".parse().unwrap()),
             protocol: None,
             user: None,
+            local: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -913,6 +991,7 @@ mod tests {
             source: Some("10.0.0.1:1234".parse().unwrap()),
             protocol: None,
             user: None,
+            local: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &other)
@@ -939,6 +1018,7 @@ mod tests {
             source: None,
             protocol: Some("http1"),
             user: None,
+            local: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -955,6 +1035,7 @@ mod tests {
             source: None,
             protocol: Some("tls"),
             user: None,
+            local: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &tls)
@@ -1255,6 +1336,7 @@ mod tests {
             source: None,
             protocol: None,
             user: email.map(str::to_owned),
+            local: None,
         };
         for email in ["alice@example.com", "bob@example.org"] {
             assert_eq!(
@@ -1286,5 +1368,89 @@ mod tests {
         };
         bad.extra.insert("user".into(), json!(["regexp:("]));
         assert!(Router::new(&routing("AsIs", vec![bad]), "proxy".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn source_port_and_local_address_rules_match() {
+        let make = |key: &str, value: serde_json::Value| -> Router {
+            let mut rule = RoutingRule {
+                outbound_tag: Some("block".into()),
+                ..Default::default()
+            };
+            rule.extra.insert(key.into(), value);
+            Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap()
+        };
+        let ctx = |source: Option<&str>, local: Option<&str>| RouteContext {
+            source: source.map(|s| s.parse().unwrap()),
+            local: local.map(|s| s.parse().unwrap()),
+            protocol: None,
+            user: None,
+        };
+        let src = Some("1.2.3.4:1500");
+        let loc = Some("192.168.1.20:8443");
+
+        let r = make("sourcePort", json!("1234-1600"));
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx(src, loc))
+                .await,
+            "block"
+        );
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx(Some("1.2.3.4:1000"), loc)
+            )
+            .await,
+            "proxy"
+        );
+
+        let r = make("localIP", json!(["192.168.0.0/16"]));
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx(src, loc))
+                .await,
+            "block"
+        );
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx(src, Some("10.0.0.1:8443"))
+            )
+            .await,
+            "proxy"
+        );
+
+        let r = make("localPort", json!(8443));
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx(src, loc))
+                .await,
+            "block"
+        );
+        assert_eq!(
+            r.select_async_with(
+                &target("example.com", 80),
+                "in",
+                &ctx(src, Some("192.168.1.20:443"))
+            )
+            .await,
+            "proxy"
+        );
+
+        // Without the corresponding connection context the rule never matches.
+        for key in ["sourcePort", "localIP", "localPort"] {
+            let value = match key {
+                "sourcePort" => json!("1234-1600"),
+                "localIP" => json!(["192.168.0.0/16"]),
+                _ => json!(8443),
+            };
+            let r = make(key, value);
+            assert_eq!(
+                r.select_async_with(&target("example.com", 80), "in", &ctx(None, None))
+                    .await,
+                "proxy",
+                "{key}"
+            );
+        }
     }
 }

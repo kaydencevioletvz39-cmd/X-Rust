@@ -66,6 +66,8 @@
 - `domain`：`domain:` / `full:` / `keyword:` / 裸域名 / `regexp:` / `dotless:` / `geosite:CODE[@attr...]`
 - `ip`：CIDR、单个 IP、`geoip:CODE`（`!` 前缀反转）
 - `source` / `sourceIP`：入站源 IP，语法与 `ip` 相同（`!` 反转）
+- `sourcePort`：入站连接源端口（数字、范围或数组）
+- `localIP` / `localPort`：入站监听侧地址与端口，语法分别与 `ip` / `port` 相同
 - `protocol`：嗅探出的内容协议前缀（`http` 可命中 `http1`，`tls` 命中 TLS；需开启 sniffing）
 - `user`：已认证用户的 email（精确匹配或 `regexp:` 正则；无认证用户时不命中）
 - `port`：数字、`80,443,8000-9000`、数组
@@ -375,7 +377,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **149 passed**（含 geosite/geoip 解析、source 路由、protocol 路由、user 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --lib` | **150 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user 路由、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
 | `cargo test --test integration` | **37 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
