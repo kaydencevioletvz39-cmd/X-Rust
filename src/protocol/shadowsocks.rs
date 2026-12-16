@@ -1903,6 +1903,11 @@ pub struct SsInbound {
     /// Live user tables: users from the configuration plus users added at
     /// runtime through the P4 `HandlerService.AddUser` path.
     dynamic: SsDynamicUsers,
+    /// Method used for users added without an explicit method: the inbound's
+    /// single configured method (single-user inbounds, Shadowsocks 2022
+    /// multi-user, relay, and classic AEAD lists whose users all share one
+    /// method). `None` for classic AEAD lists that mix methods.
+    default_method: Option<SsMethod>,
 }
 
 #[derive(Default)]
@@ -1924,6 +1929,18 @@ fn email_opt(email: &str) -> Option<String> {
 impl SsInbound {
     /// Builds an inbound around the given live user tables.
     fn with_users(mode: SsInboundMode, classic: Vec<ClassicUser>, s2022: Vec<Ss2022User>) -> Self {
+        let default_method = match &mode {
+            // A classic AEAD list has a default only when every user uses the
+            // same method; a mixed list needs the method on every AddUser.
+            SsInboundMode::ClassicAead => classic
+                .first()
+                .map(|user| user.method)
+                .filter(|first| classic.iter().all(|user| user.method == *first)),
+            SsInboundMode::ClassicStream { method, .. }
+            | SsInboundMode::Ss2022Single { method, .. }
+            | SsInboundMode::Ss2022Multi { method, .. }
+            | SsInboundMode::Ss2022Relay { method, .. } => Some(*method),
+        };
         Self {
             mode,
             replay: Mutex::new(HashMap::new()),
@@ -1932,6 +1949,7 @@ impl SsInbound {
                 classic_aead: RwLock::new(classic),
                 s2022_multi: RwLock::new(s2022),
             },
+            default_method,
         }
     }
 
@@ -2102,18 +2120,26 @@ impl SsInbound {
     /// Adds a dynamic user (P4 `HandlerService.AddUser`). Supported on
     /// classic AEAD multi-user inbounds (AEAD-2017 methods) and Shadowsocks
     /// 2022 multi-user inbounds (AES methods, `user.method` must match or be
-    /// omitted). `user.secret` is the password / user PSK.
+    /// omitted). `user.secret` is the password / user PSK. On a classic AEAD
+    /// inbound a request without `user.method` (XrayR-rs sends only `password`
+    /// plus an optional `cipher_type` for `shadowsocks.Account`) uses the
+    /// inbound's single configured method.
     pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
         match &self.mode {
             SsInboundMode::ClassicAead => {
-                let method_name = user
-                    .method
-                    .as_deref()
-                    .context("Shadowsocks classic multi-user requires a method")?;
-                let method = SsMethod::parse(method_name)?;
+                let method = match user.method.as_deref() {
+                    Some(name) => SsMethod::parse(name)?,
+                    None => self
+                        .default_method
+                        .context("Shadowsocks classic multi-user requires a method")?,
+                };
                 if !method.is_aead_2017() {
+                    let requested = user
+                        .method
+                        .clone()
+                        .unwrap_or_else(|| format!("{method:?}"));
                     bail!(
-                        "Shadowsocks classic multi-user only supports AEAD-2017 methods (got \"{method_name}\")"
+                        "Shadowsocks classic multi-user only supports AEAD-2017 methods (got \"{requested}\")"
                     );
                 }
                 let key = master_key(method, &user.secret)?;
@@ -2831,6 +2857,17 @@ mod tests {
         }
     }
 
+    /// A user as XrayR-rs sends it for `shadowsocks.Account` without a
+    /// `cipher_type`: only `email` and `password`.
+    fn dynamic_without_method(email: &str, secret: &str) -> DynamicUser {
+        DynamicUser {
+            email: email.to_owned(),
+            secret: secret.to_owned(),
+            flow: None,
+            method: None,
+        }
+    }
+
     #[tokio::test]
     async fn classic_aead_accept_reports_the_matched_users_email() {
         let inbound = SsInbound::new_multi_with_emails(&[
@@ -3055,5 +3092,118 @@ mod tests {
         let accepted = stream.accept(server).await.unwrap();
         assert_eq!(accepted.target, test_target());
         assert_eq!(accepted.email, None);
+    }
+
+    #[tokio::test]
+    async fn classic_add_user_without_method_uses_the_inbound_method() {
+        // Single-user classic AEAD inbound: `new` records the default method.
+        let inbound = SsInbound::new(SsMethod::Aes128Gcm, "initial-password").unwrap();
+        inbound
+            .add_user(
+                "in",
+                &dynamic_without_method("noname@example.com", "dynamic-password"),
+            )
+            .unwrap();
+        assert!(inbound
+            .user_emails("in")
+            .contains(&"noname@example.com".to_string()));
+
+        // The user authenticates with the inbound's method (aes-128-gcm) and
+        // is attributed to its email over TCP...
+        let (client, server) = duplex_pair();
+        let mut ss = connect(
+            client,
+            SsMethod::Aes128Gcm,
+            "dynamic-password",
+            &test_target(),
+        )
+        .await
+        .unwrap();
+        ss.flush().await.unwrap();
+        let accepted = inbound.accept(server).await.unwrap();
+        assert_eq!(accepted.target, test_target());
+        assert_eq!(accepted.email.as_deref(), Some("noname@example.com"));
+
+        // ...and over UDP.
+        let key = master_key(SsMethod::Aes128Gcm, "dynamic-password").unwrap();
+        let packet = classic_udp_seal(SsMethod::Aes128Gcm, &key, &test_target(), b"hi").unwrap();
+        let decoded = inbound
+            .decode_udp_packet("127.0.0.1:1234".parse().unwrap(), &packet)
+            .unwrap();
+        assert_eq!(decoded.payload, b"hi");
+        assert_eq!(decoded.email.as_deref(), Some("noname@example.com"));
+
+        // A classic list whose users all share one method also has a default.
+        let uniform = SsInbound::new_multi(&[
+            (SsMethod::Aes256Gcm, "first-password".to_string()),
+            (SsMethod::Aes256Gcm, "second-password".to_string()),
+        ])
+        .unwrap();
+        uniform
+            .add_user(
+                "in",
+                &dynamic_without_method("uniform@example.com", "uniform-password"),
+            )
+            .unwrap();
+        assert!(uniform
+            .user_emails("in")
+            .contains(&"uniform@example.com".to_string()));
+        let (client, server) = duplex_pair();
+        let mut ss = connect(
+            client,
+            SsMethod::Aes256Gcm,
+            "uniform-password",
+            &test_target(),
+        )
+        .await
+        .unwrap();
+        ss.flush().await.unwrap();
+        let accepted = uniform.accept(server).await.unwrap();
+        assert_eq!(accepted.email.as_deref(), Some("uniform@example.com"));
+    }
+
+    #[tokio::test]
+    async fn classic_add_user_without_method_needs_one_inbound_method() {
+        // A classic list that mixes methods has no default to fall back to.
+        let mixed = SsInbound::new_multi_with_emails(&[
+            (
+                SsMethod::Aes128Gcm,
+                "first-password".to_string(),
+                "first@example.com".to_string(),
+            ),
+            (
+                SsMethod::Aes256Gcm,
+                "second-password".to_string(),
+                "second@example.com".to_string(),
+            ),
+        ])
+        .unwrap();
+        let err = mixed
+            .add_user("in", &dynamic_without_method("x@example.com", "x-password"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires a method"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!mixed
+            .user_emails("in")
+            .contains(&"x@example.com".to_string()));
+
+        // An explicit method still works on the mixed-method inbound.
+        mixed
+            .add_user("in", &dynamic("y@example.com", "y-password", "aes-256-gcm"))
+            .unwrap();
+        assert!(mixed
+            .user_emails("in")
+            .contains(&"y@example.com".to_string()));
+
+        // A non-AEAD-2017 explicit method is still rejected.
+        let err = mixed
+            .add_user("in", &dynamic("z@example.com", "z-password", "aes-128-cfb"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("AEAD-2017"),
+            "unexpected error: {err:#}"
+        );
     }
 }

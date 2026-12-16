@@ -656,9 +656,9 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                     crate::transport::vision::normalize_flow(flow)?.to_owned(),
                 ));
             }
-            if users.is_empty() {
-                bail!("VLESS inbound requires at least one client");
-            }
+            // An empty client list is allowed (like Xray): users can be added
+            // at runtime through `HandlerService.AlterInbound` / AddUser. An
+            // empty user table rejects every connection until then.
             InboundKind::Vless(Arc::new(VlessInbound::new_with_users(users)))
         }
         "vmess" => {
@@ -668,9 +668,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                 let email = json_str(client, "email").unwrap_or("").to_owned();
                 users.push((vless::parse_uuid(id)?, email));
             }
-            if users.is_empty() {
-                bail!("VMess inbound requires at least one client");
-            }
+            // Empty client list is allowed; users can be added via AddUser.
             InboundKind::Vmess(Arc::new(VmessInbound::new_with_users(users)))
         }
         "trojan" => {
@@ -685,9 +683,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
                 let email = json_str(client, "email").unwrap_or("").to_owned();
                 users.push((pw.to_owned(), email));
             }
-            if users.is_empty() {
-                bail!("Trojan inbound requires at least one client");
-            }
+            // Empty client list is allowed; users can be added via AddUser.
             InboundKind::Trojan(Arc::new(TrojanInbound::new_with_users(users)))
         }
         "shadowsocks" | "ss" => {

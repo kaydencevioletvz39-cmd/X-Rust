@@ -470,26 +470,54 @@ fn decode_account(
 ) -> Result<(String, Option<String>, Option<String>)> {
     let mut secret = String::new();
     let mut second: Option<String> = None;
+    let mut cipher_type: Option<u64> = None;
     let mut reader = Reader::new(value);
     while let Some((field, wire)) = reader.next_field()? {
-        if let WireValue::Bytes(bytes) = wire {
-            match field {
-                1 => secret = String::from_utf8_lossy(bytes).into_owned(),
-                2 => second = Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => {}
+        match (field, wire) {
+            (1, WireValue::Bytes(bytes)) => secret = String::from_utf8_lossy(bytes).into_owned(),
+            (2, WireValue::Bytes(bytes)) => {
+                second = Some(String::from_utf8_lossy(bytes).into_owned())
             }
+            (2, WireValue::Varint(value)) => cipher_type = Some(value),
+            _ => {}
         }
     }
     if secret.is_empty() {
         bail!("account protobuf \"{type_url}\" has no credential in field 1");
     }
     let is_vless = type_url.contains("vless");
+    let is_shadowsocks_2022 = type_url.contains("shadowsocks_2022");
+    let is_shadowsocks = type_url.contains("shadowsocks");
     let (flow, method) = if is_vless {
         (second, None)
+    } else if is_shadowsocks_2022 {
+        // `xray.proxy.shadowsocks_2022.User { string key = 1; string email = 2;
+        // int32 level = 3; }`: field 2 is the email, not a cipher name.
+        (None, None)
+    } else if is_shadowsocks {
+        // `xray.proxy.shadowsocks.Account { string password = 1;
+        // CipherType cipher_type = 2; bool iv_check = 3; }`: map the enum to a
+        // method name; unknown values are left to the inbound's default method.
+        (
+            None,
+            cipher_type.and_then(shadowsocks_method_from_cipher_type),
+        )
     } else {
         (None, second)
     };
     Ok((secret, flow, method))
+}
+
+/// Maps Xray's `CipherType` enum (shadowsocks config.proto) to a method name.
+fn shadowsocks_method_from_cipher_type(cipher_type: u64) -> Option<String> {
+    let name = match cipher_type {
+        5 => "aes-128-gcm",
+        6 => "aes-256-gcm",
+        7 => "chacha20-ietf-poly1305",
+        8 => "xchacha20-ietf-poly1305",
+        _ => return None,
+    };
+    Some(name.to_owned())
 }
 
 /// Decodes `AlterInboundRequest { string tag = 1; google.protobuf.Any

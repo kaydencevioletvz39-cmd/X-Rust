@@ -166,6 +166,25 @@ def _is_port_conflict(error):
     return any(marker in text for marker in _PORT_BUSY_MARKERS)
 
 
+def _run_with_port_retry(fn, label=None, attempts=3):
+    """Runs ``fn()``; retries with fresh ports when a bind conflict happens.
+
+    The legacy P1/P2/P3 blocks build their own configs (with new ports) inside
+    ``fn``, so retrying the whole case is the simplest recovery from a port
+    race between ``free_port()`` and the kernel binding the port.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as e:
+            if attempt < attempts and _is_port_conflict(e):
+                suffix = f" {label}" if label else ""
+                print(f"RETRY{suffix} {attempt}/{attempts - 1} (port race)")
+                continue
+            raise
+    return None
+
+
 class Echo:
     def __init__(self):
         self.listener = socket.socket()
@@ -1165,7 +1184,10 @@ def run_p1_cases():
     failures = []
     for name, protocol, s, c, srv_stream, cli_stream, directions in selected_cases:
         try:
-            p1_case(name, protocol, s, c, srv_stream, cli_stream, directions)
+            _run_with_port_retry(
+                lambda: p1_case(name, protocol, s, c, srv_stream, cli_stream, directions),
+                label=name,
+            )
         except Exception as e:
             failures.append((name, e))
             print("FAIL")
@@ -1414,7 +1436,10 @@ def p2_main():
     failures = []
     for name, protocol, s, c, srv_stream, cli_stream, direction in cases:
         try:
-            p2_case(name, protocol, s, c, srv_stream, cli_stream, major, direction)
+            _run_with_port_retry(
+                lambda: p2_case(name, protocol, s, c, srv_stream, cli_stream, major, direction),
+                label=name,
+            )
         except Exception as e:
             failures.append((name, e))
             print("FAIL")
@@ -1766,7 +1791,9 @@ def main_p3():
     failures = []
     for name, protocol, s, c, t, m, udp in cases:
         try:
-            case_p3(name, protocol, s, c, t, mux=m, udp=udp)
+            _run_with_port_retry(
+                lambda: case_p3(name, protocol, s, c, t, mux=m, udp=udp), label=name
+            )
         except Exception as e:
             failures.append((name, e))
             print("FAIL")
@@ -1782,7 +1809,10 @@ def main_p3():
         if filters and not any(f in name for f in filters):
             continue
         try:
-            relay_case_p3(name, method, key_len, relay_is_xrust, udp)
+            _run_with_port_retry(
+                lambda: relay_case_p3(name, method, key_len, relay_is_xrust, udp),
+                label=name,
+            )
         except Exception as e:
             failures.append((name, e))
             print("FAIL")
@@ -1796,7 +1826,10 @@ def main_p3():
             if filters and not any(f in name for f in filters):
                 continue
             try:
-                vless_encryption_case_p3(name, decryption, encryption)
+                _run_with_port_retry(
+                    lambda: vless_encryption_case_p3(name, decryption, encryption),
+                    label=name,
+                )
             except Exception as e:
                 failures.append((name, e))
                 print("FAIL")
@@ -1817,7 +1850,12 @@ def main_p3():
             if filters and not any(f in name for f in filters):
                 continue
             try:
-                case_p3(name, "vmess", vmess_server, vmess_none_client, "tcp", mux=None, udp=udp)
+                _run_with_port_retry(
+                    lambda: case_p3(
+                        name, "vmess", vmess_server, vmess_none_client, "tcp", mux=None, udp=udp
+                    ),
+                    label=name,
+                )
             except Exception as e:
                 failures.append((name, e))
                 print("FAIL")

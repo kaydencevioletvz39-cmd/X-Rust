@@ -1432,6 +1432,394 @@ async fn mux_udp_substream_traffic_is_attributed_to_the_user() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// XrayR-rs flow: empty `clients` + runtime AddUser, and gRPC AlterInbound
+// with XrayR-rs style account protobufs.
+// ---------------------------------------------------------------------------
+
+/// Runs one SOCKS -> echo round trip and reports whether it succeeded.
+async fn try_echo(
+    proxy: std::net::SocketAddr,
+    echo: std::net::SocketAddr,
+    payload: &[u8],
+) -> Result<bool> {
+    let attempt = async {
+        let mut stream = socks_connect(proxy, echo).await?;
+        stream.write_all(payload).await?;
+        let mut got = vec![0u8; payload.len()];
+        stream.read_exact(&mut got).await?;
+        anyhow::ensure!(got == payload, "echoed payload differs");
+        Ok::<_, anyhow::Error>(())
+    };
+    Ok(matches!(
+        tokio::time::timeout(Duration::from_secs(8), attempt).await,
+        Ok(Ok(()))
+    ))
+}
+
+/// Starts a client instance with a SOCKS inbound and one outbound.
+async fn start_socks_client(outbound: Value) -> Result<x_rust::core::Running> {
+    let (_, client) = start(json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [outbound]
+    }))
+    .await?;
+    Ok(client)
+}
+
+/// `HandlerService.AlterInbound` with `AddUserOperation` (XrayR-rs style).
+async fn grpc_add_user(
+    api_port: u16,
+    tag: &str,
+    email: &str,
+    account_type_url: &str,
+    account_value: &[u8],
+) -> Result<u32> {
+    let user = x_rust::api::proto::encode_user(email, 0, account_type_url, account_value);
+    let operation = x_rust::api::proto::encode_add_user_operation(&user);
+    let request = x_rust::api::proto::encode_alter_inbound_request(
+        tag,
+        "type.googleapis.com/xray.app.proxyman.command.AddUserOperation",
+        &operation,
+    );
+    let (status, _) = grpc_call(
+        api_port,
+        "/xray.app.proxyman.command.HandlerService/AlterInbound",
+        &request,
+    )
+    .await?;
+    Ok(status)
+}
+
+/// `HandlerService.AlterInbound` with `RemoveUserOperation`.
+async fn grpc_remove_user(api_port: u16, tag: &str, email: &str) -> Result<u32> {
+    let operation = x_rust::api::proto::encode_remove_user_operation(email);
+    let request = x_rust::api::proto::encode_alter_inbound_request(
+        tag,
+        "type.googleapis.com/xray.app.proxyman.command.RemoveUserOperation",
+        &operation,
+    );
+    let (status, _) = grpc_call(
+        api_port,
+        "/xray.app.proxyman.command.HandlerService/AlterInbound",
+        &request,
+    )
+    .await?;
+    Ok(status)
+}
+
+fn user_uplink(instance: &Arc<Instance>, email: &str) -> u64 {
+    instance
+        .stats()
+        .get(&x_rust::stats::user_uplink(email))
+        .unwrap_or(0)
+}
+
+fn user_downlink(instance: &Arc<Instance>, email: &str) -> u64 {
+    instance
+        .stats()
+        .get(&x_rust::stats::user_downlink(email))
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_client_inbounds_accept_runtime_users() -> Result<()> {
+    use x_rust::protocol::users::DynamicUser;
+
+    let echo = echo_server().await?;
+    let payload = user_payload(23);
+
+    // VLESS with `clients: []`: the table starts empty, so every connection
+    // is rejected until a user is added at runtime.
+    let vless_in = vless_inbound(json!([]), json!({"network": "tcp"}));
+    let rig = start_user_rig("empty-vless", vless_in, |p| vless_outbound(p, USER_A_UUID)).await?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "an empty VLESS user table must reject connections"
+    );
+    rig.instance.add_user(
+        "in",
+        &DynamicUser {
+            email: USER_A.into(),
+            secret: USER_A_UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert!(
+        try_echo(rig.proxy(), echo, &payload).await?,
+        "a VLESS user added at runtime must pass"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        rig.user_up(USER_A) >= payload.len() as u64,
+        "runtime VLESS user uplink {}",
+        rig.user_up(USER_A)
+    );
+    let access = rig.access();
+    let line = access
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("no accepted line in access log: {access:?}"));
+    assert!(
+        line.ends_with(&format!("email: {USER_A}")),
+        "runtime VLESS user access log line: {line}"
+    );
+    rig.instance.remove_user("in", USER_A)?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "a removed VLESS user must be rejected"
+    );
+    rig.shutdown().await;
+
+    // VMess with `clients: []`.
+    let vmess_in = vmess_inbound(json!([]));
+    let rig = start_user_rig("empty-vmess", vmess_in, |p| vmess_outbound(p, USER_A_UUID)).await?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "an empty VMess user table must reject connections"
+    );
+    rig.instance.add_user(
+        "in",
+        &DynamicUser {
+            email: USER_A.into(),
+            secret: USER_A_UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert!(
+        try_echo(rig.proxy(), echo, &payload).await?,
+        "a VMess user added at runtime must pass"
+    );
+    rig.instance.remove_user("in", USER_A)?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "a removed VMess user must be rejected"
+    );
+    rig.shutdown().await;
+
+    // Trojan with `clients: []` (TLS).
+    let trojan_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": []},
+        "streamSettings": tls_server_stream()
+    });
+    let rig = start_user_rig("empty-trojan", trojan_in, |p| {
+        trojan_outbound(p, "runtime-trojan-password")
+    })
+    .await?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "an empty Trojan user table must reject connections"
+    );
+    rig.instance.add_user(
+        "in",
+        &DynamicUser {
+            email: USER_A.into(),
+            secret: "runtime-trojan-password".into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    assert!(
+        try_echo(rig.proxy(), echo, &payload).await?,
+        "a Trojan user added at runtime must pass"
+    );
+    rig.instance.remove_user("in", USER_A)?;
+    assert!(
+        !try_echo(rig.proxy(), echo, &payload).await?,
+        "a removed Trojan user must be rejected"
+    );
+    rig.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grpc_alter_inbound_add_user_for_xrayr_style_accounts() -> Result<()> {
+    use x_rust::api::proto;
+
+    let dir = temp_dir("grpc-adduser");
+    let access = dir.join("access.log");
+    let cfg = json!({
+        "log": {"loglevel": "warning", "access": access.to_string_lossy()},
+        "api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
+        "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+        "inbounds": [
+            {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {}},
+            // VLESS over TLS with `clients: []`; the account carries a flow.
+            {"tag": "vless-in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+             "settings": {"clients": [], "decryption": "none"}, "streamSettings": tls_server_stream()},
+            {"tag": "vmess-in", "listen": "127.0.0.1", "port": 0, "protocol": "vmess",
+             "settings": {"clients": []}, "streamSettings": {"network": "tcp"}},
+            {"tag": "trojan-in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+             "settings": {"clients": []}, "streamSettings": tls_server_stream()},
+            // Classic Shadowsocks: single-method placeholder config.
+            {"tag": "ss-in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+             "settings": {"method": "aes-128-gcm", "password": "placeholder-ss-password"}},
+            // Shadowsocks 2022 multi-user: one placeholder user.
+            {"tag": "ss2022-in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+             "settings": {"method": "2022-blake3-aes-128-gcm", "password": "AAECAwQFBgcICQoLDA0ODw==",
+                 "clients": [{"password": "EBESExQVFhcYGRobHB0eHw==", "email": "placeholder@example.com"}]}}
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    });
+    let (instance, server) = start(cfg).await?;
+    let ports: Vec<u16> = server.addrs.iter().map(|a| a.port()).collect();
+    let api_port = ports[0];
+    let echo = echo_server().await?;
+    let payload = user_payload(19);
+    let expected = payload.len() as u64;
+
+    // VLESS: Account { id, flow = xtls-rprx-vision } over TLS.
+    let (vless_type, vless_account) =
+        proto::encode_account("vless", USER_A_UUID, Some("xtls-rprx-vision"));
+    let vless_client = start_socks_client(json!({
+        "tag": "proxy", "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": ports[1],
+            "users": [{"id": USER_A_UUID, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+        "streamSettings": tls_client_stream()
+    }))
+    .await?;
+    assert_eq!(
+        grpc_add_user(api_port, "vless-in", USER_A, &vless_type, &vless_account).await?,
+        0,
+        "VLESS AddUser must succeed"
+    );
+    assert!(
+        try_echo(vless_client.addrs[0], echo, &payload).await?,
+        "VLESS user added through gRPC (with flow) must echo"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(user_uplink(&instance, USER_A) >= expected);
+    assert!(user_downlink(&instance, USER_A) >= expected);
+    assert_eq!(grpc_remove_user(api_port, "vless-in", USER_A).await?, 0);
+    assert!(
+        !try_echo(vless_client.addrs[0], echo, &payload).await?,
+        "a VLESS user removed through gRPC must be rejected"
+    );
+    vless_client.shutdown().await;
+
+    // VMess: Account { id }.
+    let (vmess_type, vmess_account) = proto::encode_account("vmess", USER_B_UUID, None);
+    let vmess_client = start_socks_client(vmess_outbound(ports[2], USER_B_UUID)).await?;
+    assert_eq!(
+        grpc_add_user(api_port, "vmess-in", USER_B, &vmess_type, &vmess_account).await?,
+        0
+    );
+    assert!(
+        try_echo(vmess_client.addrs[0], echo, &payload).await?,
+        "VMess user added through gRPC must echo"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(user_uplink(&instance, USER_B) >= expected);
+    assert_eq!(grpc_remove_user(api_port, "vmess-in", USER_B).await?, 0);
+    assert!(!try_echo(vmess_client.addrs[0], echo, &payload).await?);
+    vmess_client.shutdown().await;
+
+    // Trojan: Account { password }.
+    let (trojan_type, trojan_account) =
+        proto::encode_account("trojan", "runtime-trojan-password", None);
+    let trojan_client =
+        start_socks_client(trojan_outbound(ports[3], "runtime-trojan-password")).await?;
+    assert_eq!(
+        grpc_add_user(api_port, "trojan-in", USER_A, &trojan_type, &trojan_account).await?,
+        0
+    );
+    assert!(
+        try_echo(trojan_client.addrs[0], echo, &payload).await?,
+        "Trojan user added through gRPC must echo"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(user_uplink(&instance, USER_A) >= expected);
+    assert_eq!(grpc_remove_user(api_port, "trojan-in", USER_A).await?, 0);
+    assert!(!try_echo(trojan_client.addrs[0], echo, &payload).await?);
+    trojan_client.shutdown().await;
+
+    // Shadowsocks classic: Account { password, cipher_type = 6 (aes-256-gcm) }.
+    let mut ss_account = Vec::new();
+    proto::write_string_field(1, "alice-ss-password", &mut ss_account);
+    proto::write_varint_field(2, 6, &mut ss_account);
+    let ss_client = start_socks_client(shadowsocks_outbound(
+        ports[4],
+        "aes-256-gcm",
+        "alice-ss-password",
+    ))
+    .await?;
+    assert_eq!(
+        grpc_add_user(
+            api_port,
+            "ss-in",
+            USER_A,
+            "type.googleapis.com/xray.proxy.shadowsocks.Account",
+            &ss_account
+        )
+        .await?,
+        0,
+        "Shadowsocks AddUser with cipher_type must succeed"
+    );
+    assert!(
+        try_echo(ss_client.addrs[0], echo, &payload).await?,
+        "Shadowsocks user added through gRPC (cipher_type enum) must echo"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(user_uplink(&instance, USER_A) >= expected);
+    assert_eq!(grpc_remove_user(api_port, "ss-in", USER_A).await?, 0);
+    assert!(!try_echo(ss_client.addrs[0], echo, &payload).await?);
+    ss_client.shutdown().await;
+
+    // Shadowsocks 2022: User { key = 1, email = 2, level = 3 }. Field 2 is the
+    // email, not a cipher/method name.
+    let mut ss2022_account = Vec::new();
+    proto::write_string_field(1, "ICEiIyQlJicoKSorLC0uLw==", &mut ss2022_account);
+    proto::write_string_field(2, USER_B, &mut ss2022_account);
+    proto::write_varint_field(3, 0, &mut ss2022_account);
+    let ss2022_client = start_socks_client(shadowsocks_outbound(
+        ports[5],
+        "2022-blake3-aes-128-gcm",
+        "AAECAwQFBgcICQoLDA0ODw==:ICEiIyQlJicoKSorLC0uLw==",
+    ))
+    .await?;
+    assert_eq!(
+        grpc_add_user(
+            api_port,
+            "ss2022-in",
+            USER_B,
+            "type.googleapis.com/xray.proxy.shadowsocks_2022.User",
+            &ss2022_account
+        )
+        .await?,
+        0,
+        "Shadowsocks 2022 AddUser must succeed"
+    );
+    assert!(
+        try_echo(ss2022_client.addrs[0], echo, &payload).await?,
+        "Shadowsocks 2022 user added through gRPC must echo"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        user_uplink(&instance, USER_B) >= expected,
+        "Shadowsocks 2022 dynamic user uplink {}",
+        user_uplink(&instance, USER_B)
+    );
+    let access_text = std::fs::read_to_string(&access).unwrap_or_default();
+    assert!(
+        access_text
+            .lines()
+            .any(|line| line.contains(" accepted ") && line.ends_with(&format!("email: {USER_B}"))),
+        "Shadowsocks 2022 dynamic user access log: {access_text:?}"
+    );
+    assert_eq!(grpc_remove_user(api_port, "ss2022-in", USER_B).await?, 0);
+    assert!(!try_echo(ss2022_client.addrs[0], echo, &payload).await?);
+    ss2022_client.shutdown().await;
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // policy.levels."0": handshake timeout, uplinkOnly/downlinkOnly, bufferSize
 // ---------------------------------------------------------------------------
 
