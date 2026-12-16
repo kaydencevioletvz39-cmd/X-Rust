@@ -279,7 +279,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - `finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会报错。
 - Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 - VLESS 的 `flow` 必须是 `xtls-rprx-vision`（或其 `-udp443` 后缀），且只能与 `tls`/`reality` + `tcp`/`raw` 组合。
-- VLESS 入站的 `settings.fallbacks` 支持默认项与按 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`；`xver` 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2）；非 VLESS 首字节或未知 UUID 的请求会按匹配项转发到 fallback 目标并回注首包。`name`（SNI）/`alpn` 匹配在 `check` 阶段明确报错，`xver` 大于 2 也报错；Trojan 的 `settings.fallbacks` 仍明确报错。
+- VLESS 入站的 `settings.fallbacks` 支持默认项以及按 TLS SNI（`name`）、协商 ALPN（`alpn`）与 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`；`xver` 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2）；非 VLESS 首字节或未知 UUID 的请求按最具体的匹配项转发到 fallback 目标并回注首包。`xver` 大于 2 仍报错；Trojan 的 `settings.fallbacks` 仍明确报错。
 
 ## 控制面：日志、统计与 gRPC API
 
@@ -374,8 +374,8 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **146 passed**（含 geosite/geoip 解析、source 路由、protocol 路由、domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户与动态 flow 校验单测） |
-| `cargo test --test integration` | **32 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS fallback 与 PROXY protocol） |
+| `cargo test --lib` | **147 passed**（含 geosite/geoip 解析、source 路由、protocol 路由、domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --test integration` | **33 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS fallback（含 SNI 匹配）与 PROXY protocol） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **5 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS fallbacks 校验/Trojan 拒绝） |
 | `cargo fmt --all --check` | 通过 |

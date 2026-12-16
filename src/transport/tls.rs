@@ -746,10 +746,32 @@ pub fn build_server_config_cached(
     Ok(config)
 }
 
+/// Client metadata obtained from the TLS handshake (used by VLESS fallback
+/// matching by SNI / ALPN, mirroring Xray's `ConnectionState`).
+#[derive(Clone, Debug, Default)]
+pub struct TlsClientMeta {
+    pub sni: Option<String>,
+    pub alpn: Option<String>,
+}
+
 pub async fn accept(stream: BoxStream, config: Arc<ServerConfig>) -> Result<BoxStream> {
+    Ok(accept_with_meta(stream, config).await?.0)
+}
+
+pub async fn accept_with_meta(
+    stream: BoxStream,
+    config: Arc<ServerConfig>,
+) -> Result<(BoxStream, TlsClientMeta)> {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let tls_stream = acceptor.accept(stream).await.context("TLS accept failed")?;
-    Ok(Box::new(tls_stream))
+    let (_, conn) = tls_stream.get_ref();
+    let meta = TlsClientMeta {
+        sni: conn.server_name().map(str::to_owned),
+        alpn: conn
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned()),
+    };
+    Ok((Box::new(tls_stream), meta))
 }
 
 #[cfg(test)]

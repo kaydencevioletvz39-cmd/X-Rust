@@ -615,6 +615,10 @@ fn reject_fallbacks(protocol: &str, settings: &Value) -> Result<()> {
 /// One parsed entry of VLESS `settings.fallbacks`.
 #[derive(Clone, Debug)]
 struct VlessFallback {
+    /// SNI (server name) to match; empty matches any.
+    name: String,
+    /// Negotiated ALPN to match; empty matches any.
+    alpn: String,
     /// Exact HTTP path to match; empty means the default entry.
     path: String,
     dest: Target,
@@ -681,14 +685,8 @@ fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
                 bail!("fallbacks[{idx}] has unsupported field \"{key}\"");
             }
         }
-        let name = json_str(entry, "name").unwrap_or("");
-        if !name.is_empty() {
-            bail!("fallbacks[{idx}].name is not supported by this build (SNI-based fallback matching is not implemented)");
-        }
-        let alpn = json_str(entry, "alpn").unwrap_or("");
-        if !alpn.is_empty() {
-            bail!("fallbacks[{idx}].alpn is not supported by this build (ALPN-based fallback matching is not implemented)");
-        }
+        let name = json_str(entry, "name").unwrap_or("").to_ascii_lowercase();
+        let alpn = json_str(entry, "alpn").unwrap_or("").to_ascii_lowercase();
         let xver = entry.get("xver").and_then(Value::as_u64).unwrap_or(0);
         if xver > 2 {
             bail!("fallbacks[{idx}].xver {xver} is not supported (valid: 0, 1, 2)");
@@ -699,7 +697,13 @@ fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
         let dest =
             parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
         let path = json_str(entry, "path").unwrap_or("").to_owned();
-        out.push(VlessFallback { path, dest, xver });
+        out.push(VlessFallback {
+            name,
+            alpn,
+            path,
+            dest,
+            xver,
+        });
     }
     Ok(out)
 }
@@ -725,17 +729,48 @@ fn http_request_path(prefix: &[u8]) -> String {
 fn pick_vless_fallback<'a>(
     fallbacks: &'a [VlessFallback],
     prefix: &[u8],
+    sni: Option<&str>,
+    alpn: Option<&str>,
 ) -> Option<&'a VlessFallback> {
     let path = http_request_path(prefix);
-    if !path.is_empty() {
-        if let Some(entry) = fallbacks
-            .iter()
-            .find(|f| !f.path.is_empty() && f.path == path)
-        {
-            return Some(entry);
+    let sni = sni.map(|s| s.to_ascii_lowercase());
+    let alpn = alpn.map(|s| s.to_ascii_lowercase());
+    // Pick the most specific matching entry: name and alpn must match exactly
+    // when configured (empty matches anything), and a non-empty path must
+    // equal the HTTP request path. The default entry has all three empty.
+    let mut best: Option<(&VlessFallback, u8)> = None;
+    for entry in fallbacks {
+        let name_ok = entry.name.is_empty()
+            || sni
+                .as_deref()
+                .is_some_and(|s| s == entry.name || s.contains(&entry.name));
+        if !name_ok {
+            continue;
+        }
+        let alpn_ok = entry.alpn.is_empty() || alpn.as_deref() == Some(entry.alpn.as_str());
+        if !alpn_ok {
+            continue;
+        }
+        let path_ok = if entry.path.is_empty() {
+            true
+        } else {
+            !path.is_empty() && entry.path == path
+        };
+        if !path_ok {
+            continue;
+        }
+        let score = (if entry.name.is_empty() { 0 } else { 4 })
+            + (if entry.alpn.is_empty() { 0 } else { 2 })
+            + (if entry.path.is_empty() { 0 } else { 1 });
+        let take = match best {
+            None => true,
+            Some((_, s)) => score > s,
+        };
+        if take {
+            best = Some((entry, score));
         }
     }
-    fallbacks.iter().find(|f| f.path.is_empty())
+    best.map(|(entry, _)| entry)
 }
 
 /// Peeks the VLESS request prefix (version + 16-byte user id) of a VLESS
@@ -749,6 +784,7 @@ async fn precheck_vless_fallback(
     mut stream: BoxStream,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
+    tls_meta: Option<crate::transport::tls::TlsClientMeta>,
 ) -> Result<Option<BoxStream>> {
     let mut head = [0u8; 17];
     let mut filled = 0usize;
@@ -799,7 +835,9 @@ async fn precheck_vless_fallback(
         }
     }
     prefix.extend_from_slice(&extra[..total]);
-    let Some(entry) = pick_vless_fallback(&inbound.vless_fallbacks, &prefix) else {
+    let sni = tls_meta.as_ref().and_then(|m| m.sni.as_deref());
+    let alpn = tls_meta.as_ref().and_then(|m| m.alpn.as_deref());
+    let Some(entry) = pick_vless_fallback(&inbound.vless_fallbacks, &prefix, sni, alpn) else {
         tracing::debug!(
             inbound = %inbound.tag,
             "non-VLESS bytes with no matching fallback entry; closing"
@@ -2480,8 +2518,11 @@ impl Instance {
         };
         let accepted = match self.policy.handshake.filter(|d| !d.is_zero()) {
             Some(limit) => {
-                match tokio::time::timeout(limit, transport::accept(raw, inbound.stream.as_ref()))
-                    .await
+                match tokio::time::timeout(
+                    limit,
+                    transport::accept_with_meta(raw, inbound.stream.as_ref()),
+                )
+                .await
                 {
                     Ok(result) => result,
                     Err(_) => Err(anyhow!(
@@ -2491,17 +2532,17 @@ impl Instance {
                     )),
                 }
             }
-            None => transport::accept(raw, inbound.stream.as_ref()).await,
+            None => transport::accept_with_meta(raw, inbound.stream.as_ref()).await,
         };
         drop(permit);
-        let stream = match accepted {
-            Ok(stream) => stream,
+        let (stream, tls_meta) = match accepted {
+            Ok((stream, meta)) => (stream, meta),
             Err(e) => {
                 self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
                 return Err(e).context("inbound transport handshake");
             }
         };
-        self.handle_protocol_stream(inbound, stream, peer, local)
+        self.handle_protocol_stream(inbound, stream, peer, local, tls_meta)
             .await
     }
 
@@ -2514,6 +2555,7 @@ impl Instance {
         stream: BoxStream,
         peer: Option<SocketAddr>,
         local: Option<SocketAddr>,
+        tls_meta: Option<crate::transport::tls::TlsClientMeta>,
     ) -> Result<()> {
         let Some(permit) = self.acquire_handshake_permit().await else {
             self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
@@ -2526,7 +2568,7 @@ impl Instance {
             // VLESS fallbacks: non-VLESS first bytes are relayed to the
             // matching fallback destination instead of failing the handshake.
             let stream = if !inbound.vless_fallbacks.is_empty() {
-                match precheck_vless_fallback(&inbound, stream, peer, local).await? {
+                match precheck_vless_fallback(&inbound, stream, peer, local, tls_meta).await? {
                     Some(stream) => stream,
                     None => return Ok::<_, anyhow::Error>(None),
                 }
@@ -2922,7 +2964,7 @@ impl Instance {
                     tokio::spawn(async move {
                         let result = if xhttp {
                             engine
-                                .handle_protocol_stream(inbound.clone(), stream, None, None)
+                                .handle_protocol_stream(inbound.clone(), stream, None, None, None)
                                 .await
                         } else {
                             engine
@@ -3434,5 +3476,39 @@ mod tests {
         assert!(tls
             .validate_user_flow("missing", Some("xtls-rprx-vision"))
             .is_err());
+    }
+
+    #[test]
+    fn fallback_selection_prefers_sni_alpn_and_path_specificity() {
+        let fb = |name: &str, alpn: &str, path: &str, port: u16| VlessFallback {
+            name: name.into(),
+            alpn: alpn.into(),
+            path: path.into(),
+            dest: Target::new(
+                crate::address::Address::Ip("127.0.0.1".parse().unwrap()),
+                port,
+            ),
+            xver: 0,
+        };
+        let entries = vec![
+            fb("", "", "", 1),
+            fb("example.com", "", "", 2),
+            fb("example.com", "h2", "", 3),
+            fb("example.com", "h2", "/api", 4),
+        ];
+        let prefix = b"GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let pick = |sni: Option<&str>, alpn: Option<&str>| {
+            pick_vless_fallback(&entries, prefix, sni, alpn)
+                .unwrap()
+                .dest
+                .port
+        };
+        assert_eq!(pick(Some("example.com"), Some("h2")), 4);
+        assert_eq!(pick(Some("EXAMPLE.com"), Some("h2")), 4);
+        assert_eq!(pick(Some("example.com"), Some("http/1.1")), 2);
+        assert_eq!(pick(Some("other.com"), Some("h2")), 1);
+        assert_eq!(pick(None, None), 1);
+        let only_named = vec![fb("example.com", "", "", 2)];
+        assert!(pick_vless_fallback(&only_named, prefix, Some("other.com"), None).is_none());
     }
 }

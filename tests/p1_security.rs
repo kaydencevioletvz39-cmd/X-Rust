@@ -371,16 +371,19 @@ fn vless_fallbacks_are_validated_and_trojan_rejected() {
         .unwrap();
     }
 
+    // SNI (`name`) and ALPN matching entries are accepted.
+    Instance::from_config(base(
+        "vless",
+        json!([
+            {"dest": 8080, "name": "fallback.example", "alpn": "", "path": ""},
+            {"dest": 8081, "name": "", "alpn": "h2", "path": "", "xver": 1}
+        ]),
+    ))
+    .context("named/alpn fallbacks must be accepted")
+    .unwrap();
+
     // Unsupported fallback features fail explicitly.
     for (fallback, needle) in [
-        (
-            json!({"dest": 8080, "name": "example.com", "alpn": "", "path": ""}),
-            "name",
-        ),
-        (
-            json!({"dest": 8080, "name": "", "alpn": "h2", "path": ""}),
-            "alpn",
-        ),
         (
             json!({"dest": 8080, "name": "", "alpn": "", "path": "", "xver": 3}),
             "xver",

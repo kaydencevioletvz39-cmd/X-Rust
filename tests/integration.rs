@@ -2390,3 +2390,53 @@ async fn vless_fallback_xver1_sends_proxy_header() -> Result<()> {
     fallback_task.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vless_fallback_matches_tls_sni() -> Result<()> {
+    init_logging();
+    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let fallback_port = fallback_addr.port();
+    let cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {
+                "clients": [{"id": UUID}], "decryption": "none",
+                "fallbacks": [{"dest": fallback_port, "name": "fallback.test", "alpn": "", "path": ""}]
+            },
+            "streamSettings": {
+                "network": "tcp", "security": "tls",
+                "tlsSettings": {"certificates": [
+                    {"certificateFile": fixture("localhost.crt"), "keyFile": fixture("localhost.key")}
+                ]}
+            }
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(cfg)?);
+    let running = instance.start().await?;
+    let port = running.addrs[0].port();
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let tls_settings = x_rust::config::TlsSettings {
+        allow_insecure: true,
+        ..Default::default()
+    };
+    let mut stream = x_rust::transport::tls::connect(
+        x_rust::stream::boxed(tcp),
+        "fallback.test",
+        &tls_settings,
+        &[],
+    )
+    .await?;
+    let request = b"GET /sni HTTP/1.1\r\nHost: fallback.test\r\n\r\n";
+    stream.write_all(request).await?;
+    let mut buf = vec![0u8; request.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+        .await
+        .context("SNI fallback echo timed out")??;
+    anyhow::ensure!(&buf[..] == request, "SNI fallback echo mismatch");
+
+    running.shutdown().await;
+    Ok(())
+}

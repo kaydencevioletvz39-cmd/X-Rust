@@ -433,6 +433,15 @@ pub async fn connect(server: &Target, settings: Option<&StreamSettings>) -> Resu
 }
 
 pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Result<BoxStream> {
+    Ok(accept_with_meta(stream, settings).await?.0)
+}
+
+/// Like [`accept`], also returning TLS client metadata (SNI / negotiated
+/// ALPN) when the transport terminated a TLS connection.
+pub async fn accept_with_meta(
+    stream: BoxStream,
+    settings: Option<&StreamSettings>,
+) -> Result<(BoxStream, Option<tls::TlsClientMeta>)> {
     let defaults = StreamSettings::default();
     let s = settings.unwrap_or(&defaults);
     let network = s.network();
@@ -441,10 +450,11 @@ pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Res
 
     // QUIC applies its own TLS handshake inside the QUIC connection.
     if net == "quic" {
-        return Ok(stream);
+        return Ok((stream, None));
     }
 
     let mut stream = stream;
+    let mut meta: Option<tls::TlsClientMeta> = None;
     // mKCP and domain sockets are not TCP byte streams at the mask layer.
     if !matches!(net, "kcp" | "ds") {
         stream = finalmask::wrap_server(stream, s.finalmask.as_ref()).await?;
@@ -452,7 +462,9 @@ pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Res
     if security == "tls" {
         let tls = s.tls_settings.clone().unwrap_or_default();
         let config = tls::build_server_config_cached(&tls, alpn_for(net))?;
-        stream = tls::accept(stream, config).await?;
+        let (next, client_meta) = tls::accept_with_meta(stream, config).await?;
+        stream = next;
+        meta = Some(client_meta);
     } else if security == "reality" {
         let rs = s.reality_settings.clone().unwrap_or_default();
         stream = reality::accept(stream, &rs).await?;
@@ -460,14 +472,15 @@ pub async fn accept(stream: BoxStream, settings: Option<&StreamSettings>) -> Res
         bail!("server security \"{security}\" is not supported by this build");
     }
 
-    match net {
+    let stream = match net {
         "tcp" | "kcp" | "ds" => Ok(stream),
         "ws" => ws::accept(stream, s.ws_settings.as_ref()).await,
         "httpupgrade" => httpupgrade::accept(stream, s.httpupgrade_settings.as_ref()).await,
         "grpc" => grpc::accept(stream, s.grpc_settings.as_ref()).await,
         "h2" => h2::accept(stream, s.http_settings.as_ref()).await,
         other => bail!("transport network \"{other}\" is not supported by this build"),
-    }
+    }?;
+    Ok((stream, meta))
 }
 
 /// True for the XHTTP transport, which runs its own HTTP listener and emits
