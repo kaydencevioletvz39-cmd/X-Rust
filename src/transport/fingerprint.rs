@@ -244,6 +244,12 @@ pub struct Tls13Options {
     /// Set when the TLS layer is only used for REALITY authentication and
     /// should not attempt CA-based verification (REALITY verifies HMAC).
     pub spider_x: String,
+    /// Xray `disableSystemRoot`: do not load the built-in webpki roots, so
+    /// only `pins` or `allow_insecure` can accept a certificate.
+    pub disable_system_root: bool,
+    /// Allowed TLS 1.3 cipher suite ids (0x1301/0x1302/0x1303) from Xray
+    /// `cipherSuites`; empty keeps the profile's default list.
+    pub cipher_suites: Vec<u16>,
 }
 
 impl Tls13Options {
@@ -256,6 +262,8 @@ impl Tls13Options {
             pins: Vec::new(),
             reality: None,
             spider_x: "/".to_owned(),
+            disable_system_root: false,
+            cipher_suites: Vec::new(),
         }
     }
 }
@@ -981,6 +989,8 @@ const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+/// id-ce-subjectAltName (2.5.29.17).
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 
 /// Minimal DER reader: just enough to walk a certificate to its
 /// SubjectPublicKeyInfo. Rejects indefinite lengths and every truncation.
@@ -1232,6 +1242,91 @@ fn check_rsassa_pss_params(
     Ok(())
 }
 
+/// Returns the DNS names (dNSName entries, lower-cased) from a certificate's
+/// SubjectAltName extension. Used for Xray's `rejectUnknownSni`. Every length
+/// is bounds-checked; a malformed certificate yields an empty list.
+pub(crate) fn certificate_dns_names(cert_der: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some((0x30, cert)) = DerReader::new(cert_der).read() else {
+        return names;
+    };
+    let Some((0x30, tbs)) = DerReader::new(cert).read() else {
+        return names;
+    };
+    let mut tbs = DerReader::new(tbs);
+    if tbs.peek_tag() == Some(0xa0) {
+        let _ = tbs.read();
+    }
+    // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo.
+    for _ in 0..6 {
+        if tbs.read().is_none() {
+            return names;
+        }
+    }
+    // Optional issuerUniqueID [1] / subjectUniqueID [2], then extensions [3].
+    while tbs.peek_tag().is_some() {
+        let Some((tag, body)) = tbs.read() else {
+            break;
+        };
+        if tag != 0xa3 {
+            continue;
+        }
+        let Some((0x30, extensions)) = DerReader::new(body).read() else {
+            break;
+        };
+        let mut extensions = DerReader::new(extensions);
+        while let Some((0x30, extension)) = extensions.read() {
+            let mut extension = DerReader::new(extension);
+            let Some((0x06, oid)) = extension.read() else {
+                continue;
+            };
+            if oid != OID_SUBJECT_ALT_NAME {
+                continue;
+            }
+            let mut value = None;
+            while let Some((tag, body)) = extension.read() {
+                if tag == 0x04 {
+                    value = Some(body);
+                    break;
+                }
+            }
+            let Some(value) = value else { continue };
+            let Some((0x30, general_names)) = DerReader::new(value).read() else {
+                continue;
+            };
+            let mut general_names = DerReader::new(general_names);
+            while let Some((tag, body)) = general_names.read() {
+                if tag == 0x82 {
+                    if let Ok(text) = std::str::from_utf8(body) {
+                        names.push(text.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        break;
+    }
+    names
+}
+
+/// True when `sni` is one of the certificate DNS `names` (case-insensitive).
+/// A `*.example.com` name matches exactly one left-most label.
+pub(crate) fn sni_matches(names: &[String], sni: &str) -> bool {
+    let sni = sni.trim_end_matches('.').to_ascii_lowercase();
+    if sni.is_empty() {
+        return false;
+    }
+    names.iter().any(|name| {
+        let name = name.trim_end_matches('.');
+        match name.strip_prefix("*.") {
+            Some(suffix) => match sni.split_once('.') {
+                Some((label, rest)) => !label.is_empty() && rest == suffix,
+                None => false,
+            },
+            None => name == sni,
+        }
+    })
+}
+
 fn verify_certificate_verify(
     cert_der: &[u8],
     scheme: u16,
@@ -1367,7 +1462,9 @@ fn verify_certificate(
         bail!("server certificate does not match pinnedPeerCertSha256");
     }
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !opts.disable_system_root {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         Arc::new(rustls::crypto::ring::default_provider()),
@@ -1792,6 +1889,51 @@ impl AsyncWrite for Tls13Stream {
 }
 
 /// Performs a TLS 1.3 handshake with a browser-like ClientHello.
+/// Rewrites the cipher suite list of a built ClientHello so that only the
+/// `allowed` TLS 1.3 suites (plus any GREASE entry, which keeps the profile's
+/// fingerprint shape) remain. Used for Xray `cipherSuites`.
+fn restrict_client_hello_suites(hello: &mut Vec<u8>, allowed: &[u16]) -> Result<()> {
+    // handshake header (4) + legacy_version (2) + random (32) + session id.
+    let sid_len_off = 4 + 2 + 32;
+    let sid_len = *hello
+        .get(sid_len_off)
+        .context("ClientHello is too short for a session id")? as usize;
+    let suites_len_off = sid_len_off + 1 + sid_len;
+    if hello.len() < suites_len_off + 2 {
+        bail!("ClientHello is too short for a cipher suite list");
+    }
+    let suites_len =
+        u16::from_be_bytes([hello[suites_len_off], hello[suites_len_off + 1]]) as usize;
+    let start = suites_len_off + 2;
+    let end = start + suites_len;
+    if hello.len() < end || suites_len % 2 != 0 {
+        bail!("ClientHello cipher suite list is malformed");
+    }
+    let mut kept = Vec::with_capacity(suites_len);
+    for i in (start..end).step_by(2) {
+        let id = u16::from_be_bytes([hello[i], hello[i + 1]]);
+        let grease = id & 0x0f0f == 0x0a0a;
+        if grease || allowed.contains(&id) {
+            kept.push(hello[i]);
+            kept.push(hello[i + 1]);
+        }
+    }
+    if kept.len() == suites_len {
+        return Ok(());
+    }
+    let mut out = Vec::with_capacity(hello.len() - (suites_len - kept.len()));
+    out.extend_from_slice(&hello[..suites_len_off]);
+    out.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+    out.extend_from_slice(&kept);
+    out.extend_from_slice(&hello[end..]);
+    let new_len = out.len() - 4;
+    out[1] = ((new_len >> 16) & 0xff) as u8;
+    out[2] = ((new_len >> 8) & 0xff) as u8;
+    out[3] = (new_len & 0xff) as u8;
+    *hello = out;
+    Ok(())
+}
+
 pub async fn connect_tls13(mut stream: BoxStream, opts: &Tls13Options) -> Result<BoxStream> {
     let mut random = [0u8; 32];
     OsRng.fill_bytes(&mut random);
@@ -1824,6 +1966,9 @@ pub async fn connect_tls13(mut stream: BoxStream, opts: &Tls13Options) -> Result
         opts.reality.is_some(),
     )?;
     debug_assert_eq!(sid_offset, CLIENT_HELLO_SESSION_ID_OFFSET);
+    if !opts.cipher_suites.is_empty() {
+        restrict_client_hello_suites(&mut hello, &opts.cipher_suites)?;
+    }
 
     let mut auth_key: Option<[u8; 32]> = None;
     if let Some(reality) = &opts.reality {
@@ -1899,6 +2044,11 @@ pub async fn connect_tls13(mut stream: BoxStream, opts: &Tls13Options) -> Result
     let (cipher_id, server_group, server_key) =
         parse_server_hello(&server_hello.body, &session_id)?;
     let cipher = TlsCipher::from_id(cipher_id)?;
+    if !opts.cipher_suites.is_empty() && !opts.cipher_suites.contains(&cipher_id) {
+        bail!(
+            "TLS server selected cipher suite 0x{cipher_id:04x}, which is not in tlsSettings.cipherSuites"
+        );
+    }
     let hash = cipher.hash();
     let shared: Vec<u8> = match server_group {
         GROUP_X25519 => {
@@ -2211,6 +2361,60 @@ mod tests {
             digest, "c01658c3200d2722f87b861392c2d2ba23638485c6252f0656bcc2ea10776e7b",
             "Firefox ClientHello layout changed"
         );
+    }
+
+    #[test]
+    fn client_hello_cipher_suites_can_be_restricted() {
+        let (mut hello, _) = build_client_hello(
+            FingerprintProfile::Firefox,
+            "example.com",
+            &[],
+            &[0x11; 32],
+            &[0x22; 32],
+            &[0x33; 32],
+            None,
+            false,
+        )
+        .unwrap();
+        let original_len = hello.len();
+        restrict_client_hello_suites(&mut hello, &[0x1301]).unwrap();
+        assert!(hello.len() < original_len);
+        let sid_len = hello[4 + 2 + 32] as usize;
+        let suites_off = 4 + 2 + 32 + 1 + sid_len;
+        let suites_len = u16::from_be_bytes([hello[suites_off], hello[suites_off + 1]]) as usize;
+        let suites: Vec<u16> = (suites_off + 2..suites_off + 2 + suites_len)
+            .step_by(2)
+            .map(|i| u16::from_be_bytes([hello[i], hello[i + 1]]))
+            .collect();
+        assert_eq!(suites, vec![0x1301]);
+        let hs_len = ((hello[1] as usize) << 16) | ((hello[2] as usize) << 8) | hello[3] as usize;
+        assert_eq!(hs_len, hello.len() - 4);
+        // The X25519 key share bytes survive the rewrite.
+        let x25519 = [0x33u8; 32];
+        assert!(hello.windows(32).any(|w| w == x25519));
+        // A GREASE suite in Chrome's hello is kept.
+        let (mut chrome, _) = build_client_hello(
+            FingerprintProfile::Chrome,
+            "example.com",
+            &[],
+            &[0x11; 32],
+            &[0x22; 32],
+            &[0x33; 32],
+            None,
+            false,
+        )
+        .unwrap();
+        restrict_client_hello_suites(&mut chrome, &[0x1302]).unwrap();
+        let sid_len = chrome[4 + 2 + 32] as usize;
+        let suites_off = 4 + 2 + 32 + 1 + sid_len;
+        let suites_len = u16::from_be_bytes([chrome[suites_off], chrome[suites_off + 1]]) as usize;
+        let suites: Vec<u16> = (suites_off + 2..suites_off + 2 + suites_len)
+            .step_by(2)
+            .map(|i| u16::from_be_bytes([chrome[i], chrome[i + 1]]))
+            .collect();
+        assert!(suites.contains(&0x1302));
+        assert!(suites.iter().any(|s| s & 0x0f0f == 0x0a0a), "GREASE kept");
+        assert!(!suites.contains(&0x1301));
     }
 
     // ---- RSA CertificateVerify -------------------------------------------

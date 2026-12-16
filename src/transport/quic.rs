@@ -410,21 +410,27 @@ impl ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-fn rustls_client_config(tls_cfg: &TlsSettings, alpn: &[String]) -> RustlsClientConfig {
+fn rustls_client_config(tls_cfg: &TlsSettings, alpn: &[String]) -> Result<RustlsClientConfig> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    tls::filter_cipher_suites(tls_cfg, &mut provider, "outbound")?;
+    let versions = tls::version_range(tls_cfg)?;
+    let builder = RustlsClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&versions)
+        .map_err(|e| anyhow!("QUIC client TLS protocol versions: {e}"))?;
     let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !tls_cfg.disable_system_root {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     let mut config = if tls_cfg.allow_insecure {
-        RustlsClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth()
     } else {
-        RustlsClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        builder.with_root_certificates(roots).with_no_client_auth()
     };
     config.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
-    config
+    Ok(config)
 }
 
 fn alpn_list(q: &QuicSettings) -> Vec<String> {
@@ -496,7 +502,7 @@ pub async fn connect(server: &Target, settings: &StreamSettings) -> Result<BoxSt
         tls_cfg.allow_insecure = true;
     }
     let alpn = alpn_list(&q);
-    let rustls_cfg = rustls_client_config(&tls_cfg, &alpn);
+    let rustls_cfg = rustls_client_config(&tls_cfg, &alpn)?;
     let quic_crypto = QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| anyhow!("QUIC client TLS config rejected: {e}"))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));

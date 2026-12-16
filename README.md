@@ -44,7 +44,7 @@
 | 项 | 状态 | 说明 |
 | --- | :---: | --- |
 | RAW TCP（`network: "tcp"` / `"raw"`） | ✅ | 对应 Xray 的 RAW |
-| TLS | ✅ | rustls；支持 ALPN、SNI、`allowInsecure`（兼容 Xray 1.8.x）、`pinnedPeerCertSha256`、自定义证书；配置 `fingerprint` 时改用自实现的 TLS 1.3 ClientHello |
+| TLS | ✅ | rustls；支持 ALPN、SNI、`allowInsecure`（兼容 Xray 1.8.x）、`pinnedPeerCertSha256`、自定义证书（`certificateFile`/`keyFile` 或内联 `certificate`/`key` PEM）、`rejectUnknownSni`、`minVersion`/`maxVersion`（1.2/1.3）、`cipherSuites`（TLS 1.3 与常见 TLS 1.2 套件名，未知名字报错）、`disableSystemRoot`；`ocspStapling`/`usage`/`oneTimeLoading`/`buildChain`/`enableSessionResumption`/`curvePreferences`/`masterKeyLog` 接受并忽略，`verifyPeerCertByName`/`useSystemCA` 明确报错；配置 `fingerprint` 时改用自实现的 TLS 1.3 ClientHello |
 | REALITY | ✅ | 服务端/客户端均实现：X25519 + X25519MLKEM768 混合密钥交换、加密 session_id 认证、Ed25519 HMAC 证书、认证失败时原样回落 `dest`；支持 `shortIds`、`serverNames`、`maxTimeDiff`、`minClientVer`/`maxClientVer` |
 | uTLS 风格指纹 | ✅ | `tlsSettings.fingerprint` / `realitySettings.fingerprint`：chrome、firefox、ios、safari/apple、android、randomized；扩展顺序、GREASE、ALPN、签名算法列表与 TLS 1.3 握手 |
 | ECH | ❌ | `tlsSettings.ech` 非空时在 `check` 阶段明确报错，不静默忽略 |
@@ -264,7 +264,8 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 ### 校验规则（`x-rust check -c` 离线执行）
 
 - 启用 TLS 时，入站的 `tlsSettings.certificates` 必填；出站省略 `tlsSettings.serverName` 时使用服务器地址作为 SNI。
-- `tlsSettings` / `realitySettings` 中的未知字段、`ech` 非空、`fingerprint` 与服务端选项混用、`allowInsecure` 与 `pinnedPeerCertSha256` 同时设置都会报错，不会静默忽略。
+- `tlsSettings` / `realitySettings` 中的**未知**字段、`ech` 非空、`fingerprint` 与服务端选项混用、`allowInsecure` 与 `pinnedPeerCertSha256` 同时设置都会报错，不会静默忽略。Xray TLSConfig 的兼容字段（`rejectUnknownSni`、`minVersion`/`maxVersion`、`cipherSuites`、`disableSystemRoot`、内联 `certificate`/`key`、`ocspStapling`、`usage`、`oneTimeLoading`、`buildChain`、`enableSessionResumption`、`curvePreferences`、`masterKeyLog`）会被接受；其中 `ocspStapling` 等仅作兼容接受、不执行（本构建不做 OCSP stapling、会话恢复或 key log）；`verifyPeerCertByName` 非空或 `useSystemCA: true` 明确报错（未实现）。`cipherSuites` 中无法识别的套件名、rustls 不支持的 `maxVersion`（如 1.0/1.1）在配置加载时即报错。
+- TLS 兼容字段的语义细节：`disableSystemRoot` 只影响客户端根证书加载，本构建客户端不支持自定义 `certificates`，因此需配合 `pinnedPeerCertSha256` 或 `allowInsecure` 使用，否则证书校验会失败；`cipherSuites` 同时过滤 TLS 1.3 与 TLS 1.2 套件（与 Go 只作用于 TLS 1.2 不同），配置 `fingerprint` 时只过滤自写 TLS 1.3 ClientHello 的套件列表；`rejectUnknownSni` 的 `*.example.com` 通配符只匹配一个最左标签，无 DNS SAN 的证书或客户端未发送 SNI 时拒绝握手。
 - `security: reality` 时 `realitySettings` 必填，且不能与 `tlsSettings` 同时出现；`security: tls` 时不能出现 `realitySettings`；`xtls` 在启动前报错。
 - `grpcSettings.multiMode: true` 使用 `TunMulti` 方法。
 - `kcpSettings` 的 `mtu`/`tti` 必填，范围 `576..=1460` / `10..=100`；`header.type` 仅支持 `none`/`srtp`/`utp`/`wechat-video`/`dtls`/`wireguard`（`dns` 不支持）；`seed` 非空时使用 AES-128-GCM。
@@ -361,14 +362,14 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 ### 最近一次验证结果
 
-2026-12-16，`main` 分支（clippy 清零、policy/传输加固与 XHTTP `stream-up`/`stream-one` 双向互通后），Windows + Rust 1.100.1：
+2026-12-16，`main` 分支（clippy 清零、policy/传输加固、XHTTP `stream-up`/`stream-one` 双向互通与 TLS 兼容性字段后），Windows + Rust 1.100.1：
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **129 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存与 policy 单测） |
-| `cargo test --test integration` | **24 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞） |
+| `cargo test --lib` | **138 passed**（含 geosite/geoip 解析、domainStrategy、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy 与 TLS 兼容字段单测） |
+| `cargo test --test integration` | **29 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites） |
 | `cargo test --test control_plane` | **16 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭） |
-| `cargo test --test p1_security` | **3 passed** |
+| `cargo test --test p1_security` | **4 passed**（含 TLS 兼容字段接受/不支持项报错校验） |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings` | 通过（无 `-A` 放行） |
 | `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过（P2 的 7 个 XHTTP 用例在 26.11.9 上双向通过，含 `stream-up`/`stream-one` 及 TLS 变体）；离线 REALITY 两个用例双向通过 |

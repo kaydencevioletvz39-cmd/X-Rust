@@ -23,7 +23,7 @@ fn tls_server_settings() -> TlsSettings {
         certificates: vec![Certificate {
             certificate_file: fixture("localhost.crt"),
             key_file: fixture("localhost.key"),
-            extra: Default::default(),
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -188,5 +188,139 @@ fn security_config_validation_rejects_unsupported_combinations() -> Result<()> {
     // reality without realitySettings fails explicitly.
     let err = expect_err(base(json!({"network": "tcp", "security": "reality"})));
     assert!(format!("{err:#}").contains("realitySettings"), "{err:#}");
+    Ok(())
+}
+
+/// XrayR-rs style TLS settings are accepted; unsupported knobs are rejected
+/// with a clear error instead of being silently ignored.
+#[test]
+fn tls_compat_settings_are_accepted_and_unsupported_ones_rejected() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let base = |tls: Value| -> Config {
+        serde_json::from_value(json!({
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+                "settings": {"clients": [{"id": "00112233-4455-6677-8899-aabbccddeeff"}], "decryption": "none"},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls}
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }))
+        .unwrap()
+    };
+    let client = |tls: Value| -> Config {
+        serde_json::from_value(json!({
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+            "outbounds": [{
+                "tag": "proxy", "protocol": "vless",
+                "settings": {"vnext": [{"address": "127.0.0.1", "port": 443,
+                    "users": [{"id": "00112233-4455-6677-8899-aabbccddeeff", "encryption": "none"}]}]},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": tls}
+            }]
+        }))
+        .unwrap()
+    };
+
+    // XrayR-rs generates `rejectUnknownSni: false` and `ocspStapling` on the
+    // certificate; both must be accepted (previously unknown fields).
+    let xrayr_style = json!({
+        "rejectUnknownSni": false,
+        "certificates": [{"certificateFile": cert, "keyFile": key, "ocspStapling": 3600}]
+    });
+    Instance::from_config(base(xrayr_style))
+        .context("XrayR-rs style tlsSettings must be accepted")?;
+
+    // Accepted compatibility knobs (some are no-ops in this build).
+    let compat = json!({
+        "minVersion": "1.2",
+        "maxVersion": "1.3",
+        "cipherSuites": "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256",
+        "enableSessionResumption": false,
+        "curvePreferences": ["X25519"],
+        "masterKeyLog": "",
+        "certificates": [{"certificateFile": cert, "keyFile": key,
+            "usage": "encipherment", "oneTimeLoading": false, "buildChain": false}]
+    });
+    Instance::from_config(base(compat)).context("supported tlsSettings knobs must be accepted")?;
+
+    // Inline certificate/key PEM are accepted on the server side.
+    let cert_pem = std::fs::read_to_string(&cert)?;
+    let key_pem = std::fs::read_to_string(&key)?;
+    let inline = json!({"certificates": [{"certificate": [cert_pem], "key": [key_pem]}]});
+    Instance::from_config(base(inline)).context("inline certificate/key PEM must be accepted")?;
+
+    // Client side: disableSystemRoot and version/cipher bounds are accepted.
+    let client_cfg = client(json!({
+        "serverName": "localhost", "disableSystemRoot": true, "minVersion": "1.3"
+    }));
+    Instance::from_config(client_cfg).context("disableSystemRoot must be accepted")?;
+
+    // Unsupported knobs fail explicitly.
+    let err = match Instance::from_config(base(json!({
+        "verifyPeerCertByName": "example.com",
+        "certificates": [{"certificateFile": cert, "keyFile": key}]
+    }))) {
+        Ok(_) => panic!("verifyPeerCertByName must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}").to_lowercase();
+    assert!(
+        text.contains("verifypeercertbyname"),
+        "unexpected error: {err:#}"
+    );
+    let err = match Instance::from_config(base(json!({
+        "useSystemCA": true,
+        "certificates": [{"certificateFile": cert, "keyFile": key}]
+    }))) {
+        Ok(_) => panic!("useSystemCA must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}").to_lowercase();
+    assert!(
+        text.contains("usesystemca") && text.contains("not supported"),
+        "unexpected error: {err:#}"
+    );
+    // The legacy camelCase spelling (`useSystemCa`) is accepted as an alias and
+    // reaches the same explicit rejection.
+    let err = match Instance::from_config(base(json!({
+        "useSystemCa": true,
+        "certificates": [{"certificateFile": cert, "keyFile": key}]
+    }))) {
+        Ok(_) => panic!("useSystemCa must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}").to_lowercase();
+    assert!(
+        text.contains("usesystemca") && text.contains("not supported"),
+        "unexpected error: {err:#}"
+    );
+
+    // Unknown cipher suite names are rejected.
+    let err = match Instance::from_config(base(json!({
+        "cipherSuites": "TLS_BOGUS",
+        "certificates": [{"certificateFile": cert, "keyFile": key}]
+    }))) {
+        Ok(_) => panic!("unknown cipherSuites name must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}").to_lowercase();
+    assert!(
+        text.contains("cipher") || text.contains("tls_bogus"),
+        "unexpected error: {err:#}"
+    );
+
+    // Version bounds rustls cannot satisfy are rejected (TLS 1.0/1.1 max).
+    let err = match Instance::from_config(base(json!({
+        "maxVersion": "1.1",
+        "certificates": [{"certificateFile": cert, "keyFile": key}]
+    }))) {
+        Ok(_) => panic!("maxVersion 1.1 must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("1.2") || text.to_lowercase().contains("version"),
+        "unexpected error: {err:#}"
+    );
     Ok(())
 }

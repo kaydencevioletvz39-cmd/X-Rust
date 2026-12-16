@@ -1933,3 +1933,252 @@ async fn mux_slow_uplink_session_does_not_block_other_sessions() -> Result<()> {
     server.shutdown().await;
     result
 }
+
+// --- XrayR-rs style tlsSettings compatibility --------------------------------
+
+/// Like `run_case`, but asserts that the SOCKS -> echo round trip does NOT
+/// succeed (the TLS handshake is rejected by one of the two ends).
+async fn run_case_expect_failure(
+    name: &str,
+    server_inbound: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+) -> Result<()> {
+    init_logging();
+    let echo_addr = echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [server_inbound],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let server_running = server
+        .start()
+        .await
+        .with_context(|| format!("start server for {name}"))?;
+    let server_port = server_running.addrs[0].port();
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(server_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client
+        .start()
+        .await
+        .with_context(|| format!("start client for {name}"))?;
+    let proxy_addr = client_running.addrs[0];
+    let attempt = async {
+        let mut stream = socks_connect(proxy_addr, echo_addr).await?;
+        stream.write_all(b"blocked!").await?;
+        let mut got = [0u8; 8];
+        stream.read_exact(&mut got).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let succeeded = match tokio::time::timeout(Duration::from_secs(8), attempt).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) | Err(_) => false,
+    };
+    client_running.shutdown().await;
+    server_running.shutdown().await;
+    anyhow::ensure!(!succeeded, "{name}: the connection unexpectedly succeeded");
+    Ok(())
+}
+
+fn tls_client_with(mut extra: Value) -> Value {
+    let mut tls = json!({"serverName": "localhost", "allowInsecure": true});
+    if let Some(obj) = extra.as_object_mut() {
+        for (k, v) in obj.iter() {
+            tls[k] = v.clone();
+        }
+    }
+    json!({"security": "tls", "tlsSettings": tls})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xrayr_style_tls_settings_are_accepted() -> Result<()> {
+    // XrayR-rs emits `rejectUnknownSni: false` and `certificates[].ocspStapling`
+    // in the TLS inbound settings; the config must be accepted and echo must
+    // still work (previously these were rejected as unknown fields).
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let server_tls = json!({
+        "security": "tls",
+        "tlsSettings": {
+            "rejectUnknownSni": false,
+            "certificates": [{"certificateFile": cert, "keyFile": key, "ocspStapling": 3600}]
+        }
+    });
+    run_case(
+        "xrayr-style-tls",
+        vless_server(with_network(server_tls, "tcp", json!({}))),
+        |p| vless_client(p, with_network(tls_client(), "tcp", json!({}))),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reject_unknown_sni_enforced() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let server = || {
+        vless_server(with_network(
+            json!({
+                "security": "tls",
+                "tlsSettings": {
+                    "rejectUnknownSni": true,
+                    "certificates": [{"certificateFile": cert, "keyFile": key}]
+                }
+            }),
+            "tcp",
+            json!({}),
+        ))
+    };
+    // SNI not in the certificate's DNS SANs -> handshake rejected.
+    run_case_expect_failure("reject-unknown-sni-wrong", server(), |p| {
+        vless_client(
+            p,
+            with_network(
+                tls_client_with(json!({"serverName": "wrong.example"})),
+                "tcp",
+                json!({}),
+            ),
+        )
+    })
+    .await?;
+    // Matching SNI -> normal echo.
+    run_case("reject-unknown-sni-ok", server(), |p| {
+        vless_client(p, with_network(tls_client(), "tcp", json!({})))
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_version_bounds_are_enforced() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let server = |extra: Value| {
+        let mut tls = json!({"certificates": [{"certificateFile": cert, "keyFile": key}]});
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj.iter() {
+                tls[k] = v.clone();
+            }
+        }
+        vless_server(with_network(
+            json!({"security": "tls", "tlsSettings": tls}),
+            "tcp",
+            json!({}),
+        ))
+    };
+    // Server requires TLS 1.3, client caps at 1.2 -> no common version.
+    run_case_expect_failure(
+        "tls-version-server13-client12",
+        server(json!({"minVersion": "1.3"})),
+        |p| {
+            vless_client(
+                p,
+                with_network(
+                    tls_client_with(json!({"maxVersion": "1.2"})),
+                    "tcp",
+                    json!({}),
+                ),
+            )
+        },
+    )
+    .await?;
+    // Server caps at 1.2, client requires 1.3 -> no common version.
+    run_case_expect_failure(
+        "tls-version-server12-client13",
+        server(json!({"maxVersion": "1.2"})),
+        |p| {
+            vless_client(
+                p,
+                with_network(
+                    tls_client_with(json!({"minVersion": "1.3"})),
+                    "tcp",
+                    json!({}),
+                ),
+            )
+        },
+    )
+    .await?;
+    // Both ends allow 1.2-1.3 -> echo works.
+    run_case(
+        "tls-version-ok",
+        server(json!({"minVersion": "1.2", "maxVersion": "1.3"})),
+        |p| {
+            vless_client(
+                p,
+                with_network(
+                    tls_client_with(json!({"minVersion": "1.2", "maxVersion": "1.3"})),
+                    "tcp",
+                    json!({}),
+                ),
+            )
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_certificate_and_key_pem_are_accepted() -> Result<()> {
+    let cert_pem = std::fs::read_to_string(fixture("localhost.crt"))?;
+    let key_pem = std::fs::read_to_string(fixture("localhost.key"))?;
+    let server_tls = json!({
+        "security": "tls",
+        "tlsSettings": {
+            "certificates": [{"certificate": [cert_pem], "key": [key_pem]}]
+        }
+    });
+    run_case(
+        "inline-cert-pem",
+        vless_server(with_network(server_tls, "tcp", json!({}))),
+        |p| vless_client(p, with_network(tls_client(), "tcp", json!({}))),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cipher_suites_known_names_work_and_unknown_is_rejected() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let server = |cipher: &str| {
+        vless_server(with_network(
+            json!({
+                "security": "tls",
+                "tlsSettings": {
+                    "cipherSuites": cipher,
+                    "certificates": [{"certificateFile": cert, "keyFile": key}]
+                }
+            }),
+            "tcp",
+            json!({}),
+        ))
+    };
+    // Known TLS 1.3 names: echo works.
+    run_case(
+        "cipher-suites-tls13",
+        server("TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"),
+        |p| vless_client(p, with_network(tls_client(), "tcp", json!({}))),
+    )
+    .await?;
+    // Unknown name: rejected when the configuration is loaded.
+    let bad: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [server("TLS_BOGUS")],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let err = match Instance::from_config(bad) {
+        Ok(_) => panic!("unknown cipherSuites name must be rejected"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}").to_lowercase();
+    assert!(
+        text.contains("cipher") || text.contains("tls_bogus"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}

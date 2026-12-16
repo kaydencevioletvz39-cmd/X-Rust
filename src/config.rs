@@ -188,6 +188,37 @@ pub struct TlsSettings {
     /// `pinnedPeerCertSha256` (hex, comma-separated leaf SHA-256 hashes).
     #[serde(default)]
     pub pinned_peer_cert_sha256: String,
+    /// Xray `rejectUnknownSni`: reject handshakes whose SNI is not a DNS name
+    /// of the configured certificate.
+    #[serde(default)]
+    pub reject_unknown_sni: bool,
+    /// Xray `minVersion` / `maxVersion` ("1.2" / "1.3"; rustls supports TLS
+    /// 1.2 and 1.3 only).
+    #[serde(default)]
+    pub min_version: String,
+    #[serde(default)]
+    pub max_version: String,
+    /// Xray `cipherSuites`: colon-separated cipher suite names.
+    #[serde(default)]
+    pub cipher_suites: String,
+    /// Client side: do not load the built-in root store.
+    #[serde(default)]
+    pub disable_system_root: bool,
+    /// Accepted for Xray config compatibility (rustls manages resumption).
+    #[serde(default)]
+    pub enable_session_resumption: bool,
+    /// Accepted for Xray config compatibility (rustls selects its own curves).
+    #[serde(default)]
+    pub curve_preferences: Vec<String>,
+    /// Accepted for Xray config compatibility (key logging is not implemented).
+    #[serde(default)]
+    pub master_key_log: String,
+    /// Xray `verifyPeerCertByName`: not supported by this build.
+    #[serde(default)]
+    pub verify_peer_cert_by_name: String,
+    /// Xray `useSystemCA`: not supported by this build.
+    #[serde(default, rename = "useSystemCA", alias = "useSystemCa")]
+    pub use_system_ca: bool,
     /// Xray's ECH object. This build does not implement ECH and rejects a
     /// non-empty value at configuration validation time.
     #[serde(default)]
@@ -249,6 +280,25 @@ pub struct Certificate {
     pub certificate_file: String,
     #[serde(default)]
     pub key_file: String,
+    /// Inline PEM certificate chain (`certificate` in Xray's config).
+    #[serde(default)]
+    pub certificate: Vec<String>,
+    /// Inline PEM private key (`key` in Xray's config).
+    #[serde(default)]
+    pub key: Vec<String>,
+    /// Xray certificate `usage` ("encipherment" by default).
+    #[serde(default)]
+    pub usage: String,
+    /// Xray `ocspStapling` interval; accepted for compatibility, stapling is
+    /// not performed.
+    #[serde(default)]
+    pub ocsp_stapling: u64,
+    /// Xray `oneTimeLoading`; accepted for compatibility.
+    #[serde(default)]
+    pub one_time_loading: bool,
+    /// Xray `buildChain`; accepted for compatibility.
+    #[serde(default)]
+    pub build_chain: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
