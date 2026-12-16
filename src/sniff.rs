@@ -211,6 +211,17 @@ pub struct Replay<R> {
     inner: R,
 }
 
+impl<R> Replay<R> {
+    /// Replays `prefix` before reading from `inner`.
+    pub fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
 impl<R: AsyncRead + Unpin> AsyncRead for Replay<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,

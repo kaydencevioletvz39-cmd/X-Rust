@@ -2239,3 +2239,60 @@ async fn sniffing_routes_http_host_instead_of_ip_target() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vless_fallback_relays_non_vless_bytes_and_keeps_proxy_working() -> Result<()> {
+    init_logging();
+    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let fallback_port = fallback_addr.port();
+
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {
+                "clients": [{"id": UUID}], "decryption": "none",
+                "fallbacks": [{"dest": fallback_port, "name": "", "alpn": "", "path": ""}]
+            },
+            "streamSettings": {"network": "tcp", "security": "none"}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.start().await?;
+    let port = running.addrs[0].port();
+
+    // Non-VLESS bytes (an HTTP request) must be relayed to the fallback dest.
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).await?;
+    let request = b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    raw.write_all(request).await?;
+    let mut buf = vec![0u8; request.len()];
+    tokio::time::timeout(Duration::from_secs(5), raw.read_exact(&mut buf))
+        .await
+        .context("fallback echo timed out")??;
+    anyhow::ensure!(&buf[..] == request, "fallback echo mismatch");
+    drop(raw);
+
+    // A valid VLESS client still works on the same inbound.
+    let client_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                "users": [{"id": UUID, "encryption": "none"}]}]}}],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    let echo_addr = echo_server().await?.0;
+    let stream = socks_connect(client_running.addrs[0], echo_addr).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let payload = b"hello-vless-through-fallback-inbound";
+    writer.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    reader.read_exact(&mut got).await?;
+    anyhow::ensure!(got == payload, "VLESS echo mismatch");
+
+    client_running.shutdown().await;
+    running.shutdown().await;
+    Ok(())
+}

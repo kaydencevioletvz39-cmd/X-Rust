@@ -325,11 +325,11 @@ fn tls_compat_settings_are_accepted_and_unsupported_ones_rejected() -> Result<()
     Ok(())
 }
 
-/// XrayR-rs/Xboard panels can emit `settings.fallbacks`; until fallback
-/// forwarding exists the inbound must be rejected rather than silently
-/// dropping non-VLESS/Trojan traffic.
+/// VLESS fallbacks: the supported subset (dest + optional exact path, no
+/// SNI/ALPN matching, no PROXY protocol) loads; unsupported entries are
+/// rejected explicitly. Trojan fallbacks remain unsupported.
 #[test]
-fn fallbacks_are_rejected_until_supported() {
+fn vless_fallbacks_are_validated_and_trojan_rejected() {
     let base = |protocol: &str, fallbacks: Value| -> Config {
         serde_json::from_value(json!({
             "inbounds": [{
@@ -345,20 +345,59 @@ fn fallbacks_are_rejected_until_supported() {
         .unwrap()
     };
 
-    for protocol in ["vless", "trojan"] {
-        let err = match Instance::from_config(base(
-            protocol,
-            json!([{"dest": 8080, "name": "", "alpn": "", "path": ""}]),
-        )) {
-            Ok(_) => panic!("non-empty fallbacks must be rejected"),
+    // Supported default fallback and path fallback entries load.
+    Instance::from_config(base(
+        "vless",
+        json!([
+            {"dest": 8080, "name": "", "alpn": "", "path": "/api"},
+            {"dest": "127.0.0.1:8081", "name": "", "alpn": "", "path": ""}
+        ]),
+    ))
+    .context("supported VLESS fallbacks must load")
+    .unwrap();
+
+    // An empty fallback list is harmless and accepted.
+    Instance::from_config(base("vless", json!([])))
+        .context("VLESS with empty fallbacks should load")
+        .unwrap();
+
+    // Unsupported fallback features fail explicitly.
+    for (fallback, needle) in [
+        (
+            json!({"dest": 8080, "name": "example.com", "alpn": "", "path": ""}),
+            "name",
+        ),
+        (
+            json!({"dest": 8080, "name": "", "alpn": "h2", "path": ""}),
+            "alpn",
+        ),
+        (
+            json!({"dest": 8080, "name": "", "alpn": "", "path": "", "xver": 1}),
+            "xver",
+        ),
+        (
+            json!({"dest": "not-a-host", "name": "", "alpn": "", "path": ""}),
+            "dest",
+        ),
+    ] {
+        let err = match Instance::from_config(base("vless", json!([fallback]))) {
+            Ok(_) => panic!("unsupported fallback must be rejected"),
             Err(e) => e,
         };
         let text = format!("{err:#}");
-        assert!(text.contains("fallbacks"), "{protocol}: {text}");
-
-        // An empty fallback list is harmless and accepted.
-        Instance::from_config(base(protocol, json!([])))
-            .with_context(|| format!("{protocol} with empty fallbacks should load"))
-            .unwrap();
+        assert!(
+            text.contains("fallbacks") || text.contains(needle),
+            "{text}"
+        );
     }
+
+    // Trojan fallbacks are still rejected.
+    let err = match Instance::from_config(base(
+        "trojan",
+        json!([{"dest": 8080, "name": "", "alpn": "", "path": ""}]),
+    )) {
+        Ok(_) => panic!("Trojan fallbacks must be rejected"),
+        Err(e) => e,
+    };
+    assert!(format!("{err:#}").contains("fallbacks"));
 }

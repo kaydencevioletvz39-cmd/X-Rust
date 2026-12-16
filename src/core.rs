@@ -100,6 +100,9 @@ struct Inbound {
     udp_enabled: bool,
     /// VLESS Encryption (`decryption` setting) for VLESS inbounds.
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
+    /// VLESS `settings.fallbacks` entries, matched in `handle_protocol_stream`
+    /// when the first bytes are not a valid VLESS request.
+    vless_fallbacks: Vec<VlessFallback>,
     /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
     ss_plugin: Option<(String, String)>,
     /// Dynamic credential table when the protocol handler implements
@@ -609,6 +612,200 @@ fn reject_fallbacks(protocol: &str, settings: &Value) -> Result<()> {
     Ok(())
 }
 
+/// One parsed entry of VLESS `settings.fallbacks`.
+#[derive(Clone, Debug)]
+struct VlessFallback {
+    /// Exact HTTP path to match; empty means the default entry.
+    path: String,
+    dest: Target,
+}
+
+fn decryption_is_none(settings: &Value) -> bool {
+    json_str(settings, "decryption")
+        .map(|d| d.eq_ignore_ascii_case("none"))
+        .unwrap_or(true)
+}
+
+fn parse_fallback_dest(dest: &Value) -> Result<Target> {
+    match dest {
+        Value::Number(n) => {
+            let p = n.as_u64().context("fallback dest port")?;
+            let p = u16::try_from(p).context("fallback dest port out of range")?;
+            if p == 0 {
+                bail!("fallback dest port must not be zero");
+            }
+            Ok(Target::new(
+                Address::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                p,
+            ))
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            if let Some(rest) = s.strip_prefix('[') {
+                let (host, tail) = rest
+                    .split_once(']')
+                    .context("unterminated IPv6 fallback dest")?;
+                let port: u16 = tail
+                    .strip_prefix(':')
+                    .context("fallback dest needs a port")?
+                    .parse()
+                    .context("fallback dest port")?;
+                Ok(Target::new(
+                    Address::Ip(host.parse().context("invalid IPv6 fallback dest")?),
+                    port,
+                ))
+            } else if let Some((host, port)) = s.rsplit_once(':') {
+                if host.is_empty() {
+                    bail!("fallback dest host is empty");
+                }
+                let port: u16 = port.parse().context("fallback dest port")?;
+                Ok(Target::new(Address::parse(host), port))
+            } else {
+                bail!("fallback dest must be \"host:port\" or a port number");
+            }
+        }
+        _ => bail!("fallback dest must be a string or a port number"),
+    }
+}
+
+fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
+    let mut out = Vec::new();
+    for (idx, entry) in json_array(settings, "fallbacks").iter().enumerate() {
+        if !entry.is_object() {
+            bail!("fallbacks[{idx}] must be an object");
+        }
+        for key in entry.as_object().map(|o| o.keys()).into_iter().flatten() {
+            if !matches!(key.as_str(), "name" | "alpn" | "path" | "dest" | "xver") {
+                bail!("fallbacks[{idx}] has unsupported field \"{key}\"");
+            }
+        }
+        let name = json_str(entry, "name").unwrap_or("");
+        if !name.is_empty() {
+            bail!("fallbacks[{idx}].name is not supported by this build (SNI-based fallback matching is not implemented)");
+        }
+        let alpn = json_str(entry, "alpn").unwrap_or("");
+        if !alpn.is_empty() {
+            bail!("fallbacks[{idx}].alpn is not supported by this build (ALPN-based fallback matching is not implemented)");
+        }
+        let xver = entry.get("xver").and_then(Value::as_u64).unwrap_or(0);
+        if xver != 0 {
+            bail!("fallbacks[{idx}].xver {xver} is not supported by this build (PROXY protocol is not implemented)");
+        }
+        let dest_raw = entry
+            .get("dest")
+            .context(format!("fallbacks[{idx}] is missing \"dest\""))?;
+        let dest =
+            parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
+        let path = json_str(entry, "path").unwrap_or("").to_owned();
+        out.push(VlessFallback { path, dest });
+    }
+    Ok(out)
+}
+
+/// Extracts the request path from the first line of an HTTP request; returns
+/// an empty string when the bytes are not an HTTP request line.
+fn http_request_path(prefix: &[u8]) -> String {
+    let line_end = prefix
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(prefix.len());
+    let text = String::from_utf8_lossy(&prefix[..line_end]);
+    let mut parts = text.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    if method.len() > 8 || !target.starts_with('/') {
+        return String::new();
+    }
+    target.split('?').next().unwrap_or("").to_owned()
+}
+
+fn pick_vless_fallback<'a>(
+    fallbacks: &'a [VlessFallback],
+    prefix: &[u8],
+) -> Option<&'a VlessFallback> {
+    let path = http_request_path(prefix);
+    if !path.is_empty() {
+        if let Some(entry) = fallbacks
+            .iter()
+            .find(|f| !f.path.is_empty() && f.path == path)
+        {
+            return Some(entry);
+        }
+    }
+    fallbacks.iter().find(|f| f.path.is_empty())
+}
+
+/// Peeks the first byte of a VLESS inbound connection. A first byte other
+/// than 0 is not a VLESS request: it is relayed to the matching fallback
+/// destination instead. Returns `None` when the connection was consumed by
+/// the fallback path (or closed), otherwise a stream replaying the peeked
+/// bytes for the normal VLESS handshake.
+async fn precheck_vless_fallback(
+    inbound: &Inbound,
+    mut stream: BoxStream,
+) -> Result<Option<BoxStream>> {
+    let mut first = [0u8; 1];
+    let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut first)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e).context("fallback precheck read"),
+        Err(_) => {
+            tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
+            return Ok(None);
+        }
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if first[0] == crate::protocol::vless::VLESS_VERSION {
+        let replay = crate::sniff::Replay::new(first.to_vec(), stream);
+        return Ok(Some(Box::new(replay)));
+    }
+    // Not VLESS: gather enough bytes for an HTTP request path (if any).
+    let mut prefix = first.to_vec();
+    let mut extra = vec![0u8; 512];
+    let mut total = 0usize;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), stream.read(&mut extra[total..]))
+            .await
+        {
+            Ok(Ok(n)) if n > 0 => {
+                total += n;
+                if extra[..total].windows(2).any(|w| w == b"\r\n") || total >= extra.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    prefix.extend_from_slice(&extra[..total]);
+    let Some(entry) = pick_vless_fallback(&inbound.vless_fallbacks, &prefix) else {
+        tracing::debug!(
+            inbound = %inbound.tag,
+            "non-VLESS bytes with no matching fallback entry; closing"
+        );
+        return Ok(None);
+    };
+    let addr = entry
+        .dest
+        .resolve()
+        .await
+        .with_context(|| format!("resolve fallback dest {}", entry.dest))?;
+    let dest = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect fallback dest {}", entry.dest))?;
+    let _ = dest.set_nodelay(true);
+    let client: BoxStream = Box::new(crate::sniff::Replay::new(prefix, stream));
+    let result = relay(client, boxed(dest)).await;
+    tracing::debug!(
+        inbound = %inbound.tag,
+        dest = %entry.dest,
+        "VLESS fallback relay ended"
+    );
+    result?;
+    Ok(None)
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     if let Some(s) = &cfg.stream_settings {
@@ -635,6 +832,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let mut tcp_enabled = true;
     let mut udp_enabled = false;
     let mut vless_enc = None;
+    let mut vless_fallbacks: Vec<VlessFallback> = Vec::new();
     let mut ss_plugin = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
@@ -646,7 +844,10 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Http(Arc::new(HttpInbound::new(users)))
         }
         "vless" => {
-            reject_fallbacks("VLESS", settings)?;
+            vless_fallbacks = parse_vless_fallbacks(settings)?;
+            if !vless_fallbacks.is_empty() && !decryption_is_none(settings) {
+                bail!("VLESS fallbacks cannot be combined with VLESS Encryption in this build");
+            }
             let decryption = json_str(settings, "decryption").unwrap_or("none");
             if !decryption.eq_ignore_ascii_case("none") {
                 vless_enc = Some(Arc::new(
@@ -761,6 +962,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         tcp_enabled,
         udp_enabled,
         vless_enc,
+        vless_fallbacks,
         ss_plugin,
         users,
     })
@@ -1058,6 +1260,7 @@ impl Instance {
                         tcp_enabled: true,
                         udp_enabled: false,
                         vless_enc: None,
+                        vless_fallbacks: Vec::new(),
                         ss_plugin: None,
                         users: None,
                         single_user_email: None,
@@ -2226,6 +2429,16 @@ impl Instance {
             ));
         };
         let handshake = async {
+            // VLESS fallbacks: non-VLESS first bytes are relayed to the
+            // matching fallback destination instead of failing the handshake.
+            let stream = if !inbound.vless_fallbacks.is_empty() {
+                match precheck_vless_fallback(&inbound, stream).await? {
+                    Some(stream) => stream,
+                    None => return Ok::<_, anyhow::Error>(None),
+                }
+            } else {
+                stream
+            };
             let stream = if let Some(enc) = &inbound.vless_enc {
                 vless_enc::server_handshake(stream, enc)
                     .await
@@ -2233,7 +2446,7 @@ impl Instance {
             } else {
                 stream
             };
-            match &inbound.kind {
+            let accepted = match &inbound.kind {
                 InboundKind::Socks(h) => h.accept(stream).await,
                 InboundKind::Http(h) => h.accept(stream).await,
                 InboundKind::Vless(h) => mux::accept_vless(stream, h).await,
@@ -2241,7 +2454,8 @@ impl Instance {
                 InboundKind::Trojan(h) => h.accept(stream).await,
                 InboundKind::Shadowsocks(h) => h.accept(stream).await,
                 InboundKind::Api => unreachable!("API inbounds never reach the proxy dispatcher"),
-            }
+            }?;
+            Ok(Some(accepted))
         };
         let accepted = match self.policy.handshake.filter(|d| !d.is_zero()) {
             Some(limit) => match tokio::time::timeout(limit, handshake).await {
@@ -2256,7 +2470,8 @@ impl Instance {
         };
         drop(permit);
         let accepted = match accepted {
-            Ok(accepted) => accepted,
+            Ok(Some(accepted)) => accepted,
+            Ok(None) => return Ok(()),
             Err(e) => {
                 self.log_reject(peer, "tcp", None, &inbound.tag, None, None);
                 return Err(e).with_context(|| format!("inbound \"{}\" handshake", inbound.tag));

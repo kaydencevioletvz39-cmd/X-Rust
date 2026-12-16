@@ -279,7 +279,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - `finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会报错。
 - Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 - VLESS 的 `flow` 必须是 `xtls-rprx-vision`（或其 `-udp443` 后缀），且只能与 `tls`/`reality` + `tcp`/`raw` 组合。
-- VLESS / Trojan 入站的 `settings.fallbacks` 非空时在 `check` 阶段明确报错（未实现 fallback 转发，避免静默丢弃回退流量）。
+- VLESS 入站的 `settings.fallbacks` 支持默认项与按 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`，`xver` 必须为 0）；非 VLESS 首字节会按匹配项转发到 fallback 目标并回注首包。`name`（SNI）/`alpn` 匹配与 `xver` 1/2（PROXY protocol）在 `check` 阶段明确报错；Trojan 的 `settings.fallbacks` 仍明确报错。
 
 ## 控制面：日志、统计与 gRPC API
 
@@ -375,9 +375,9 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 | 检查 | 结果 |
 | --- | --- |
 | `cargo test --lib` | **146 passed**（含 geosite/geoip 解析、source 路由、protocol 路由、domainStrategy、HTTP/TLS sniff 解析、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户与动态 flow 校验单测） |
-| `cargo test --test integration` | **30 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride） |
+| `cargo test --test integration` | **31 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride、VLESS fallback） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
-| `cargo test --test p1_security` | **5 passed**（含 TLS 兼容字段接受/不支持项报错校验、fallbacks 拒绝） |
+| `cargo test --test p1_security` | **5 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS fallbacks 校验/Trojan 拒绝） |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings` | 通过（无 `-A` 放行） |
 | `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过（P2 的 7 个 XHTTP 用例在 26.11.9 上双向通过，含 `stream-up`/`stream-one` 及 TLS 变体）；离线 REALITY 两个用例双向通过 |
