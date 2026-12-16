@@ -1,9 +1,11 @@
 use crate::address::{read_target_vmess, write_target_vmess};
 use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
+use crate::transport::vision::{normalize_flow, VisionStream, FLOW_VISION};
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::task::{ready, Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
@@ -16,14 +18,91 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
         .map(|u| *u.as_bytes())
 }
 
+/// A user supplied at runtime (e.g. through the P4 gRPC HandlerService).
+#[derive(Debug, Clone)]
+pub struct DynamicUser {
+    pub email: String,
+    pub secret: String,
+    pub flow: Option<String>,
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct VlessUser {
+    email: String,
+    flow: String,
+}
+
 pub struct VlessInbound {
-    users: HashSet<[u8; 16]>,
+    users: Arc<RwLock<HashMap<[u8; 16], VlessUser>>>,
 }
 
 impl VlessInbound {
     pub fn new(users: impl IntoIterator<Item = [u8; 16]>) -> Self {
+        let map = users
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    VlessUser {
+                        email: String::new(),
+                        flow: String::new(),
+                    },
+                )
+            })
+            .collect();
         Self {
-            users: users.into_iter().collect(),
+            users: Arc::new(RwLock::new(map)),
+        }
+    }
+
+    /// Creates an inbound with per-user flow/email metadata from config.
+    pub fn new_with_users(users: impl IntoIterator<Item = ([u8; 16], String, String)>) -> Self {
+        let map = users
+            .into_iter()
+            .map(|(id, email, flow)| (id, VlessUser { email, flow }))
+            .collect();
+        Self {
+            users: Arc::new(RwLock::new(map)),
+        }
+    }
+
+    /// Adds or replaces a user. `tag` is accepted for the shared P4 user API;
+    /// this inbound instance already belongs to a single inbound tag.
+    pub fn add_user(&self, _tag: &str, user: &DynamicUser) -> Result<()> {
+        let id = parse_uuid(&user.secret)?;
+        let flow = normalize_flow(user.flow.as_deref().unwrap_or(""))?.to_owned();
+        let mut guard = self
+            .users
+            .write()
+            .map_err(|_| anyhow::anyhow!("VLESS user table lock poisoned"))?;
+        guard.insert(
+            id,
+            VlessUser {
+                email: user.email.clone(),
+                flow,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn remove_user(&self, _tag: &str, email: &str) -> Result<()> {
+        let mut guard = self
+            .users
+            .write()
+            .map_err(|_| anyhow::anyhow!("VLESS user table lock poisoned"))?;
+        guard.retain(|_, user| user.email != email);
+        Ok(())
+    }
+
+    pub fn user_emails(&self, _tag: &str) -> Vec<String> {
+        match self.users.read() {
+            Ok(guard) => guard
+                .values()
+                .map(|u| u.email.clone())
+                .filter(|e| !e.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -34,22 +113,13 @@ impl VlessInbound {
         }
         let mut id = [0u8; 16];
         stream.read_exact(&mut id).await?;
-        if !self.users.is_empty() && !self.users.contains(&id) {
-            bail!("unknown VLESS user");
-        }
 
         let addons_len = stream.read_u8().await? as usize;
+        let mut flow = String::new();
         if addons_len > 0 {
             let mut addons = vec![0u8; addons_len];
             stream.read_exact(&mut addons).await?;
-            // Addons is protobuf: field 1 (flow) is a length-delimited string.
-            if addons.first() == Some(&0x0a) && addons.len() >= 2 {
-                let n = addons[1] as usize;
-                if addons.len() >= 2 + n && n > 0 {
-                    let flow = String::from_utf8_lossy(&addons[2..2 + n]);
-                    bail!("VLESS flow \"{flow}\" is not supported by this build");
-                }
-            }
+            flow = parse_addons_flow(&addons)?;
         }
 
         let command = stream.read_u8().await?;
@@ -57,7 +127,38 @@ impl VlessInbound {
             bail!("unsupported VLESS command {command} (only TCP and UDP are implemented)");
         }
         let target = read_target_vmess(&mut stream).await?;
-        let session = if command == 2 {
+
+        let user_flow = {
+            let guard = self
+                .users
+                .read()
+                .map_err(|_| anyhow::anyhow!("VLESS user table lock poisoned"))?;
+            if guard.is_empty() {
+                None
+            } else {
+                let Some(user) = guard.get(&id) else {
+                    bail!("unknown VLESS user");
+                };
+                Some(user.flow.clone())
+            }
+        };
+        if let Some(user_flow) = user_flow {
+            if flow != user_flow {
+                if flow.is_empty() {
+                    bail!(
+                        "VLESS account requires flow \"{user_flow}\" but the client sent no flow"
+                    );
+                }
+                bail!("VLESS flow \"{flow}\" does not match the configured flow \"{user_flow}\"");
+            }
+        }
+        let flow = normalize_flow(&flow)?;
+        if !flow.is_empty() && command == 2 {
+            bail!("VLESS flow \"{flow}\" does not support UDP");
+        }
+        let session = if !flow.is_empty() {
+            InboundSession::VlessVision { user_id: id }
+        } else if command == 2 {
             InboundSession::VlessUdp
         } else {
             InboundSession::Vless
@@ -71,10 +172,65 @@ impl VlessInbound {
     }
 }
 
+fn parse_addons_flow(addons: &[u8]) -> Result<String> {
+    let mut pos = 0usize;
+    let mut flow = String::new();
+    while pos < addons.len() {
+        let key = addons[pos];
+        pos += 1;
+        let field = key >> 3;
+        let wire = key & 0x07;
+        match wire {
+            0 => {
+                while pos < addons.len() && addons[pos] & 0x80 != 0 {
+                    pos += 1;
+                }
+                pos += 1;
+            }
+            2 => {
+                if pos >= addons.len() {
+                    bail!("truncated VLESS addons");
+                }
+                let mut len = 0usize;
+                let mut shift = 0;
+                loop {
+                    if pos >= addons.len() || shift > 28 {
+                        bail!("truncated VLESS addons length");
+                    }
+                    let b = addons[pos];
+                    pos += 1;
+                    len |= ((b & 0x7f) as usize) << shift;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                if pos + len > addons.len() {
+                    bail!("truncated VLESS addons value");
+                }
+                if field == 1 {
+                    flow = String::from_utf8_lossy(&addons[pos..pos + len]).into_owned();
+                }
+                pos += len;
+            }
+            5 => pos += 4,
+            1 => pos += 8,
+            other => bail!("unsupported VLESS addons wire type {other}"),
+        }
+    }
+    Ok(flow)
+}
+
 pub async fn send_response<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) -> Result<()> {
     w.write_all(&[VLESS_VERSION, 0]).await?;
     w.flush().await?;
     Ok(())
+}
+
+/// Wraps the server side of a Vision flow after the VLESS response header has
+/// been written on the wire. The returned stream carries Vision frames.
+pub fn wrap_vision_server(stream: BoxStream, user_id: [u8; 16]) -> BoxStream {
+    Box::new(VisionStream::new(stream, user_id))
 }
 
 pub async fn connect(
@@ -82,7 +238,19 @@ pub async fn connect(
     id: [u8; 16],
     target: &crate::address::Target,
 ) -> Result<BoxStream> {
-    connect_command(stream, id, 1, target).await
+    connect_with_flow(stream, id, "", target).await
+}
+
+/// Opens a VLESS stream using the configured flow (currently only
+/// `xtls-rprx-vision`).
+pub async fn connect_with_flow(
+    stream: BoxStream,
+    id: [u8; 16],
+    flow: &str,
+    target: &crate::address::Target,
+) -> Result<BoxStream> {
+    let flow = normalize_flow(flow)?;
+    connect_command(stream, id, 1, flow, target).await
 }
 
 /// Opens a VLESS UDP-over-stream tunnel to the fixed destination `target`.
@@ -92,19 +260,34 @@ pub async fn connect_udp(
     id: [u8; 16],
     target: &crate::address::Target,
 ) -> Result<BoxStream> {
-    connect_command(stream, id, 2, target).await
+    connect_command(stream, id, 2, "", target).await
+}
+
+fn encode_addons(flow: &str) -> Vec<u8> {
+    if flow.is_empty() {
+        return vec![0];
+    }
+    let mut body = Vec::new();
+    body.push(0x0a);
+    body.push(flow.len() as u8);
+    body.extend_from_slice(flow.as_bytes());
+    let mut out = Vec::with_capacity(body.len() + 1);
+    out.push(body.len() as u8);
+    out.extend_from_slice(&body);
+    out
 }
 
 async fn connect_command(
     mut stream: BoxStream,
     id: [u8; 16],
     command: u8,
+    flow: &str,
     target: &crate::address::Target,
 ) -> Result<BoxStream> {
     let mut head = Vec::with_capacity(48);
     head.push(VLESS_VERSION);
     head.extend_from_slice(&id);
-    head.push(0); // addons length
+    head.extend_from_slice(&encode_addons(flow));
     head.push(command);
     stream.write_all(&head).await?;
     write_target_vmess(&mut stream, target).await?;
@@ -112,10 +295,15 @@ async fn connect_command(
     // Xray sends the VLESS response header lazily, together with the first
     // target payload. Do not block here or the client's own request payload is
     // never sent and both sides deadlock. Strip the header on first read.
-    Ok(Box::new(VlessResponseStream {
+    let response: BoxStream = Box::new(VlessResponseStream {
         inner: stream,
         stage: VlessHeaderStage::Version,
-    }))
+    });
+    if flow == FLOW_VISION {
+        Ok(Box::new(VisionStream::new(response, id)))
+    } else {
+        Ok(response)
+    }
 }
 
 pub async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
@@ -246,5 +434,43 @@ impl AsyncWrite for VlessResponseStream {
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addons_flow_roundtrip() {
+        let encoded = encode_addons(FLOW_VISION);
+        assert_eq!(parse_addons_flow(&encoded[1..]).unwrap(), FLOW_VISION);
+        assert_eq!(parse_addons_flow(&[0]).unwrap(), "");
+        assert!(parse_addons_flow(&[0x0a, 0x10, b'x']).is_err());
+    }
+
+    #[test]
+    fn dynamic_user_interface_updates_table() {
+        let inbound = VlessInbound::new(Vec::new());
+        let user = DynamicUser {
+            email: "alice@example.com".into(),
+            secret: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            flow: Some(FLOW_VISION.into()),
+            method: None,
+        };
+        inbound.add_user("in", &user).unwrap();
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec!["alice@example.com".to_owned()]
+        );
+        let bad = DynamicUser {
+            email: "bob@example.com".into(),
+            secret: "not-a-uuid".into(),
+            flow: None,
+            method: None,
+        };
+        assert!(inbound.add_user("in", &bad).is_err());
+        inbound.remove_user("in", "alice@example.com").unwrap();
+        assert!(inbound.user_emails("in").is_empty());
     }
 }

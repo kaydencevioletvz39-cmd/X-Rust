@@ -58,6 +58,14 @@
 - VLESS Encryption
 - none
 
+**P1 当前实现状态（2026-12-16）**：
+
+- TLS：rustls 标准栈 + 自实现 TLS 1.3 客户端（用于 `fingerprint` / REALITY）；支持 `pinnedPeerCertSha256`、`allowInsecure`（兼容 Xray 1.8.x）、SNI、ALPN。
+- REALITY：服务端与客户端均实现，支持 X25519 / X25519MLKEM768、shortId/serverNames/maxTimeDiff/minClientVer/maxClientVer，认证失败回落 `dest`；`xver` 1/2、unix dest、mldsa65 字段未实现并明确报错。
+- XTLS Vision：`flow: xtls-rprx-vision` padding/unpadding 已实现并与 Xray 互通；direct/splice 直通模式未实现。
+- uTLS 指纹：chrome/firefox/ios/safari/android/randomized 的 ClientHello 布局（扩展顺序、GREASE、ALPN、签名算法）近似实现，非字节级复刻。
+- ECH：未实现，配置非空时在 `check` 阶段明确报错。
+
 ### L4 核心功能
 
 - 路由：domain/ip/port/source/inboundTag/network/protocol/attrs 等规则，geosite/geoip，ext 文件，domainMatcher
