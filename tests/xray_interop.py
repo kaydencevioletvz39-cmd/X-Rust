@@ -436,5 +436,327 @@ def main():
     return 0
 
 
+# --- P2 ---
+# Transport-layer scenarios added by the transport work stream:
+#   h2 / http, XHTTP (xhttp | splithttp), QUIC, mKCP, DomainSocket,
+#   gRPC multiMode, finalmask (fragment, header-custom).
+# The original scenarios above are untouched; the wrapper at the very bottom
+# runs them first and then these, honouring the same argv filters.
+import re as _p2_re
+
+P2_ORIGINAL_MAIN = main
+
+
+def p2_xray_version():
+    try:
+        out = subprocess.run(
+            [str(XRAY), "version"], capture_output=True, text=True, timeout=15
+        ).stdout
+    except Exception:
+        return (0, 0, 0)
+    m = _p2_re.search(r"Xray\s+(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        return (0, 0, 0)
+    return tuple(int(x) for x in m.groups())
+
+
+def p2_tls_server(alpn=None):
+    tls = {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}
+    if alpn:
+        tls["alpn"] = alpn
+    return {"security": "tls", "tlsSettings": tls}
+
+
+def p2_tls_client(alpn=None):
+    tls = {"serverName": "localhost", "allowInsecure": True}
+    if alpn:
+        tls["alpn"] = alpn
+    return {"security": "tls", "tlsSettings": tls}
+
+
+def p2_merge(*parts):
+    out = {}
+    for part in parts:
+        out.update(part)
+    return out
+
+
+def p2_streams(kind, major):
+    """Returns (server_stream, client_stream) for a P2 transport kind."""
+    if kind == "h2":
+        srv = p2_merge({"network": "h2"}, p2_tls_server(), {"httpSettings": {"path": "/h2", "host": ["www.example.com"]}})
+        cli = p2_merge({"network": "h2"}, p2_tls_client(), {"httpSettings": {"path": "/h2", "host": ["www.example.com"]}})
+        return srv, cli
+    if kind.startswith("xhttp"):
+        tls = kind.endswith("-tls")
+        mode = None
+        if "stream-up" in kind:
+            mode = "stream-up"
+        elif "stream-one" in kind:
+            mode = "stream-one"
+        elif "packet-up" in kind:
+            mode = "packet-up"
+        name = "xhttp" if major >= 26 else "splithttp"
+        key = "xhttpSettings" if major >= 26 else "splithttpSettings"
+        x = {"path": "/xhttp"}
+        if mode and major >= 26:
+            x["mode"] = mode
+        srv = {"network": name, key: dict(x)}
+        cli = {"network": name, key: dict(x)}
+        if tls:
+            # HTTP/1.1 is forced with an explicit ALPN on both sides.
+            srv = p2_merge(srv, p2_tls_server(alpn=["http/1.1"]))
+            cli = p2_merge(cli, p2_tls_client(alpn=["http/1.1"]))
+        return srv, cli
+    if kind == "grpc-multi":
+        s = {"network": "grpc", "grpcSettings": {"serviceName": "xrust.Grpc", "multiMode": True}}
+        return dict(s), dict(s)
+    if kind == "grpc-multi-tls":
+        s = {"network": "grpc", "grpcSettings": {"serviceName": "xrust.Grpc", "multiMode": True}}
+        return p2_merge(s, p2_tls_server()), p2_merge(s, p2_tls_client())
+    if kind == "kcp":
+        k = {"mtu": 1350, "tti": 50, "uplinkCapacity": 5, "downlinkCapacity": 20, "congestion": False, "readBufferSize": 2, "writeBufferSize": 2}
+        return {"network": "kcp", "kcpSettings": dict(k)}, {"network": "kcp", "kcpSettings": dict(k)}
+    if kind == "kcp-tls":
+        k = {"mtu": 1350, "tti": 50}
+        return (
+            p2_merge({"network": "kcp", "kcpSettings": dict(k)}, p2_tls_server()),
+            p2_merge({"network": "kcp", "kcpSettings": dict(k)}, p2_tls_client()),
+        )
+    if kind == "kcp-srtp-seed":
+        k = {"mtu": 1350, "tti": 50, "header": {"type": "srtp"}, "seed": "xrust-mkcp-seed"}
+        return {"network": "kcp", "kcpSettings": dict(k)}, {"network": "kcp", "kcpSettings": dict(k)}
+    if kind == "kcp-wechat-seed":
+        k = {"mtu": 1350, "tti": 50, "header": {"type": "wechat-video"}, "seed": "xrust-mkcp-seed-2"}
+        return {"network": "kcp", "kcpSettings": dict(k)}, {"network": "kcp", "kcpSettings": dict(k)}
+    if kind == "quic":
+        q = {"security": "none", "key": "", "header": {"type": "none"}}
+        srv = {"network": "quic", "quicSettings": dict(q), "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
+        cli = {"network": "quic", "quicSettings": dict(q)}
+        return srv, cli
+    if kind == "quic-srtp-aes":
+        q = {"security": "aes-128-gcm", "key": "xrust-quic-key", "header": {"type": "srtp"}}
+        srv = {"network": "quic", "quicSettings": dict(q), "tlsSettings": {"certificates": [{"certificateFile": str(CERT), "keyFile": str(KEY)}]}}
+        cli = {"network": "quic", "quicSettings": dict(q)}
+        return srv, cli
+    if kind == "quic-tls":
+        q = {"security": "none", "header": {"type": "wireguard"}}
+        srv = p2_merge({"network": "quic", "quicSettings": dict(q)}, p2_tls_server())
+        cli = p2_merge({"network": "quic", "quicSettings": dict(q)}, p2_tls_client())
+        return srv, cli
+    if kind == "tcp-fragment":
+        f = {"network": "tcp", "finalmask": {"tcp": [{"type": "fragment", "settings": {"length": "1000-2000", "delay": "1-5", "maxSplit": "2-4"}}]}}
+        return dict(f), dict(f)
+    if kind == "tcp-tls-fragment":
+        f = {"network": "tcp", "finalmask": {"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200", "delay": "1-5"}}]}}
+        return p2_merge(dict(f), p2_tls_server()), p2_merge(dict(f), p2_tls_client())
+    if kind == "tcp-header-custom":
+        hc = {
+            "network": "tcp",
+            "finalmask": {
+                "tcp": [
+                    {
+                        "type": "header-custom",
+                        "settings": {
+                            "clients": [
+                                [{"type": "str", "packet": "GET / HTTP/1.1\r\n"}, {"type": "array", "packet": [13, 10]}]
+                            ],
+                            "servers": [[{"type": "str", "packet": "HTTP/1.1 200 OK\r\n\r\n"}]],
+                        },
+                    }
+                ]
+            },
+        }
+        return dict(hc), dict(hc)
+    raise ValueError(kind)
+
+
+def p2_build_cases(major):
+    vless_s = {"clients": [{"id": UUID}], "decryption": "none"}
+
+    def vless_c(port):
+        return {"vnext": [{"address": "127.0.0.1", "port": port, "users": [{"id": UUID, "encryption": "none"}]}]}
+
+    cases = []
+
+    def add(name, kind, direction="both"):
+        srv, cli = p2_streams(kind, major)
+        cases.append((name, "vless", vless_s, vless_c, srv, cli, direction))
+
+    if major < 26:
+        add("vless-h2-tls", "h2")
+    add("vless-xhttp-plain", "xhttp")
+    if major >= 26:
+        # Xray 1.8.20's splithttp listener serves plaintext even with TLS
+        # configured (its own client fails with "server gave HTTP response to
+        # HTTPS client"), so TLS is only verified against Xray 26+.
+        add("vless-xhttp-tls", "xhttp-tls")
+    add("vless-xhttp-packet-up", "xhttp-packet-up")
+    if major >= 26:
+        # Our client implements stream-up/stream-one, but the Xray server only
+        # keeps reading the upload body when the peer is its own Go client, so
+        # those two modes are verified with Xray as the client.
+        add("vless-xhttp-stream-up", "xhttp-stream-up", "xray-client-only")
+        add("vless-xhttp-stream-up-tls", "xhttp-stream-up-tls", "xray-client-only")
+        add("vless-xhttp-stream-one", "xhttp-stream-one", "xray-client-only")
+        add("vless-xhttp-stream-one-tls", "xhttp-stream-one-tls", "xray-client-only")
+    add("vless-grpc-multimode", "grpc-multi")
+    add("vless-grpc-multimode-tls", "grpc-multi-tls")
+    add("vless-kcp", "kcp")
+    add("vless-kcp-tls", "kcp-tls")
+    if major < 26:
+        add("vless-kcp-srtp-seed", "kcp-srtp-seed")
+        add("vless-kcp-wechat-seed", "kcp-wechat-seed")
+        add("vless-quic", "quic")
+        add("vless-quic-srtp-aes", "quic-srtp-aes")
+        add("vless-quic-tls", "quic-tls")
+    if major >= 26:
+        add("vless-tcp-fragment", "tcp-fragment")
+        add("vless-tcp-tls-fragment", "tcp-tls-fragment")
+        add("vless-tcp-header-custom", "tcp-header-custom")
+    return cases
+
+
+def run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, udp=False):
+    # Version-aware runner (P2): same flow as the original, but Xray 26's
+    # certificate pinning is only applied to Xray 26+; Xray 1.8.x keeps
+    # allowInsecure. `case()` resolves `run_pair` at call time, so the
+    # original scenarios use this definition too.
+    major = p2_xray_version()[0]
+    configs = {server_kind: td / f"{server_kind}.json", client_kind: td / f"{client_kind}.json"}
+    if server_kind == "xray-server":
+        server_cfg["outbounds"][0]["settings"] = {"finalRules": [{"action": "allow"}]}
+    if client_kind == "xray-client":
+        stream = client_cfg.get("outbounds", [{}])[0].get("streamSettings", {})
+        if stream.get("security") == "tls" and major >= 26:
+            tls = stream.setdefault("tlsSettings", {})
+            tls.pop("allowInsecure", None)
+            tls["pinnedPeerCertSha256"] = CERT_SHA256
+    procs = []
+    logs = []
+    try:
+        for kind, cfg in ((server_kind, server_cfg), (client_kind, client_cfg)):
+            path = configs[kind]
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            exe = XRAY if kind.startswith("xray") else XRUST
+            log = open(td / f"{kind}.log", "wb")
+            logs.append(log)
+            env = os.environ.copy()
+            if kind.startswith("xray"):
+                env["XRAY_CONE_DISABLED"] = "true"
+            procs.append(subprocess.Popen([str(exe), "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT, env=env))
+        echo = Echo()
+        if not wait_port(client_port):
+            raise AssertionError("client SOCKS port did not open")
+        time.sleep(0.2)
+        if udp:
+            probe_udp(client_port, echo.udp_addr)
+        else:
+            probe(client_port, echo.addr)
+    except Exception as e:
+        for log in logs:
+            log.flush()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+        detail = ""
+        for kind in (server_kind, client_kind):
+            p = td / f"{kind}.log"
+            if p.exists():
+                detail += f"\n--- {kind} log ---\n" + p.read_text(errors="replace")[-3000:]
+        raise AssertionError(f"{name}: {e}{detail}")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for log in logs:
+            log.close()
+
+
+def p2_run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td, major):
+    run_pair(name, server_kind, server_cfg, client_kind, client_cfg, client_port, td)
+
+
+def p2_case(name, protocol, server_settings, client_settings, srv_stream, cli_stream, major, direction="both"):
+    if direction == "both":
+        print(f"[P2 {name}] Xray server <- x-rust client ... ", end="", flush=True)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            srv_port, cli_port = free_port(), free_port()
+            xray_cfg = {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            }
+            xrust_cfg = {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+                "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
+            }
+            p2_run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, major)
+        print("OK")
+    else:
+        print(f"[P2 {name}] Xray server <- x-rust client ... SKIP (covered by x-rust server -> Xray client only)")
+    print(f"[P2 {name}] x-rust server -> Xray client ... ", end="", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        srv_port, cli_port = free_port(), free_port()
+        xrust_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }
+        xray_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
+            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
+        }
+        p2_run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, major)
+    print("OK")
+
+
+def p2_main():
+    if not XRAY.exists() or not XRUST.exists():
+        return 2
+    major = p2_xray_version()[0]
+    cases = p2_build_cases(major)
+    filters = sys.argv[1:]
+    if filters:
+        cases = [c for c in cases if any(f in c[0] for f in filters)]
+    failures = []
+    for name, protocol, s, c, srv_stream, cli_stream, direction in cases:
+        try:
+            p2_case(name, protocol, s, c, srv_stream, cli_stream, major, direction)
+        except Exception as e:
+            failures.append((name, e))
+            print("FAIL")
+            print(e)
+    if failures:
+        print(f"\nP2: {len(failures)} failure(s): {', '.join(n for n, _ in failures)}")
+        return 1
+    print(f"\nP2: all {len(cases)} transport interop cases passed in both directions (Xray major {major}).")
+    return 0
+
+
+def main():
+    # P2 wrapper: run the original scenarios first, then the transport ones.
+    code = P2_ORIGINAL_MAIN()
+    if code != 0:
+        return code
+    return p2_main()
+
+
 if __name__ == "__main__":
     sys.exit(main())

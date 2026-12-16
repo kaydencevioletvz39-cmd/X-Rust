@@ -6,7 +6,7 @@
 
 项目路线图见 [docs/ROADMAP.md](docs/ROADMAP.md)；协议兼容性和缺口以本 README 为准。
 
-> **状态：v0.1，能用但不是 Xray 的功能超集。** 核心代理协议、Trojan UDP、Shadowsocks（AEAD-2017、2022、legacy stream / none，TCP 与 UDP、单用户与多用户）、VLESS 直连 UDP 与常用传输已经和真实 Xray-core v26.11.9 双向互通；XTLS Vision、REALITY、XHTTP、mKCP、QUIC、Hysteria2、WireGuard、TUN、Mux/XUDP、其它代理协议的 UDP 等尚未实现，详见[未实现清单](#未实现清单)。把当前版本称为“支持 Xray 所有协议”是不准确的。
+> **状态：v0.1，能用但不是 Xray 的功能超集。** 核心代理协议、Trojan UDP、Shadowsocks（AEAD-2017、2022、legacy stream / none，TCP 与 UDP、单用户与多用户）、VLESS 直连 UDP 与常用传输已经和真实 Xray-core v26.11.9 / v1.8.20 双向互通；传输层现已包含 RAW/TCP、WS、HTTPUpgrade、gRPC（含 multiMode）、h2、XHTTP/SplitHTTP、mKCP、QUIC、DomainSocket 与 finalmask 的 TCP 子集。XTLS Vision、REALITY、TLS 指纹伪装、Hysteria2、WireGuard、TUN、Mux/XUDP、其它代理协议的 UDP 等尚未实现，详见[未实现清单](#未实现清单)。把当前版本称为“支持 Xray 所有协议”是不准确的。
 
 ## 已验证的能力
 
@@ -30,9 +30,13 @@
 | TLS | ✅ | rustls；支持 ALPN、SNI、`allowInsecure`、自定义证书、`pinnedPeerCertSha256` 的测试对照 |
 | WebSocket | ✅ | 路径校验、自定义 header、文本/二进制帧 |
 | HTTPUpgrade | ✅ | `Connection: Upgrade` + `Upgrade: websocket`，101 后裸字节流 |
-| gRPC | ✅ | HTTP/2 + gRPC 5 字节帧 + Xray `Hunk{bytes data=1}` protobuf；路径 `/{serviceName}/Tun` |
-| XHTTP / SplitHTTP | ❌ | |
-| mKCP / QUIC / Hysteria2 / DomainSocket | ❌ | |
+| gRPC | ✅ | HTTP/2 + gRPC 5 字节帧 + Xray `Hunk{bytes data=1}` protobuf；路径 `/{serviceName}/Tun`，`multiMode: true` 时使用 `/{serviceName}/TunMulti`（`MultiHunk`，线上与 `Hunk` 兼容） |
+| h2 / http（`httpSettings`） | ✅ | `path`/`host`/`headers`/`method`；仅与 Xray v1.8.x 互通（Xray v26 已移除该传输） |
+| XHTTP / SplitHTTP | ✅ | `xhttpSettings`/`splithttpSettings`：`path`/`host`/`mode`（`auto`=`packet-up`、`packet-up`、`stream-up`、`stream-one`）/`headers`/`xPaddingBytes`/`scMaxEachPostBytes`/`noSSEHeader`/`noGRPCHeader`/`extra`；HTTP/1.1（TLS 需 `alpn: ["http/1.1"]`）；`xmux`、`downloadSettings`、HTTP/3 不支持 |
+| mKCP | ✅ | `kcpSettings` 全字段（`mtu`/`tti`/`uplinkCapacity`/`downlinkCapacity`/`congestion`/`readBufferSize`/`writeBufferSize`/`header`/`seed`）；`header.type` 支持 `none`/`srtp`/`utp`/`wechat-video`/`dtls`/`wireguard`；无 FEC（Xray 同样无） |
+| QUIC | ✅ | `quicSettings.security`（`none`/`aes-128-gcm`/`chacha20-poly1305`）、`key`、`header.type`、`alpn`（默认 `h2`、`http/1.1`）；服务端复用 `tlsSettings.certificates`；仅与 Xray v1.8.x 互通（v26 已移除） |
+| DomainSocket | ✅ | `dsSettings.path`/`abstract`（Windows 命名管道 / Unix 套接字；`abstract` 仅 Linux）；Xray v26 已移除、v1.8.20 在 Windows 不可用，故只有本地测试覆盖 |
+| finalmask | ✅ 子集 | `finalmask.tcp` 的 `fragment`（`packets`/`length`/`delay`/`lengths`/`delays`/`maxSplit`）与 `header-custom`（固定/随机/`capture`/`reuse` 字节序列）；`udp`、`transform` 与其它 mask 类型在 `check` 阶段报错 |
 | XTLS Vision / REALITY / TLS 指纹伪装 | ❌ | 需要定制 TLS 握手与记录层，当前 rustls 标准栈不支持 |
 
 路由：`routing.rules` 中按顺序匹配的首条规则生效；支持 `domain`（`domain:` / `full:` / `keyword:` / 裸域名）、`ip`（CIDR 或单个 IP）、`port`（数字、`80,443,8000-9000`、数组）、`network`（仅 tcp/raw）、`inboundTag` 与 `outboundTag`。不支持 `geosite:`、`geoip:`、`regexp:`、DNS 解析后 IP 匹配（`IPIfNonMatch`）等。
@@ -45,7 +49,7 @@
 - **VMess**：legacy（MD5 认证 / alterId）模式、UDP、Mux、`none` 加密。
 - **Trojan**：flow 扩展不可用——Xray v26.11.9 已移除 Trojan flow，配置中出现非空 flow 时本实现同样在启动前明确报错。密码认证、TCP 与 UDP（每报文独立目标地址、回复携带源地址）均已支持。
 - **Shadowsocks**：2022 多跳中继服务端（`clients[].address` 的 relay 模式）以及外部 SIP003 插件未实现。AEAD-2017、2022、legacy stream、`none`、TCP/UDP、经典多用户与 2022 多用户/PSK 列表均已实现。
-- **传输**：XHTTP（stream-one/stream-up/packet-up）、mKCP、QUIC、DomainSocket、Hysteria2、最终的 `finalmask`。
+- **传输**：Hysteria2、MASQUE、xdrive、XTLS Vision 的 finalmask 扩展（`udp` 侧 mask、`header-custom` 的 `transform` 表达式、`sudoku`/`xmc`/`noise`/`salamander` 等）未实现；XHTTP 的 `xmux`、`downloadSettings`、HTTP/3 与自定义 `xPaddingObfsMode` 未实现，且仅支持 HTTP/1.1；XHTTP `stream-up`/`stream-one` 目前只在 Xray 作为客户端（X-Rust 服务端）方向与 Xray 互通——Xray 服务端只在请求体与其 Go 客户端一并到达时持续读取上传流，X-Rust 客户端在这两个模式下连接 Xray 服务端会卡住，请使用默认的 `auto`/`packet-up`。Xray v1.8.20 的 `splithttp` 服务端即使配置了 TLS 也只提供明文 HTTP（Xray 自身客户端也报 `server gave HTTP response to HTTPS client`），因此 XHTTP+TLS 的互通只在 Xray v26 上验证；`mKCP`/`QUIC`/`h2` 则只在 v1.8.20 上验证（v26 已移除 QUIC 与 h2，v26 的 mKCP 不带 header/seed）。
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE、freedom UDP、VLESS 直连 UDP、Trojan UDP（入站与出站，可用于 TCP/TLS/WS/WS+TLS/HTTPUpgrade/gRPC 传输；每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户）；VMess 的 UDP，以及 HTTP 代理的 UDP 尚未实现。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door、HTTP 透明代理。
@@ -145,8 +149,8 @@ cargo build --release
 
 ```jsonc
 {
-  "network": "tcp",              // tcp | raw | ws | httpupgrade | grpc
-  "security": "none",            // none | tls
+  "network": "tcp",              // tcp | raw | ws | httpupgrade | grpc | h2 | http | xhttp | splithttp | kcp | mkcp | quic | ds | domainsocket
+  "security": "none",            // none | tls | reality
   "tlsSettings": {
     "serverName": "example.com",
     "allowInsecure": false,
@@ -155,11 +159,26 @@ cargo build --release
   },
   "wsSettings": {"path": "/x-rust", "host": "example.com", "headers": {"X-Test": "1"}},
   "httpupgradeSettings": {"path": "/up", "host": "example.com", "headers": {}},
-  "grpcSettings": {"serviceName": "xrust.Grpc", "authority": "example.com"}
+  "grpcSettings": {"serviceName": "xrust.Grpc", "authority": "example.com", "multiMode": false},
+  "httpSettings": {"path": "/h2", "host": ["www.example.com"], "headers": {}, "method": "PUT"},
+  "xhttpSettings": {"path": "/xhttp", "host": "example.com", "mode": "auto", "headers": {}},
+  "kcpSettings": {"mtu": 1350, "tti": 50, "uplinkCapacity": 5, "downlinkCapacity": 20,
+                  "congestion": false, "readBufferSize": 2, "writeBufferSize": 2,
+                  "header": {"type": "srtp"}, "seed": ""},
+  "quicSettings": {"security": "none", "key": "", "header": {"type": "none"}, "alpn": ["h2", "http/1.1"]},
+  "dsSettings": {"path": "\\\\.\\pipe\\x-rust", "abstract": false},
+  "finalmask": {"tcp": [
+    {"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200", "delay": "1-5"}},
+    {"type": "header-custom", "settings": {
+      "clients": [[{"type": "str", "packet": "GET / HTTP/1.1\r\n"}]],
+      "servers": [[{"type": "str", "packet": "HTTP/1.1 200 OK\r\n\r\n"}]],
+      "errors": []
+    }}
+  ]}
 }
 ```
 
-对入站，`tlsSettings.certificates` 必填；对出站，省略 `tlsSettings.serverName` 时使用服务器地址作为 SNI。`grpcSettings.multiMode` 明确拒绝。`security` 为 `xtls` 或 `reality` 时在启动前报错，不会静默降级。Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时同样在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
+对入站，`tlsSettings.certificates` 必填；对出站，省略 `tlsSettings.serverName` 时使用服务器地址作为 SNI。`grpcSettings.multiMode: true` 使用 `TunMulti` 方法。`kcpSettings` 的 `mtu`/`tti` 必填，范围 `576..=1460` / `10..=100`；`kcpSettings.header.type` 仅支持 `none`/`srtp`/`utp`/`wechat-video`/`dtls`/`wireguard`（`dns` 不支持），`seed` 非空时使用 AES-128-GCM。`quicSettings.security` 仅支持 `none`/`aes-128-gcm`/`chacha20-poly1305`（后两者需要 `key`）；QUIC 服务端必须提供 `tlsSettings.certificates`，客户端未配置 `tlsSettings` 时与 Xray 一样不校验证书。`xhttpSettings` 的 `mode` 仅支持 `auto`/`packet-up`/`stream-up`/`stream-one`，`headers` 不得包含 `host`，与 TLS 搭配时 `tlsSettings.alpn` 必须是 `["http/1.1"]`（不支持 HTTP/2/HTTP/3）。`dsSettings` 在 Windows 上是命名管道名，`abstract` 仅 Linux。`finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会在 `x-rust check -c` 阶段报错。`security` 为 `reality` 时 `transport/mod.rs` 会调用 `transport::reality::{accept, connect}`（由安全层提供，当前构建中是返回 `reality: not built` 的占位）；`xtls` 在启动前报错。以上约束都由 `x-rust check -c` 离线校验，不支持的字段/组合不会被静默忽略。Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时同样在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 
 ## 测试与 Xray 对照
 
@@ -210,11 +229,18 @@ src/
 │   ├── socks.rs       SOCKS5 / SOCKS4 / SOCKS4a 入站与 SOCKS5 出站
 │   └── http.rs        HTTP CONNECT / 明文转发入站与 HTTP CONNECT 出站
 └── transport/
-    ├── mod.rs         TCP 连接 + TLS + 传输层组合
+    ├── mod.rs         TCP 连接 + 安全层 + 传输层组合，以及 streamSettings 离线校验
     ├── tls.rs         rustls 客户端/服务端
     ├── ws.rs          WebSocket（tokio-tungstenite）字节流适配
     ├── httpupgrade.rs HTTPUpgrade 握手
-    └── grpc.rs        HTTP/2 + Hunk protobuf + gRPC 帧
+    ├── grpc.rs        HTTP/2 + Hunk/MultiHunk protobuf + gRPC 帧（multiMode）
+    ├── h2.rs          HTTP/2 传输（httpSettings，Xray v1.8.x 兼容）
+    ├── xhttp.rs       XHTTP/SplitHTTP（packet-up / stream-up / stream-one，HTTP/1.1）
+    ├── kcp.rs         mKCP：KCP ARQ + SimpleAuthenticator/AES-GCM + header 混淆
+    ├── quic.rs        QUIC（quinn）+ 数据包头/加密混淆
+    ├── ds.rs          DomainSocket（Windows 命名管道 / Unix 套接字）
+    ├── finalmask.rs   finalmask.tcp 的 fragment 与 header-custom
+    └── reality.rs     REALITY 占位（由安全层替换）
 ```
 
 设计要点：

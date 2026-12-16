@@ -1,16 +1,35 @@
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LogConfig {
     #[serde(default = "default_log_level")]
     pub loglevel: String,
+    /// Access log output path (consumed by the control plane).
+    #[serde(default)]
+    pub access: String,
+    /// Error log output path (consumed by the control plane).
+    #[serde(default)]
+    pub error: String,
 }
 
 fn default_log_level() -> String {
     "info".into()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub listen: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +43,12 @@ pub struct Config {
     pub outbounds: Vec<OutboundConfig>,
     #[serde(default)]
     pub routing: RoutingConfig,
+    #[serde(default)]
+    pub api: Option<ApiConfig>,
+    #[serde(default)]
+    pub stats: Option<Value>,
+    #[serde(default)]
+    pub policy: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +78,17 @@ pub struct OutboundConfig {
     pub settings: Value,
     #[serde(default)]
     pub stream_settings: Option<StreamSettings>,
+    #[serde(default)]
+    pub mux: Option<MuxConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MuxConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub concurrency: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -96,6 +132,22 @@ pub struct StreamSettings {
     pub httpupgrade_settings: Option<HttpUpgradeSettings>,
     #[serde(default)]
     pub grpc_settings: Option<GrpcSettings>,
+    #[serde(default)]
+    pub reality_settings: Option<RealitySettings>,
+    #[serde(default)]
+    pub http_settings: Option<HttpSettings>,
+    #[serde(default)]
+    pub xhttp_settings: Option<XhttpSettings>,
+    #[serde(default)]
+    pub splithttp_settings: Option<XhttpSettings>,
+    #[serde(default)]
+    pub kcp_settings: Option<KcpSettings>,
+    #[serde(default)]
+    pub quic_settings: Option<QuicSettings>,
+    #[serde(default)]
+    pub ds_settings: Option<DsSettings>,
+    #[serde(default)]
+    pub finalmask: Option<FinalmaskSettings>,
 }
 
 impl StreamSettings {
@@ -168,6 +220,323 @@ pub struct GrpcSettings {
     pub authority: String,
     #[serde(default)]
     pub multi_mode: bool,
+}
+
+/// REALITY settings (client and server fields share one struct, matching the
+/// Xray JSON object). The transport layer only forwards these to
+/// `transport::reality`; the security layer owns their semantics.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RealitySettings {
+    // client
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub spider_x: String,
+    // server
+    #[serde(default)]
+    pub dest: String,
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
+    pub short_ids: Vec<String>,
+    #[serde(default)]
+    pub max_time_diff: Option<u64>,
+    #[serde(default)]
+    pub min_client_ver: String,
+    #[serde(default)]
+    pub max_client_ver: String,
+    #[serde(default)]
+    pub show: bool,
+}
+
+/// Accepts either `"value"` or `["value", ...]` (Xray's StringList form).
+pub fn deserialize_string_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Value::deserialize(d)?;
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![s]),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s),
+                other => Err(serde::de::Error::custom(format!(
+                    "expected string, found {other}"
+                ))),
+            })
+            .collect(),
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or string list, found {other}"
+        ))),
+    }
+}
+
+/// Header maps accept `{"k": "v"}` and `{"k": ["v1", "v2"]}` (joined by ", ").
+pub fn deserialize_header_map<'de, D>(d: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let raw = HashMap::<String, Value>::deserialize(d)?;
+    let mut out = HashMap::new();
+    for (k, v) in raw {
+        let joined = match v {
+            Value::Null => continue,
+            Value::String(s) => s,
+            Value::Array(items) => {
+                let mut parts = Vec::new();
+                for item in items {
+                    match item {
+                        Value::String(s) => parts.push(s),
+                        other => {
+                            return Err(serde::de::Error::custom(format!(
+                                "header \"{k}\": expected string, found {other}"
+                            )))
+                        }
+                    }
+                }
+                parts.join(", ")
+            }
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "header \"{k}\": expected string or string list, found {other}"
+                )))
+            }
+        };
+        out.insert(k, joined);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpSettings {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub host: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_header_map")]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub method: String,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeConfig {
+    pub from: i64,
+    pub to: i64,
+}
+
+impl<'de> serde::Deserialize<'de> for RangeConfig {
+    /// Accepts Xray's `Int32Range` JSON forms: `"from-to"`, a plain integer,
+    /// and (as an extension) an object `{"from": N, "to": M}`.
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = Value::deserialize(d)?;
+        match value {
+            Value::Number(n) => {
+                let v = n
+                    .as_i64()
+                    .ok_or_else(|| D::Error::custom("range must be an integer"))?;
+                Ok(RangeConfig { from: v, to: v })
+            }
+            Value::String(s) => {
+                let s = s.trim();
+                if let Some((a, b)) = s.split_once('-') {
+                    let from: i64 = a
+                        .trim()
+                        .parse()
+                        .map_err(|_| D::Error::custom(format!("invalid range {s:?}")))?;
+                    let to: i64 = b
+                        .trim()
+                        .parse()
+                        .map_err(|_| D::Error::custom(format!("invalid range {s:?}")))?;
+                    Ok(RangeConfig { from, to })
+                } else {
+                    let v: i64 = s
+                        .parse()
+                        .map_err(|_| D::Error::custom(format!("invalid range {s:?}")))?;
+                    Ok(RangeConfig { from: v, to: v })
+                }
+            }
+            Value::Object(map) => {
+                let from = map.get("from").and_then(Value::as_i64).unwrap_or(0);
+                let to = map.get("to").and_then(Value::as_i64).unwrap_or(0);
+                Ok(RangeConfig { from, to })
+            }
+            other => Err(D::Error::custom(format!(
+                "range must be \"from-to\", an integer, or {{\"from\":N,\"to\":M}}, found {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct XhttpSettings {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, deserialize_with = "deserialize_header_map")]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub x_padding_bytes: Option<RangeConfig>,
+    #[serde(default)]
+    pub sc_max_each_post_bytes: Option<RangeConfig>,
+    #[serde(default)]
+    pub sc_min_posts_interval_ms: Option<RangeConfig>,
+    #[serde(default)]
+    pub max_concurrent_uploads: Option<i64>,
+    #[serde(default)]
+    pub max_upload_size: Option<i64>,
+    #[serde(default)]
+    pub no_grpc_header: bool,
+    #[serde(default)]
+    pub no_sse_header: bool,
+    #[serde(default)]
+    pub extra: Option<Box<XhttpSettings>>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+impl XhttpSettings {
+    /// Xray's `extra` object replaces the outer object wholesale, then
+    /// `host`, `path` and `mode` are copied back from the outer object.
+    pub fn effective(&self) -> XhttpSettings {
+        match &self.extra {
+            Some(extra) => {
+                let mut e = (**extra).clone();
+                e.host = self.host.clone();
+                e.path = self.path.clone();
+                e.mode = self.mode.clone();
+                e.extra = None;
+                e
+            }
+            None => {
+                let mut c = self.clone();
+                c.extra = None;
+                c
+            }
+        }
+    }
+
+    pub fn unknown_fields(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.unknown.keys().cloned().collect();
+        if let Some(extra) = &self.extra {
+            names.extend(extra.unknown_fields());
+        }
+        names
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HeaderConfig {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct KcpSettings {
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub tti: Option<u32>,
+    #[serde(default)]
+    pub uplink_capacity: Option<u32>,
+    #[serde(default)]
+    pub downlink_capacity: Option<u32>,
+    #[serde(default)]
+    pub congestion: Option<bool>,
+    #[serde(default)]
+    pub read_buffer_size: Option<u32>,
+    #[serde(default)]
+    pub write_buffer_size: Option<u32>,
+    #[serde(default)]
+    pub cwnd_multiplier: Option<u32>,
+    #[serde(default)]
+    pub max_sending_window: Option<u32>,
+    #[serde(default)]
+    pub header: Option<HeaderConfig>,
+    #[serde(default)]
+    pub seed: Option<String>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicSettings {
+    #[serde(default)]
+    pub security: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub header: Option<HeaderConfig>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub alpn: Vec<String>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DsSettings {
+    #[serde(default)]
+    pub path: String,
+    #[serde(rename = "abstract", default)]
+    pub abstract_ns: bool,
+    #[serde(default)]
+    pub padding: bool,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalmaskSettings {
+    #[serde(default)]
+    pub tcp: Vec<FinalmaskItem>,
+    #[serde(default)]
+    pub udp: Vec<FinalmaskItem>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalmaskItem {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub settings: Value,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
 }
 
 pub fn json_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

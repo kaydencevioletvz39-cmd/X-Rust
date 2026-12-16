@@ -49,6 +49,8 @@
 - Domain Socket
 - QUIC（若基线版本仍保留，实现为 legacy 可选特性；若上游已移除则记录为不支持）
 
+传输层当前实现状态（见 README 能力表）：RAW/TCP、WS、HTTPUpgrade、gRPC（含 `multiMode`）、h2（仅 Xray v1.8.x）、XHTTP/SplitHTTP（HTTP/1.1：`auto`/`packet-up`/`stream-up`/`stream-one`）、mKCP（`header`/`seed`，无 FEC）、QUIC（仅 Xray v1.8.x）、DomainSocket、`finalmask.tcp` 的 `fragment`/`header-custom` 已实现并离线校验；`xmux`、XHTTP over HTTP/2/HTTP/3、Hysteria2、MASQUE、finalmask 的 UDP 侧及其余 mask 类型仍未实现。
+
 ### L3 安全层
 
 - TLS 1.2/1.3：证书校验、SNI、ALPN、pinned cert、系统根证书、会话恢复

@@ -87,14 +87,14 @@ fn decode_hunk(message: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn ensure_some_capacity(send: &mut h2::SendStream<Bytes>) -> Result<()> {
-    if send.capacity() >= 16 {
+    if send.capacity() >= 17 {
         return Ok(());
     }
     send.reserve_capacity(16 * 1024 + 32);
     loop {
         match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
             Some(Ok(_)) => {
-                if send.capacity() >= 16 {
+                if send.capacity() >= 17 {
                     return Ok(());
                 }
                 // A tiny grant can be below one framed byte; yield so the
@@ -116,7 +116,7 @@ async fn upload_pump<R: tokio::io::AsyncRead + Unpin>(
     loop {
         // Never enqueue more than h2 has granted us, so a slow receiver
         // backpressures the duplex instead of growing h2's send buffer.
-        if send.capacity() < 16 {
+        if send.capacity() < 17 {
             ensure_some_capacity(&mut send).await?;
         }
         let max_read = std::cmp::min(buf.len(), send.capacity().saturating_sub(16));
@@ -205,7 +205,11 @@ pub async fn connect(
         server_host.to_owned()
     };
     let scheme = if tls { "https" } else { "http" };
-    let uri = format!("{scheme}://{authority}/{}/Tun", s.service_name);
+    // multiMode selects the `TunMulti` method: the payload is carried as a
+    // `MultiHunk` (repeated `data` field 1), which is wire-compatible with
+    // concatenated `Hunk` messages, so only the method name changes.
+    let method = if s.multi_mode { "TunMulti" } else { "Tun" };
+    let uri = format!("{scheme}://{authority}/{}/{}", s.service_name, method);
 
     let (mut client, conn) = h2::client::handshake(stream)
         .await
@@ -257,6 +261,7 @@ pub async fn connect(
 pub async fn accept(stream: BoxStream, settings: Option<&GrpcSettings>) -> Result<BoxStream> {
     let s = normalized(settings);
     let expected_path = format!("/{}/Tun", s.service_name);
+    let multi_path = format!("/{}/TunMulti", s.service_name);
     let mut conn = h2::server::handshake(stream)
         .await
         .context("HTTP/2 server handshake failed")?;
@@ -274,7 +279,7 @@ pub async fn accept(stream: BoxStream, settings: Option<&GrpcSettings>) -> Resul
             };
             let (request, mut respond) = accepted;
             let valid = request.method() == http::Method::POST
-                && request.uri().path() == expected_path
+                && (request.uri().path() == expected_path || request.uri().path() == multi_path)
                 && tx.is_some();
             if !valid {
                 let status = if tx.is_some() {

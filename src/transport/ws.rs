@@ -123,8 +123,7 @@ impl AsyncWrite for WsByteStream {
                 e.to_string(),
             ))),
             Poll::Ready(Ok(())) => {
-                if let Err(e) =
-                    Pin::new(&mut self.inner).start_send(Message::Binary(buf.to_vec().into()))
+                if let Err(e) = Pin::new(&mut self.inner).start_send(Message::Binary(buf.to_vec()))
                 {
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionAborted,
