@@ -1684,7 +1684,7 @@ impl Instance {
                             .select_async_with(
                                 &target,
                                 &inbound.tag,
-                                &crate::router::RouteContext { source: Some(peer) },
+                                &crate::router::RouteContext { source: Some(peer), protocol: None },
                             )
                             .await
                             .to_owned();
@@ -2312,13 +2312,16 @@ impl Instance {
         } else {
             (target, stream, None)
         };
-        let _ = sniff_result; // reserved for protocol matcher / access log
+        let sniff_protocol = sniff_result.map(|r| r.protocol.as_str());
         let out_tag = self
             .router
             .select_async_with(
                 &target,
                 &inbound.tag,
-                &crate::router::RouteContext { source: peer },
+                &crate::router::RouteContext {
+                    source: peer,
+                    protocol: sniff_protocol,
+                },
             )
             .await
             .to_owned();
@@ -2524,7 +2527,7 @@ impl Instance {
                             .select_async_with(
                                 &decoded.target,
                                 &inbound.tag,
-                                &crate::router::RouteContext { source: Some(peer) },
+                                &crate::router::RouteContext { source: Some(peer), protocol: None },
                             )
                             .await
                             .to_owned();

@@ -300,6 +300,9 @@ struct CompiledRule {
     ip_field: bool,
     sources: Vec<IpMatcher>,
     source_field: bool,
+    /// Sniffed protocol prefixes (Xray semantics: `protocol.startswith(p)`).
+    protocols: Vec<String>,
+    protocol_field: bool,
     ports: Vec<(u16, u16)>,
     port_field: bool,
     network: String,
@@ -308,11 +311,13 @@ struct CompiledRule {
 }
 
 /// Contextual information used by routing rules that are not properties of
-/// the target (currently the inbound connection's source address).
+/// the target (source address and sniffed content protocol).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RouteContext {
     /// Source/peer address of the inbound connection, when known.
     pub source: Option<SocketAddr>,
+    /// Sniffed content protocol (`http` / `tls`), when sniffing is enabled.
+    pub protocol: Option<&'static str>,
 }
 
 fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
@@ -365,11 +370,11 @@ fn parse_port_ranges(v: &Value) -> Result<Vec<(u16, u16)>> {
 
 impl CompiledRule {
     fn compile(rule: RoutingRule, compiler: &mut RuleCompiler<'_>) -> Result<Self> {
-        // `source` / `sourceIP` are Xray's source-IP matchers (peer address).
-        // `protocol` requires content sniffing, which this build does not
-        // perform; keep rejecting it explicitly.
+        // `source` / `sourceIP` are Xray's source-IP matchers (peer address);
+        // `protocol` matches the sniffed content protocol.
         let mut extra = rule.extra;
         let source_raw = extra.remove("source").or_else(|| extra.remove("sourceIP"));
+        let protocol_raw = extra.remove("protocol");
         let unsupported: Vec<&str> = extra
             .keys()
             .filter(|k| k.as_str() != "type")
@@ -396,15 +401,31 @@ impl CompiledRule {
                 _ => bail!("source must be a string or array of IP/CIDR/geoip rules"),
             }
         }
+        let mut protocols = Vec::new();
+        if let Some(raw) = protocol_raw {
+            match &raw {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            protocols.push(s.to_ascii_lowercase());
+                        }
+                    }
+                }
+                Value::String(s) => protocols.push(s.to_ascii_lowercase()),
+                _ => bail!("protocol must be a string or array of protocol names"),
+            }
+        }
+        let protocol_field = !protocols.is_empty();
         if rule.domain.is_empty()
             && rule.ip.is_empty()
             && rule.port.is_none()
             && rule.network.is_empty()
             && rule.inbound_tag.is_empty()
             && !source_field
+            && !protocol_field
         {
             bail!(
-                "routing rule has no supported condition (domain, ip, source, port, network or inboundTag); \
+                "routing rule has no supported condition (domain, ip, source, protocol, port, network or inboundTag); \
                  a rule without conditions would match all traffic"
             );
         }
@@ -430,6 +451,8 @@ impl CompiledRule {
             ip_field,
             sources,
             source_field,
+            protocols,
+            protocol_field,
             ports,
             port_field,
             network: rule.network.to_ascii_lowercase(),
@@ -461,6 +484,16 @@ impl CompiledRule {
                 return false;
             };
             if !self.sources.iter().any(|m| m.matches(ip)) {
+                return false;
+            }
+        }
+        if self.protocol_field {
+            // Xray: `strings.HasPrefix(sniffedProtocol, configuredValue)`.
+            // Without sniffing context the condition never matches.
+            let Some(protocol) = ctx.protocol else {
+                return false;
+            };
+            if !self.protocols.iter().any(|p| protocol.starts_with(p)) {
                 return false;
             }
         }
@@ -815,6 +848,7 @@ mod tests {
         let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
         let ctx = RouteContext {
             source: Some("192.168.1.5:1234".parse().unwrap()),
+            protocol: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &ctx)
@@ -823,6 +857,7 @@ mod tests {
         );
         let other = RouteContext {
             source: Some("10.0.0.1:1234".parse().unwrap()),
+            protocol: None,
         };
         assert_eq!(
             r.select_async_with(&target("example.com", 80), "in", &other)
@@ -837,14 +872,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn protocol_rules_are_still_rejected_without_sniffing() {
-        let mut rule = domain_rule(&["domain:example.com"], "block");
-        rule.extra.insert("protocol".into(), json!(["tls"]));
-        let err = Router::new(&routing("AsIs", vec![rule]), "proxy".into())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("protocol"), "{err}");
+    #[tokio::test]
+    async fn protocol_rules_match_the_sniffed_protocol() {
+        let mut rule = RoutingRule {
+            outbound_tag: Some("block".into()),
+            ..Default::default()
+        };
+        rule.extra.insert("protocol".into(), json!(["http"]));
+        let r = Router::new(&routing("AsIs", vec![rule]), "proxy".into()).unwrap();
+        let ctx = RouteContext {
+            source: None,
+            protocol: Some("http1"),
+        };
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &ctx)
+                .await,
+            "block"
+        );
+        let no_sniff = RouteContext::default();
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &no_sniff)
+                .await,
+            "proxy"
+        );
+        let tls = RouteContext {
+            source: None,
+            protocol: Some("tls"),
+        };
+        assert_eq!(
+            r.select_async_with(&target("example.com", 80), "in", &tls)
+                .await,
+            "proxy"
+        );
     }
 
     #[test]
