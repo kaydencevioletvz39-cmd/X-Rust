@@ -61,36 +61,10 @@ fn first_credential(items: &[Value]) -> Option<(String, String)> {
 }
 
 fn validate_stream(stream: &Option<StreamSettings>) -> Result<()> {
-    let Some(s) = stream else {
-        return Ok(());
-    };
-    match s.network() {
-        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" => {}
-        other => bail!(
-            "transport network \"{other}\" is not supported by this build (supported: tcp/raw, ws, httpupgrade, grpc)"
-        ),
-    }
-    match s.security() {
-        "none" | "tls" | "reality" => {}
-        other => bail!(
-            "stream security \"{other}\" is not supported by this build (supported: none, tls, reality)"
-        ),
-    }
-    if s.security() == "reality" && s.tls_settings.is_some() {
-        bail!("stream security \"reality\" cannot be combined with tlsSettings");
-    }
-    if s.security() == "tls" && s.reality_settings.is_some() {
-        bail!("stream security \"tls\" cannot be combined with realitySettings");
-    }
-    if s.network() == "grpc"
-        && s.grpc_settings
-            .as_ref()
-            .map(|g| g.multi_mode)
-            .unwrap_or(false)
-    {
-        bail!("gRPC multiMode is not supported by this build");
-    }
-    Ok(())
+    // The transport whitelist, per-transport settings checks and the
+    // security/transport cross-combination checks live in
+    // `transport::validate_stream`.
+    crate::transport::validate_stream(stream)
 }
 
 enum InboundKind {
@@ -1091,9 +1065,30 @@ impl Instance {
     ) -> Result<()> {
         let _ = tcp.set_nodelay(true);
         let raw: BoxStream = boxed(tcp);
+        self.handle_transport_stream(inbound, raw).await
+    }
+
+    /// Runs the transport handshake (TLS, WS, gRPC, ...) on a byte stream that
+    /// came from a TCP listener, mKCP, QUIC, or a domain socket.
+    async fn handle_transport_stream(
+        self: Arc<Self>,
+        inbound: Arc<Inbound>,
+        raw: BoxStream,
+    ) -> Result<()> {
         let stream = transport::accept(raw, inbound.stream.as_ref())
             .await
             .context("inbound transport handshake")?;
+        self.handle_protocol_stream(inbound, stream).await
+    }
+
+    /// Runs the inbound protocol handshake on a stream whose transport layer
+    /// is already established (for XHTTP the transport listener produces the
+    /// finished stream directly).
+    async fn handle_protocol_stream(
+        self: Arc<Self>,
+        inbound: Arc<Inbound>,
+        stream: BoxStream,
+    ) -> Result<()> {
         let accepted = match &inbound.kind {
             InboundKind::Socks(h) => h.accept(stream).await,
             InboundKind::Http(h) => h.accept(stream).await,
@@ -1290,6 +1285,48 @@ impl Instance {
         let mut tasks = Vec::new();
         let mut addrs = Vec::new();
         for inbound in &self.inbounds {
+            let stream_cfg = inbound.stream.as_ref();
+            if transport::is_datagram_transport(stream_cfg)
+                || transport::is_domainsocket_transport(stream_cfg)
+                || transport::is_xhttp_transport(stream_cfg)
+            {
+                let xhttp = transport::is_xhttp_transport(stream_cfg);
+                let instance = self.clone();
+                let inb = inbound.clone();
+                let on_conn: transport::ConnHandler = Box::new(move |stream| {
+                    let engine = instance.clone();
+                    let inbound = inb.clone();
+                    tokio::spawn(async move {
+                        let result = if xhttp {
+                            engine.handle_protocol_stream(inbound.clone(), stream).await
+                        } else {
+                            engine
+                                .handle_transport_stream(inbound.clone(), stream)
+                                .await
+                        };
+                        if let Err(e) = result {
+                            tracing::debug!(inbound = %inbound.tag, error = %format!("{e:#}"), "connection closed with error");
+                        }
+                    });
+                });
+                let local = transport::listen_special(
+                    inbound.listen.as_str(),
+                    inbound.port,
+                    stream_cfg,
+                    shutdown_rx.clone(),
+                    on_conn,
+                )
+                .await
+                .with_context(|| format!("bind inbound \"{}\"", inbound.tag))?;
+                addrs.push(local);
+                tracing::info!(
+                    "inbound \"{}\" listening on {} ({:?})",
+                    inbound.tag,
+                    local,
+                    inbound.kind_name()
+                );
+                continue;
+            }
             let local: SocketAddr;
             let mut tcp_listener: Option<TcpListener> = None;
             let mut udp_socket: Option<Arc<UdpSocket>> = None;
