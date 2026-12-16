@@ -1668,6 +1668,20 @@ async fn grpc_alter_inbound_add_user_for_xrayr_style_accounts() -> Result<()> {
     let (instance, server) = start(cfg).await?;
     let ports: Vec<u16> = server.addrs.iter().map(|a| a.port()).collect();
     let api_port = ports[0];
+    {
+        use x_rust::api::proto;
+        // A dynamic Vision flow must be checked against the inbound's
+        // security/network just like a static config would be. `vmess-in`
+        // is plain TCP, so adding a VLESS-style user with Vision there is an
+        // invalid argument even though the account protobuf decodes fine.
+        let (account_type, account) =
+            proto::encode_account("vless", USER_B_UUID, Some("xtls-rprx-vision"));
+        let status = grpc_add_user(api_port, "vmess-in", USER_B, &account_type, &account).await?;
+        assert_eq!(
+            status, 3,
+            "AddUser with an incompatible flow must be rejected (INVALID_ARGUMENT)"
+        );
+    }
     let echo = echo_server().await?;
     let payload = user_payload(19);
     let expected = payload.len() as u64;

@@ -1208,6 +1208,31 @@ impl Instance {
             .and_then(|inbound| inbound.users.clone())
     }
 
+    /// Validates a flow value against the inbound's configured security and
+    /// network, mirroring the static-config validation so AddUser cannot
+    /// enable Vision on e.g. a plain-TCP or WebSocket inbound.
+    pub fn validate_user_flow(&self, tag: &str, flow: Option<&str>) -> Result<()> {
+        let Some(flow) = flow.filter(|f| !f.is_empty()) else {
+            return Ok(());
+        };
+        let Some(inbound) = self.inbounds.iter().find(|i| i.tag == tag) else {
+            bail!("unknown inbound \"{tag}\"");
+        };
+        let security = inbound
+            .stream
+            .as_ref()
+            .map(|s| s.security())
+            .unwrap_or("none")
+            .to_owned();
+        let network = inbound
+            .stream
+            .as_ref()
+            .map(|s| s.network().to_owned())
+            .unwrap_or_else(|| "tcp".to_owned());
+        crate::transport::vision::validate_flow_combination(flow, &security, &network)
+            .with_context(|| format!("invalid flow for inbound \"{tag}\""))
+    }
+
     /// Registers a `UserStore` for an existing inbound. Protocol inbounds do
     /// this from `build_inbound`; tests and embedders can attach one to an
     /// inbound whose protocol does not implement `UserStore` yet.
@@ -2962,5 +2987,54 @@ impl Drop for Running {
         for task in &self.tasks {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn instance_with_inbound(inbound: Value) -> Result<Arc<Instance>> {
+        let config: Config = serde_json::from_value(json!({
+            "inbounds": [inbound],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        }))?;
+        Ok(Arc::new(Instance::from_config(config)?))
+    }
+
+    #[test]
+    fn dynamic_user_flow_is_validated_against_the_inbound() {
+        let plain = instance_with_inbound(json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": []}, "streamSettings": {"network": "tcp", "security": "none"}
+        }))
+        .unwrap();
+        assert!(plain.validate_user_flow("in", None).is_ok());
+        assert!(plain.validate_user_flow("in", Some("")).is_ok());
+        let err = plain
+            .validate_user_flow("in", Some("xtls-rprx-vision"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires security"),
+            "unexpected error: {err:#}"
+        );
+
+        let tls = instance_with_inbound(json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+            "settings": {"clients": []},
+            "streamSettings": {
+                "network": "tcp", "security": "tls",
+                "tlsSettings": {"certificates": [{"certificateFile": "tests/fixtures/localhost.crt", "keyFile": "tests/fixtures/localhost.key"}]}
+            }
+        }))
+        .unwrap();
+        assert!(tls
+            .validate_user_flow("in", Some("xtls-rprx-vision"))
+            .is_ok());
+        assert!(tls.validate_user_flow("missing", None).is_ok());
+        assert!(tls
+            .validate_user_flow("missing", Some("xtls-rprx-vision"))
+            .is_err());
     }
 }

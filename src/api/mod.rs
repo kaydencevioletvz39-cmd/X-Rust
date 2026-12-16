@@ -339,6 +339,9 @@ fn handler_alter(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, Gr
             let Some(store) = instance.user_store(&request.tag) else {
                 return Err(no_user_store(&request.tag));
             };
+            instance
+                .validate_user_flow(&request.tag, add.flow.as_deref())
+                .map_err(|e| GrpcError::invalid_argument(format!("{e:#}")))?;
             if store
                 .user_emails(&request.tag)
                 .iter()
