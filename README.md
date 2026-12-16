@@ -62,23 +62,25 @@
 
 ### 路由
 
-`routing.rules` 中按顺序匹配的首条带 `outboundTag` 的规则生效；`routing.domainStrategy` 支持 `AsIs`（默认）、`IPIfNonMatch`、`IPOnDemand`。支持：
+`routing.rules` 中按顺序匹配的首条带 `outboundTag` 或 `balancerTag` 的规则生效（两者同时出现时 `outboundTag` 优先）；`routing.domainStrategy` 支持 `AsIs`（默认）、`IPIfNonMatch`、`IPOnDemand`。支持：
 
-- `domain`：`domain:` / `full:` / `keyword:` / 裸域名 / `regexp:` / `dotless:` / `geosite:CODE[@attr...]`
+- `domain`：裸域名（与 Xray `geodata.Domain_Substr` 一致：**子串匹配**，会命中 `notexample.com`、`example.com.evil.net`）/ `domain:`（标签后缀，命中 `example.com` 与 `*.example.com`）/ `full:`（精确）/ `keyword:`（子串）/ `regexp:` / `dotless:` / `geosite:CODE[@attr...]`；从旧版“裸域名 = 后缀匹配”迁移的配置请改用 `domain:`
 - `ip`：CIDR、单个 IP、`geoip:CODE`（`!` 前缀反转）
 - `source` / `sourceIP`：入站源 IP，语法与 `ip` 相同（`!` 反转）
 - `sourcePort`：入站连接源端口（数字、范围或数组）
 - `localIP` / `localPort`：入站监听侧地址与端口，语法分别与 `ip` / `port` 相同
 - `protocol`：嗅探出的内容协议前缀（嗅探结果为 `http1` / `tls`，配置 `http` 通过前缀匹配命中 HTTP/1.x；需开启 sniffing）
 - `user`：已认证用户的 email（精确匹配或 `regexp:` 正则；无认证用户时不命中）
-- `attrs`：嗅探出的 HTTP 属性对象（键小写；值为正则，兼容 `regexp:` 前缀；每个键都必须存在且匹配，如 `{":method": "POST"}`；无嗅探属性时不命中）
+- `attrs`：嗅探出的 HTTP 属性对象（规则键小写、值**原样按正则编译**，不做 `regexp:` 前缀剥离，与 Xray `regexp.MustCompile` 一致；每个键都必须存在且 value 正则匹配，如 `{":method": "POST"}`；无嗅探属性时不命中）
 - `port`：数字、`80,443,8000-9000`、数组
 - `network`：`tcp` / `raw` / `udp`
-- `inboundTag`、`outboundTag`
+- `inboundTag`、`outboundTag`、`balancerTag`
 
-入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据；HTTP 属性 `:method` / `:path` / `:host` 与请求头用于 `attrs` 路由。`domainsExcluded` / `ipsExcluded` 按 Xray 规则在 `check` 阶段编译并校验：域名支持裸值 / `domain:` / `keyword:`（子串）、`full:`（精确）、`regexp:`、`dotless:`、`geosite:CODE[@attr]`，IP 支持 CIDR / 单 IP / `!` 反转 / `geoip:CODE`；非法或 `ext:` 条目直接报错。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
+`routing.balancers`（Xray 平衡器）支持 `tag`、`selector`（字符串或数组，按前缀匹配 outbound tag，候选按 tag 字典序去重排序，与 Xray `Manager.Select` 一致）、`strategy.type`（`random` 默认、`roundRobin`、`leastLoad`、`leastPing`；无 observatory，后两者分别退化为轮询/随机并接受/忽略 `settings`）与 `fallbackTag`（无候选时使用）。配置校验拒绝空 tag、空 selector、重复平衡器 tag、未知策略、未知 `fallbackTag` 与规则引用未定义平衡器；规则必须至少指定 `outboundTag` 或 `balancerTag`。
 
-`geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（`:method` / `:path` / `:host` 与小写 header 名）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
+入站的 `sniffing` 段（Xray 兼容）支持 TCP 首包 HTTP `Host` / TLS ClientHello SNI 嗅探：`enabled`、`destOverride`（`http` / `tls`，`https` / `ssl` 作为别名）、`domainsExcluded`、`ipsExcluded`、`routeOnly`。嗅探到的域名在命中 `destOverride` 且未被排除时替换路由目标（保留原目标端口，与 Xray 一致）；`routeOnly=true` 时嗅探域名仅用于路由，拨号仍使用原目标，`routeOnly=false`（默认）时路由与拨号都使用嗅探域名。首包通过 replay 流完整回注，不丢数据（含 `early_data` 首包：SS2022/普通 HTTP 入站的首个载荷分块也会被嗅探且只转发一次；UDP 会话不做嗅探）。HTTP 属性为 `:method`（原样 token）、`:path`（含 query）与每个请求头（键小写，含 `host`），用于 `attrs` 路由；HTTP `Host` 按 Go `SplitHostPort`/`Atoi` 解析：`example.com:` 有效、`example.com:abc` 不覆盖、`[::1]:8080` → `::1`，IP 字面量 Host（如 `10.0.0.1`）会生成 IP 目标，从而命中 `ip:` 规则。`domainsExcluded` / `ipsExcluded` 按 Xray 规则在 `check` 阶段编译并校验：域名支持裸值 / `domain:` / `keyword:`（子串）、`full:`（精确）、`regexp:`、`dotless:`、`geosite:CODE[@attr]`，IP 支持 CIDR / 单 IP / `!` 反转 / `geoip:CODE`；空字符串 `domainsExcluded` 条目等同 `Substr("")`（排除所有域名），空的 `ipsExcluded` 条目与非法/`ext:` 条目直接报错。`destOverride` 中的 `quic` / `fakedns`（含 `fakedns+others`）被接受但无效果（未实现 QUIC / FakeDNS sniffing），未知 `destOverride` 协议名和未知 `sniffing` 字段在 `check` 阶段明确报错；`metadataOnly` 配置被接受但无效果，BitTorrent sniffing 仍未实现。
+
+`geosite.dat` / `geoip.dat` 从 `XRAY_LOCATION_ASSET`（XrayR-rs 会设置为配置目录）、可执行文件目录或当前工作目录加载。引用了 `geosite:` / `geoip:` 但文件或 code 缺失，或出现 `ext:` 等不支持的条目时，`x-rust check` 会明确报错。`source`（也接受 `sourceIP`）按入站连接的源 IP 匹配，语法与 `ip` 相同（CIDR / 单 IP / `geoip:CODE` / `!` 反转）；`protocol` 匹配嗅探出的内容协议前缀（嗅探结果为 `http1` / `tls`，需开启 inbound `sniffing`，无嗅探上下文时不命中）；`user` 按认证后的用户 email 匹配（精确或 `regexp:`，同样需要认证上下文）；`attrs` 匹配嗅探出的 HTTP 属性（键小写，上下文键不 trim；`:method` 原样、`:path`、各 header 小写名如 `host`）；`vlessRoute` / `process` / `localOS` / `webhook` / `ext:` 等不支持的路由条件仍会报错；没有任何受支持条件的规则也会被拒绝（避免变成匹配全部流量的规则）。
 
 ## 快速开始
 
@@ -284,7 +286,7 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 - `finalmask` 只支持 `tcp` 的 `fragment` 与 `header-custom`；`udp`、`transform` 和其它类型都会报错。
 - Trojan 的 `clients[].flow` 与 `servers[].flow` 非空时在启动前报错（Xray v26.11.9 已移除 Trojan flow）。
 - VLESS 的 `flow` 必须是 `xtls-rprx-vision`（或其 `-udp443` 后缀），且只能与 `tls`/`reality` + `tcp`/`raw` 组合。
-- VLESS / Trojan 入站的 `settings.fallbacks` 支持默认项以及按 TLS SNI（`name`）、协商 ALPN（`alpn`）与 HTTP 精确 `path` 匹配的项（`dest` 为端口数字或 `host:port`，端口 0 报错；`xver` 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2；可选 `type` 仅接受 `tcp`）。VLESS 非 VLESS 首字节/未知 UUID 的请求、Trojan 密码帧不匹配的请求会按最具体的匹配项转发到 fallback 目标并回注首包；`xver` 大于 2 报错。首包预读使用单一整体 deadline：分片到达且仍可能是合法 VLESS/Trojan 首部时会回注给正常握手，不会误入 fallback。
+- VLESS / Trojan 入站的 `settings.fallbacks` 支持默认项以及按 TLS SNI（`name`，精确优先、必要时最长 `contains`，并复现 Xray 的默认桶继承规则）、协商 ALPN（`alpn`）与 HTTP 精确 `path`（必须为空或以 `/` 开头）匹配的项（`dest` 为端口数字或 `host:port`，端口 0 报错；`xver` 仅接受 JSON 整数 0/1/2，向 fallback 目标发送 PROXY protocol v1/v2；可选 `type` 仅接受 `tcp`；`name`/`alpn`/`path` 必须是字符串）。VLESS 非 VLESS 首字节/未知 UUID 的请求、Trojan 密码帧不匹配的请求会按 Xray 的 `name → alpn → path` 桶选择转发到 fallback 目标并回注首包；`xver` 大于 2 报错。首包预读使用单一整体 deadline：分片到达且仍可能是合法 VLESS/Trojan 首部时会回注给正常握手，不会误入 fallback。
   - **安全边界**：与 Xray 的 fallback 一样，配置了 `fallbacks` 的 VLESS/Trojan 入站端口会对任何能连到该端口的客户端开放一条“认证前”的 TCP 转发通道到 `dest`（未通过代理认证的字节会原样转发并回传响应）。因此 `dest` 必须是你信任的本地/受控目标；若 `dest` 不是回环地址，启动时会打印 `WARN` 日志提醒。
 
 ## 控制面：日志、统计与 gRPC API
@@ -380,10 +382,11 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **166 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs 路由、routeOnly 目标拆分、sniffing 排除规则编译、fallback 预读/SNI 匹配、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY dest flight 回放、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
+| `cargo test --lib` | **195 passed**（含 geosite/geoip 解析、source/sourcePort/localIP/localPort/protocol/user/attrs/balancerTag 路由、routing balancers、bare 域名子串语义、routeOnly 目标拆分、sniffing 排除规则编译与 early_data/UDP 嗅探、fallback 预读/桶继承/委托 failover/环检测、domainStrategy、freedom domainStrategy、HTTP/TLS sniff 解析与属性、selector/fallback/load-balance 出站、REALITY 回放与 dest 校验、RSA CertificateVerify 向量、KCP/XHTTP/TLS 缓存、policy、TLS 兼容字段、SS 动态用户、动态 flow 与 fallback 选择单测） |
 | `cargo test --test integration` | **39 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数、RSA 证书指纹客户端、mux 慢会话不阻塞、XrayR-rs 风格 tlsSettings、rejectUnknownSni、min/maxVersion、内联证书、cipherSuites、sniffing destOverride 与排除规则、VLESS/Trojan fallback（含 SNI 匹配）与 PROXY protocol、freedom domainStrategy/sendThrough、user 路由、attrs 路由） |
 | `cargo test --test control_plane` | **18 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数、policy 超时/单边关闭、空 clients 入站与 XrayR-rs 风格 AddUser 账户） |
 | `cargo test --test p1_security` | **6 passed**（含 TLS 兼容字段接受/不支持项报错校验、VLESS/Trojan fallbacks 校验、sniffing 配置校验） |
+| `cargo test --test robustness` | **10 passed**（恶意/畸形配置矩阵与线缆输入：嗅探/fallback/出站/路由非法配置、恶意 TLS/HTTP 载荷、不可达 fallback、分片 VLESS 请求、握手超时下不 panic 不挂起） |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings` | 通过（无 `-A` 放行） |
 | `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过（P2 的 7 个 XHTTP 用例在 26.11.9 上双向通过，含 `stream-up`/`stream-one` 及 TLS 变体）；离线 REALITY 两个用例双向通过 |
@@ -537,7 +540,7 @@ scripts/
 - `.github/workflows/ci.yml`：
   - `rustfmt`：`cargo fmt --all --check`
   - `clippy`：`cargo clippy --locked --all-targets -- -D warnings`（无 `-A` 放行，告警即失败）
-  - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
+  - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、`--test robustness`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
   - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块、用 `xhttp` 过滤跑一遍 XHTTP 块（含 `stream-up`/`stream-one` 双向）
 - `.github/workflows/release.yml`：推送 `v*` 标签（或 `workflow_dispatch` 的 dry-run）构建并发布 7 个预编译资产，文件名固定：
 

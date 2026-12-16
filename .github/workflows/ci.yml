@@ -56,6 +56,8 @@ jobs:
         run: cargo test --locked --test control_plane
       - name: P1 security tests (REALITY fallback, unsupported config combos)
         run: cargo test --locked --test p1_security
+      - name: Robustness tests (hostile configs and wire inputs)
+        run: cargo test --locked --test robustness
       - name: Debug build
         run: cargo build --locked
       - name: Release build
