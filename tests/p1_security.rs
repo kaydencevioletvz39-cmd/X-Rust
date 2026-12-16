@@ -324,3 +324,41 @@ fn tls_compat_settings_are_accepted_and_unsupported_ones_rejected() -> Result<()
     );
     Ok(())
 }
+
+/// XrayR-rs/Xboard panels can emit `settings.fallbacks`; until fallback
+/// forwarding exists the inbound must be rejected rather than silently
+/// dropping non-VLESS/Trojan traffic.
+#[test]
+fn fallbacks_are_rejected_until_supported() {
+    let base = |protocol: &str, fallbacks: Value| -> Config {
+        serde_json::from_value(json!({
+            "inbounds": [{
+                "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": protocol,
+                "settings": {
+                    "clients": [{"id": "00112233-4455-6677-8899-aabbccddeeff", "password": "pw"}],
+                    "decryption": "none",
+                    "fallbacks": fallbacks
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }))
+        .unwrap()
+    };
+
+    for protocol in ["vless", "trojan"] {
+        let err = match Instance::from_config(base(
+            protocol,
+            json!([{"dest": 8080, "name": "", "alpn": "", "path": ""}]),
+        )) {
+            Ok(_) => panic!("non-empty fallbacks must be rejected"),
+            Err(e) => e,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("fallbacks"), "{protocol}: {text}");
+
+        // An empty fallback list is harmless and accepted.
+        Instance::from_config(base(protocol, json!([])))
+            .with_context(|| format!("{protocol} with empty fallbacks should load"))
+            .unwrap();
+    }
+}

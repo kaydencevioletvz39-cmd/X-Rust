@@ -589,6 +589,26 @@ fn parse_plugin(obj: &Value) -> Option<(String, String)> {
     Some((name, opts))
 }
 
+/// Rejects VLESS/Trojan `settings.fallbacks` until fallback forwarding is
+/// implemented, rather than silently dropping traffic that is meant to reach
+/// the fallback destination.
+fn reject_fallbacks(protocol: &str, settings: &Value) -> Result<()> {
+    let Some(fb) = settings.get("fallbacks") else {
+        return Ok(());
+    };
+    let present = match fb {
+        Value::Array(items) => !items.is_empty(),
+        Value::Null => false,
+        _ => true,
+    };
+    if present {
+        bail!(
+            "{protocol} inbound \"fallbacks\" is not supported by this build; remove settings.fallbacks (fallback traffic would otherwise be dropped)"
+        );
+    }
+    Ok(())
+}
+
 fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     validate_stream(&cfg.stream_settings)?;
     if let Some(s) = &cfg.stream_settings {
@@ -626,6 +646,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Http(Arc::new(HttpInbound::new(users)))
         }
         "vless" => {
+            reject_fallbacks("VLESS", settings)?;
             let decryption = json_str(settings, "decryption").unwrap_or("none");
             if !decryption.eq_ignore_ascii_case("none") {
                 vless_enc = Some(Arc::new(
@@ -674,6 +695,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Vmess(Arc::new(VmessInbound::new_with_users(users)))
         }
         "trojan" => {
+            reject_fallbacks("Trojan", settings)?;
             let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let pw = json_str(client, "password").context("Trojan client is missing \"password\"")?;
