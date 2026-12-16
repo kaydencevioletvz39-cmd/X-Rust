@@ -46,13 +46,16 @@ const OPT_GLOBAL_PADDING: u8 = 0x08;
 pub struct LegacyUser {
     pub id: [u8; 16],
     pub cmd_key: [u8; 16],
+    /// Email of the account, carried into `Accepted.email` on success.
+    pub email: String,
 }
 
 impl LegacyUser {
-    pub fn new(id: [u8; 16]) -> Self {
+    pub fn new(id: [u8; 16], email: impl Into<String>) -> Self {
         Self {
             id,
             cmd_key: command_key(&id),
+            email: email.into(),
         }
     }
 }
@@ -322,6 +325,7 @@ pub async fn accept_legacy(
         stream: Box::new(legacy),
         session: InboundSession::Plain,
         early_data: Vec::new(),
+        email: (!user.email.is_empty()).then_some(user.email.clone()),
     }))
 }
 
@@ -617,7 +621,7 @@ mod tests {
     async fn accepts_legacy_request_and_decodes_body() {
         let timestamp = 1_700_000_000u64;
         let id = ID;
-        let user = LegacyUser::new(id);
+        let user = LegacyUser::new(id, "legacy@example.com");
         let auth = hmac_md5(&id, &timestamp.to_be_bytes());
         let header_iv = timestamp_iv(timestamp);
         let body_iv = [0x11u8; 16];
@@ -654,7 +658,7 @@ mod tests {
 
         let accepted = accept_legacy(
             &mut server_stream,
-            &[LegacyUser::new(id)],
+            &[LegacyUser::new(id, "legacy@example.com")],
             &auth,
             timestamp + 5,
         )
@@ -665,6 +669,7 @@ mod tests {
             accepted.target,
             Target::new(Address::Ip("1.2.3.4".parse().unwrap()), 80)
         );
+        assert_eq!(accepted.email.as_deref(), Some("legacy@example.com"));
         let mut accepted_stream = accepted.stream;
         let mut received = vec![0u8; payload.len()];
         accepted_stream.read_exact(&mut received).await.unwrap();
@@ -701,9 +706,14 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64);
         let mut server_stream: BoxStream = Box::new(server);
         client.write_all(&auth).await.unwrap();
-        let result = accept_legacy(&mut server_stream, &[LegacyUser::new(ID)], &auth, timestamp)
-            .await
-            .unwrap();
+        let result = accept_legacy(
+            &mut server_stream,
+            &[LegacyUser::new(ID, "")],
+            &auth,
+            timestamp,
+        )
+        .await
+        .unwrap();
         assert!(result.is_none());
     }
 }

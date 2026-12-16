@@ -1160,13 +1160,15 @@ impl VmessInbound {
             .collect()
     }
 
-    fn match_user(&self, auth: &[u8; 16]) -> Option<[u8; 16]> {
+    /// Authenticates a VMessAEAD auth id against the live user table and
+    /// returns `(command_key, email)` of the matching account.
+    fn match_user(&self, auth: &[u8; 16]) -> Option<([u8; 16], String)> {
         let now = now_secs();
         for user in self.users.read().unwrap().iter() {
             if let Some(t) = open_auth_id(&user.command_key, auth) {
                 let skew = if t > now { t - now } else { now - t };
                 if skew <= 120 {
-                    return Some(user.command_key);
+                    return Some((user.command_key, user.email.clone()));
                 }
             }
         }
@@ -1190,14 +1192,14 @@ impl VmessInbound {
             .read_exact(&mut auth)
             .await
             .context("read VMess auth id")?;
-        let Some(command_key) = self.match_user(&auth) else {
+        let Some((command_key, email)) = self.match_user(&auth) else {
             // Not a VMessAEAD auth id: try the legacy (alterId) request format.
             let legacy: Vec<crate::protocol::legacy_vmess::LegacyUser> = self
                 .users
                 .read()
                 .unwrap()
                 .iter()
-                .map(|u| crate::protocol::legacy_vmess::LegacyUser::new(u.id))
+                .map(|u| crate::protocol::legacy_vmess::LegacyUser::new(u.id, u.email.clone()))
                 .collect();
             if let Some(accepted) = crate::protocol::legacy_vmess::accept_legacy(
                 &mut stream,
@@ -1244,6 +1246,7 @@ impl VmessInbound {
             stream,
             session: InboundSession::Vmess(session),
             early_data: Vec::new(),
+            email: (!email.is_empty()).then_some(email),
         })
     }
 }
@@ -1597,5 +1600,55 @@ mod tests {
         // After removing the last configured user, the inbound must reject
         // every credential rather than fall open.
         assert!(inbound.user_emails("in").is_empty());
+    }
+
+    #[test]
+    fn match_user_reports_the_authenticated_email() {
+        let id = [0x11u8; 16];
+        let inbound = VmessInbound::new_with_users(vec![(id, "vmess@example.com".to_string())]);
+        let auth = auth_id(&command_key(&id), now_secs(), &[1, 2, 3, 4]);
+        let (key, email) = inbound.match_user(&auth).unwrap();
+        assert_eq!(key, command_key(&id));
+        assert_eq!(email, "vmess@example.com");
+
+        // A user created without an email keeps an empty string here; `accept`
+        // turns that into `Accepted.email == None`.
+        let anonymous = [0x22u8; 16];
+        let inbound = VmessInbound::new([anonymous]);
+        let auth = auth_id(&command_key(&anonymous), now_secs(), &[5, 6, 7, 8]);
+        let (key, email) = inbound.match_user(&auth).unwrap();
+        assert_eq!(key, command_key(&anonymous));
+        assert!(email.is_empty());
+
+        // Unknown auth ids do not match any user.
+        assert!(inbound.match_user(&[0u8; 16]).is_none());
+    }
+
+    #[tokio::test]
+    async fn accept_reports_authenticated_email() {
+        let id = [0x33u8; 16];
+        let inbound = VmessInbound::new_with_users(vec![(id, "vmess@example.com".to_string())]);
+        let mut plain = Vec::new();
+        plain.push(VERSION);
+        plain.extend_from_slice(&[0x11u8; 16]); // request IV
+        plain.extend_from_slice(&[0x22u8; 16]); // request key
+        plain.push(0x42); // response marker
+        plain.push(OPTIONS_DEFAULT);
+        plain.push(SEC_AES128_GCM); // padding length 0, security AES-128-GCM
+        plain.push(0); // reserved
+        plain.push(CMD_TCP);
+        write_target_vmess(&mut plain, &Target::from_host_port("example.com", 443))
+            .await
+            .unwrap();
+        let hash = fnv1a(&plain).to_be_bytes();
+        plain.extend_from_slice(&hash);
+        let wire = seal_request_header(&command_key(&id), &plain, now_secs()).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(8192);
+        let server_stream: BoxStream = Box::new(server);
+        client.write_all(&wire).await.unwrap();
+        let accepted = inbound.accept(server_stream).await.unwrap();
+        assert_eq!(accepted.email.as_deref(), Some("vmess@example.com"));
+        assert_eq!(accepted.target, Target::from_host_port("example.com", 443));
     }
 }

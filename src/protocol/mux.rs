@@ -31,6 +31,7 @@ use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -665,7 +666,13 @@ impl SessionEntry {
 
 /// Runs a Mux.Cool server on `stream`. `stream` must already be at the mux
 /// framing layer (protocol handshake and response header done).
-pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String) -> Result<()> {
+pub async fn serve(
+    stream: BoxStream,
+    engine: Arc<Instance>,
+    inbound_tag: String,
+    email: Option<String>,
+    peer: Option<SocketAddr>,
+) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(512);
     let writer_task = tokio::spawn(async move {
@@ -699,6 +706,16 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                     let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(64);
                     if network == NETWORK_UDP {
                         let out_tag = engine.select_outbound(&target, &inbound_tag);
+                        engine.log_accept(
+                            peer,
+                            "udp",
+                            &target,
+                            &inbound_tag,
+                            &out_tag,
+                            email.as_deref(),
+                        );
+                        let reporter =
+                            engine.traffic_reporter(&inbound_tag, &out_tag, email.clone());
                         let engine2 = engine.clone();
                         let frames = frame_tx.clone();
                         let sessions2 = sessions.clone();
@@ -715,6 +732,7 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                         target2.clone(),
                                         data_rx,
                                         sink,
+                                        reporter,
                                     )
                                     .await
                                     {
@@ -738,6 +756,16 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                         );
                     } else {
                         let out_tag = engine.select_outbound(&target, &inbound_tag);
+                        engine.log_accept(
+                            peer,
+                            "tcp",
+                            &target,
+                            &inbound_tag,
+                            &out_tag,
+                            email.as_deref(),
+                        );
+                        let reporter =
+                            engine.traffic_reporter(&inbound_tag, &out_tag, email.clone());
                         let engine2 = engine.clone();
                         let frames = frame_tx.clone();
                         let sessions2 = sessions.clone();
@@ -760,6 +788,9 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                     if out_write.write_all(&chunk).await.is_err() {
                                         return true;
                                     }
+                                    if let Some(r) = &reporter {
+                                        r.uplink(chunk.len() as u64);
+                                    }
                                 }
                                 let _ = out_write.shutdown().await;
                                 false
@@ -776,6 +807,9 @@ pub async fn serve(stream: BoxStream, engine: Arc<Instance>, inbound_tag: String
                                         Ok(n) => {
                                             if frames.send(keep_tcp_frame(id, &buf[..n])).await.is_err() {
                                                 return false;
+                                            }
+                                            if let Some(r) = &reporter {
+                                                r.downlink(n as u64);
                                             }
                                         }
                                         Err(_) => {
@@ -893,7 +927,7 @@ pub async fn accept_vless(mut stream: BoxStream, inbound: &VlessInbound) -> Resu
         flow = crate::protocol::vless::parse_addons_flow(&addons)?;
     }
 
-    let configured = inbound.flow_for(&id)?;
+    let (configured, email) = inbound.account_for(&id)?;
     if flow != configured {
         if flow.is_empty() {
             bail!("VLESS account requires flow \"{configured}\" but the client sent no flow");
@@ -938,6 +972,7 @@ pub async fn accept_vless(mut stream: BoxStream, inbound: &VlessInbound) -> Resu
         stream,
         session,
         early_data: Vec::new(),
+        email: if email.is_empty() { None } else { Some(email) },
     })
 }
 

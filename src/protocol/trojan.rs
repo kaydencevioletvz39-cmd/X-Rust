@@ -97,14 +97,15 @@ impl TrojanInbound {
     pub async fn accept(&self, mut stream: BoxStream) -> Result<Accepted> {
         let mut key = [0u8; 56];
         stream.read_exact(&mut key).await?;
-        {
+        let email = {
             let users = self.users.read().unwrap();
             // An empty table means every user was removed; it never disables
             // authentication.
-            if users.is_empty() || !users.iter().any(|u| u.hash == key) {
+            let Some(user) = users.iter().find(|u| u.hash == key) else {
                 bail!("invalid Trojan password");
-            }
-        }
+            };
+            user.email.clone()
+        };
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).await?;
         if &crlf != b"\r\n" {
@@ -127,6 +128,7 @@ impl TrojanInbound {
             stream,
             session,
             early_data: Vec::new(),
+            email: (!email.is_empty()).then_some(email),
         })
     }
 }
@@ -328,5 +330,41 @@ mod tests {
         );
         inbound.remove_user("in", "trojan@example.com").unwrap();
         assert!(inbound.user_emails("in").is_empty());
+    }
+
+    #[tokio::test]
+    async fn accept_reports_authenticated_email() {
+        let target = Target::from_host_port("example.com", 443);
+        let mut head = Vec::new();
+        head.extend_from_slice(&password_hash("correct horse"));
+        head.extend_from_slice(b"\r\n");
+        head.push(COMMAND_TCP);
+        head.extend_from_slice(&encode_target_socks(&target).unwrap());
+        head.extend_from_slice(b"\r\n");
+
+        let inbound = TrojanInbound::new_with_users(vec![(
+            "correct horse".to_string(),
+            "trojan@example.com".to_string(),
+        )]);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_stream: BoxStream = Box::new(server);
+        client.write_all(&head).await.unwrap();
+        let accepted = inbound.accept(server_stream).await.unwrap();
+        assert_eq!(accepted.email.as_deref(), Some("trojan@example.com"));
+        assert_eq!(accepted.target, target);
+
+        // A user configured without an email reports None, not Some("").
+        let anonymous = TrojanInbound::new(vec!["anon".to_string()]);
+        let mut head = Vec::new();
+        head.extend_from_slice(&password_hash("anon"));
+        head.extend_from_slice(b"\r\n");
+        head.push(COMMAND_TCP);
+        head.extend_from_slice(&encode_target_socks(&target).unwrap());
+        head.extend_from_slice(b"\r\n");
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_stream: BoxStream = Box::new(server);
+        client.write_all(&head).await.unwrap();
+        let accepted = anonymous.accept(server_stream).await.unwrap();
+        assert_eq!(accepted.email, None);
     }
 }

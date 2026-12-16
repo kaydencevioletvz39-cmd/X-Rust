@@ -113,11 +113,12 @@ impl VlessInbound {
     }
 
     /// Authenticates `id` against the live user table (config users plus users
-    /// added through `UserStore`) and returns the flow configured for it.
+    /// added through `UserStore`) and returns the `(flow, email)` configured
+    /// for it.
     ///
     /// An empty table never authenticates anything: it means every user was
     /// removed, not that authentication is disabled.
-    pub fn flow_for(&self, id: &[u8; 16]) -> Result<String> {
+    pub fn account_for(&self, id: &[u8; 16]) -> Result<(String, String)> {
         let guard = self
             .users
             .read()
@@ -128,7 +129,12 @@ impl VlessInbound {
         let Some(user) = guard.get(id) else {
             bail!("unknown VLESS user");
         };
-        Ok(user.flow.clone())
+        Ok((user.flow.clone(), user.email.clone()))
+    }
+
+    /// Authenticates `id` and returns the flow configured for it.
+    pub fn flow_for(&self, id: &[u8; 16]) -> Result<String> {
+        self.account_for(id).map(|(flow, _)| flow)
     }
 
     pub async fn accept(&self, mut stream: BoxStream) -> Result<Accepted> {
@@ -153,7 +159,7 @@ impl VlessInbound {
         }
         let target = read_target_vmess(&mut stream).await?;
 
-        let user_flow = self.flow_for(&id)?;
+        let (user_flow, email) = self.account_for(&id)?;
         if flow != user_flow {
             if flow.is_empty() {
                 bail!("VLESS account requires flow \"{user_flow}\" but the client sent no flow");
@@ -176,6 +182,7 @@ impl VlessInbound {
             stream,
             session,
             early_data: Vec::new(),
+            email: (!email.is_empty()).then_some(email),
         })
     }
 }
@@ -510,5 +517,58 @@ mod tests {
         assert_eq!(inbound.flow_for(&id).unwrap(), FLOW_VISION);
         inbound.remove_user("in", "alice@example.com").unwrap();
         assert!(inbound.flow_for(&id).is_err());
+    }
+
+    #[test]
+    fn account_for_returns_config_and_dynamic_email() {
+        let id = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let inbound = VlessInbound::new_with_users(vec![(
+            id,
+            "alice@example.com".into(),
+            FLOW_VISION.into(),
+        )]);
+        let (flow, email) = inbound.account_for(&id).unwrap();
+        assert_eq!(flow, FLOW_VISION);
+        assert_eq!(email, "alice@example.com");
+        // `flow_for` stays compatible and returns only the flow.
+        assert_eq!(inbound.flow_for(&id).unwrap(), FLOW_VISION);
+
+        let dynamic_id = parse_uuid("11112222-3333-4444-5555-666677778888").unwrap();
+        let user = DynamicUser {
+            email: "bob@example.com".into(),
+            secret: "11112222-3333-4444-5555-666677778888".into(),
+            flow: Some(FLOW_VISION.into()),
+            method: None,
+        };
+        inbound.add_user("in", &user).unwrap();
+        let (flow, email) = inbound.account_for(&dynamic_id).unwrap();
+        assert_eq!(flow, FLOW_VISION);
+        assert_eq!(email, "bob@example.com");
+
+        inbound.remove_user("in", "bob@example.com").unwrap();
+        let err = inbound.account_for(&dynamic_id).unwrap_err().to_string();
+        assert!(err.contains("unknown VLESS user"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn accept_reports_authenticated_email() {
+        let id = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let inbound =
+            VlessInbound::new_with_users(vec![(id, "alice@example.com".into(), String::new())]);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_stream: BoxStream = Box::new(server);
+        let mut head = Vec::new();
+        head.push(VLESS_VERSION);
+        head.extend_from_slice(&id);
+        head.push(0); // no addons
+        head.push(1); // TCP
+        crate::address::encode_target_vmess_into(
+            &crate::address::Target::from_host_port("example.com", 443),
+            &mut head,
+        )
+        .unwrap();
+        client.write_all(&head).await.unwrap();
+        let accepted = inbound.accept(server_stream).await.unwrap();
+        assert_eq!(accepted.email.as_deref(), Some("alice@example.com"));
     }
 }

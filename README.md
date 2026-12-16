@@ -300,7 +300,7 @@ access 行格式与 Xray-core 一致（时间为 UTC，格式 `YYYY/MM/DD HH:MM:
 
 - 接受、拒绝（出站失败/握手失败）、UDP 关联都会写一行；`[<inboundTag> >> <outboundTag>]` 中出站失败时写所选 outbound 的 tag，UDP 关联没有单一出站时只写 `[<inboundTag>]`。
 - `email:` 来自已认证用户。单用户入站（`clients` 只有一个且带 `email`）会把该 email 作为流量归属，因此 `user>>>{email}>>>traffic>>>...` 与 access 日志的 `email:` 在单用户 VLESS/VMess/Trojan/Shadowsocks 入站上开箱可用；`Socks`/`HTTP` 入站为空。
-- 多用户入站的逐用户归属依赖协议 handler 上报用户；目前 `InboundSession::email()` 恒为 `None`，多用户入站只统计 `inbound>>>` / `outbound>>>` 计数器（见[已知限制](#已知限制与注意事项)）。
+- 逐用户归属：VLESS、VMess、Trojan、Shadowsocks（含 2022 多用户与动态用户）在 TCP、UDP 与 mux 子流上都会把流量计入 `user>>>{email}>>>traffic>>>uplink|downlink`，access 日志也写入该 email；Socks / HTTP 入站没有用户身份，只统计 `inbound>>>` / `outbound>>>` 计数器。
 - 统计只在配置里出现 `stats` 段时开启（与 Xray 相同）；计数器在首次使用时注册。
 
 ### 动态用户（UserStore）
@@ -361,17 +361,17 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 ### 最近一次验证结果
 
-2026-12-16，`main` 分支（提交 `1dae860`），Windows + Rust 1.100.1：
+2026-12-16，`main` 分支（逐用户流量归属改动后），Windows + Rust 1.100.1：
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --lib` | **100 passed** |
+| `cargo test --lib` | **110 passed** |
 | `cargo test --test integration` | **20 passed**（含域名/IPv6 目标、VLESS 动态用户 TCP+mux、Vision 流量计数） |
-| `cargo test --test control_plane` | **6 passed** |
+| `cargo test --test control_plane` | **12 passed**（含多用户逐用户流量计数、access log email、动态用户、mux 子流与 UDP 计数） |
 | `cargo test --test p1_security` | **3 passed** |
 | `cargo fmt --all --check` | 通过 |
 | `cargo clippy --locked --all-targets -- -D warnings`（CI 基线 `-A`） | 通过 |
-| `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过 |
+| `tests/xray_interop.py --version both` | 主矩阵 **144/144**（1.8.20 72/72、26.11.9 72/72）；P1/P2/P3 追加块全部通过；离线 REALITY 两个用例双向通过 |
 | `scripts/verify_control_plane.py` | **16/16** 检查通过 |
 
 ### 互通矩阵覆盖
@@ -382,7 +382,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
   - Trojan：TLS、WS+TLS、UDP over TLS、UDP over WS+TLS
   - SOCKS5、HTTP 代理
   - Shadowsocks：AEAD-2017 四种与 2022 三种的 TCP/UDP；2022 多用户（master PSK + user PSK，AES-128/256，TCP/UDP）；经典 AEAD 多用户（TCP/UDP）
-- **P1 追加**（5 个场景 × 2 方向）：VLESS+Vision+TLS、VLESS+Vision+REALITY、Trojan+REALITY、TLS fingerprint=chrome、TLS fingerprint=firefox。REALITY 用例的 `dest` 为 `www.apple.com:443`（Xray REALITY 服务端需从该站点获取真实证书链，需要外网），默认跳过（打印 `SKIP`）；设置 `XRUST_INTEROP_REALITY=1` 且可访问 `www.apple.com:443` 时才运行。CI 不设置该变量。
+- **P1 追加**：VLESS+Vision+TLS、TLS fingerprint=chrome、TLS fingerprint=firefox（外部场景 × 2 方向）；VLESS+Vision+REALITY、Trojan+REALITY（外部场景，`dest` 为 `www.apple.com:443`，默认跳过；设置 `XRUST_INTEROP_REALITY=1` 且可访问该站点时才运行；也可用 `XRUST_INTEROP_REALITY_DEST=host:port` 指向本地 dest）。此外默认运行两个**离线 REALITY** 场景 `p1-offline-vless-vision-reality`、`p1-offline-trojan-reality`：`dest` 是 `tests/reality_dest` 的本地 Go TLS 1.3 服务（仅 X25519，`GODEBUG=tlsmlkem=0`），两个方向都跑；没有 Go 时回退到 Python 本地 TLS dest，只跑 x-rust-server 方向并 SKIP 另一方向。
 - **P2 追加**：h2/http、XHTTP/SplitHTTP（packet-up、stream-up、stream-one，含 TLS）、gRPC multiMode、mKCP（含 header/seed 变体）、QUIC（含 security/header 变体，仅 v1.8.20）、DomainSocket（本地）、finalmask 的 TCP fragment/header-custom；按 Xray 版本自动跳过该版本已移除的传输。
 - **P3 追加**：
   - Mux.Cool/XUDP：VLESS / VMess / Trojan 的 TCP 与 UDP（Xray 客户端开启 `mux.enabled`，x-rust 客户端同样开启）
@@ -396,7 +396,7 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 - Xray 侧使用 `freedom` 的 `finalRules: allow` 以允许回环目标；TLS 使用自签 ECDSA 证书，Xray 客户端用 `pinnedPeerCertSha256`（v26）或 `allowInsecure`（v1.8.20）信任该证书。
 - Xray 的 Shadowsocks 入站默认只开 TCP，脚本在服务端 `settings.network` 中写入 `"tcp,udp"`；脚本给 Xray 进程设置 `XRAY_CONE_DISABLED=true`，让直连 UDP 用例不进入 Xray 的 cone/XUDP 全局 ID 模式。
 - Xray v26.11.9 的配置解析器只接受 AEAD-2017 与 Shadowsocks 2022；legacy stream cipher 与 `none` 由本地集成测试验证。Xray 1.8.20 与 v26 都已移除 VMess legacy（alterId）与 `security: "none"`（v1.8.20 仍接受 `none`），因此 legacy VMess 只做服务端接收并由本地测试覆盖。
-- P1–P3 追加块沿用旧版 `run_pair` 兼容层，使用所选内核中的第一个（`XRAY_BIN`）运行；`--version both` 时主矩阵跑两个内核，旧块只跑第一个。`vless-encryption` 这类仅 v26 支持的用例需要在 `--version 26.11.9` 下单独跑旧块。
+- P1–P3 追加块沿用旧版 `run_pair` 兼容层，使用所选内核中的第一个（`XRAY_BIN`）运行；`--version both` 时主矩阵跑两个内核，旧块只跑第一个。CI 额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块（含离线 REALITY）；`vless-encryption` 这类仅 v26 支持的用例需要在 `--version 26.11.9` 下单独跑旧块。
 
 `tests/xray_interop.py` 不会在 `cargo test` 中自动运行，它需要外部 Xray 二进制（`XRAY_BIN`、`XRAY_BIN_1_8_20`、`XRAY_BIN_26_11_9`，或 `--xray-bin` / `--xray-bin-1.8.20` / `--xray-bin-26.11.9`）：
 
@@ -477,7 +477,7 @@ scripts/
 9. **Vision 只做 padding 层**：`VisionStream` 在 VLESS 头之后按 `UUID | command | content_len | padding_len | content | padding` 分帧；不做外层 TLS socket 解包，因此没有 Xray 的 direct/splice 直通模式，但可与 Xray 的 Vision 对端互通。
 10. **Mux.Cool 是协议无关的流复用层**：VLESS（命令 3）、VMess（命令 3）与 Trojan（目标 `v1.mux.cool`）的入站握手只把 `v1.mux.cool` 交给 `core`，由 `mux::serve` 统一处理子流；客户端由 `MuxClient` 池复用一条 mux 连接并按 `concurrency` 限制并发子流。子流支持半关闭（发送 `End` 后仍可接收对端数据），UDP 子流按帧携带目标地址。
 11. **VLESS Encryption 在 VLESS 头之前**：加密握手在传输层之上、VLESS 请求头之前运行，`core` 只负责在入站握手前/出站拨号后包一层；BLAKE3 的 `derive_key` 需要任意字节上下文，`vless_enc` 用 BLAKE3 压缩函数计算 context key 再交给 `blake3::hazmat`。
-12. **控制面与转发路径解耦**：转发路径只在 `relay_tracked` 的两个方向任务里各加一次原子计数（`TrafficReporter::uplink/downlink`），`InboundSession::email()` 提供用户身份；access 日志在选路之后、转发之前写一行。gRPC API 走独立的 `api` 入站（h2c），不进路由器。
+12. **控制面与转发路径解耦**：协议认证后把用户 email 写入 `Accepted.email`，转发路径只在 `relay_tracked` 的两个方向任务、`run_udp_flow` 的收发分支与 mux 子流里各加一次原子计数（`TrafficReporter::uplink/downlink`）；access 日志在选路之后、转发之前写一行（mux 子流同样写）。gRPC API 走独立的 `api` 入站（h2c），不进路由器。
 
 ## 未实现与已知限制
 
@@ -508,7 +508,7 @@ scripts/
 - **Shadowsocks**：经典多用户仅支持 AEAD-2017；legacy stream cipher 与 `none` 只支持单用户；2022 多用户入站仅支持 AES 两种方法（chacha20 多 PSK 不支持，与 Xray 一致）；2022 relay 服务端只支持 AES 两种方法，TCP 转发时会把客户端盐值与固定头合并为一次写入以满足下一跳的单次读取握手（SIP022 §3.1.3），UDP 转发时用下一跳 PSK 重新加密 16 字节包头并原样回传下一跳的响应；SIP003 插件只转发 TCP，UDP 会在配置阶段或拨号时明确报错，插件进程随 `Running` 存活并在退出时终止；2022 TCP 盐值防重放缓存保留 60 秒，2022 UDP 服务端按会话维护 2048 个包序号的滑动重放窗口。
 - **HTTP 入站**：普通 HTTP 请求按 `Content-Length` / `Transfer-Encoding: chunked` 帧边界转发，客户端 keep-alive 时对同一目标复用上游连接（目标变化时重新拨号）；`UntilClose` 响应（无长度、非 chunked）会在响应结束后关闭客户端连接。HTTPS 必须走 `CONNECT`；不支持 HTTP/2 入站，也不支持 `CONNECT` 之后的 HTTP/2。
 - **路由**：只对目标地址本身做匹配；不会为了 IP 规则提前解析域名。
-- **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器只在单用户入站或实现了 `InboundSession::email()` 的协议 inbound 上非空；UDP 关联（SOCKS5 / VLESS 直连 / Trojan）不按字节计数，只写一行 access 日志。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
+- **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
 - **安全审计**：未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速等抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
 - **clippy 基线**：`cargo clippy --all-targets -- -D warnings` 在 main 基线上有既有告警（`protocol/*`、`transport/ws.rs`、`router.rs`、`core.rs` 的枚举大小等）以及 `tests/integration.rs` 的 `let_unit_value`；CI 用 `-A` 列出这些 lint 使门禁只对新增告警生效，清理后应删除这些 `-A`。
 - **归属声明**：本项目与 XTLS/Xray-core、xray-rust 项目没有隶属关系。测试向量和协议细节参考了 Xray-core 与 xray-rust（MPL-2.0）；详见 `tests/fixtures/README.md`。
@@ -520,9 +520,8 @@ scripts/
 - `.github/workflows/ci.yml`：
   - `rustfmt`：`cargo fmt --all --check`
   - `clippy`：`cargo clippy --all-targets -- -D warnings`（带基线 `-A` 列表，见文件内注释）
-  - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
-  - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵
-  - 注意：`--test p1_security` 目前在本地/手动运行，CI 尚未包含
+  - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
+  - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块
 - `.github/workflows/release.yml`：推送 `v*` 标签（或 `workflow_dispatch` 的 dry-run）构建并发布 7 个预编译资产，文件名固定：
 
   | 资产 | Rust target |

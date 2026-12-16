@@ -1061,6 +1061,11 @@ pub struct SsUdpServerPacket {
     pub target: Target,
     pub payload: Vec<u8>,
     pub reply: SsUdpReply,
+    /// Email of the user that authenticated the datagram, when the inbound
+    /// has a user table and the matched user has a non-empty email. `None` for
+    /// single-user modes (`ClassicStream`, `Ss2022Single`) and for users
+    /// configured without an email.
+    pub email: Option<String>,
 }
 
 enum SsUdpClientInner {
@@ -1827,10 +1832,21 @@ struct ClassicUser {
     email: String,
 }
 
+/// One user of a Shadowsocks 2022 multi-user inbound: the BLAKE3 hash of the
+/// user's PSK (what the EIH decrypts to), the PSK itself, and the email used
+/// for per-user attribution and `UserStore`.
+#[derive(Clone)]
+struct Ss2022User {
+    hash: [u8; 16],
+    key: Vec<u8>,
+    email: String,
+}
+
 enum SsInboundMode {
-    ClassicAead {
-        users: Vec<ClassicUser>,
-    },
+    /// Classic AEAD-2017 (including a single AEAD user). The user table lives
+    /// in `SsDynamicUsers::classic_aead` so that users from the configuration
+    /// and users added through `UserStore` share one live table.
+    ClassicAead,
     ClassicStream {
         method: SsMethod,
         key: Vec<u8>,
@@ -1839,11 +1855,12 @@ enum SsInboundMode {
         method: SsMethod,
         key: Vec<u8>,
     },
+    /// Shadowsocks 2022 multi-user (AES methods). The user table lives in
+    /// `SsDynamicUsers::s2022_multi`, one table for configured and dynamic
+    /// users.
     Ss2022Multi {
         method: SsMethod,
         master_key: Vec<u8>,
-        /// BLAKE3 hash of each user's PSK mapped to the PSK itself.
-        users: Vec<([u8; 16], Vec<u8>)>,
     },
     /// Shadowsocks 2022 relay server: `clients[].address`/`port` name the
     /// next hop; the EIH of each request identifies the user PSK and the
@@ -1867,20 +1884,41 @@ pub struct SsInbound {
     mode: SsInboundMode,
     replay: Mutex<HashMap<Vec<u8>, Instant>>,
     udp_sessions: Mutex<HashMap<(SocketAddr, Vec<u8>, u64), Arc<Mutex<S2022ServerUdpSession>>>>,
-    /// Users added at runtime through the P4 `HandlerService.AddUser` path.
+    /// Live user tables: users from the configuration plus users added at
+    /// runtime through the P4 `HandlerService.AddUser` path.
     dynamic: SsDynamicUsers,
 }
 
 #[derive(Default)]
 struct SsDynamicUsers {
     classic_aead: RwLock<Vec<ClassicUser>>,
-    s2022_multi: RwLock<Vec<Ss2022DynamicUser>>,
+    s2022_multi: RwLock<Vec<Ss2022User>>,
 }
 
-/// `(user PSK hash, user PSK, email)` for a dynamic Shadowsocks 2022 user.
-type Ss2022DynamicUser = ([u8; 16], Vec<u8>, String);
+/// `Some(email)` for a non-empty email, `None` for the empty placeholder used
+/// by single-user inbounds and users configured without an email.
+fn email_opt(email: &str) -> Option<String> {
+    if email.is_empty() {
+        None
+    } else {
+        Some(email.to_owned())
+    }
+}
 
 impl SsInbound {
+    /// Builds an inbound around the given live user tables.
+    fn with_users(mode: SsInboundMode, classic: Vec<ClassicUser>, s2022: Vec<Ss2022User>) -> Self {
+        Self {
+            mode,
+            replay: Mutex::new(HashMap::new()),
+            udp_sessions: Mutex::new(HashMap::new()),
+            dynamic: SsDynamicUsers {
+                classic_aead: RwLock::new(classic),
+                s2022_multi: RwLock::new(s2022),
+            },
+        }
+    }
+
     /// Single-user inbound (classic AEAD, legacy stream cipher, or SS2022).
     pub fn new(method: SsMethod, password: &str) -> Result<Self> {
         let key = if method.is_2022() {
@@ -1888,89 +1926,125 @@ impl SsInbound {
         } else {
             master_key(method, password)?
         };
-        let mode = if method.is_2022() {
-            SsInboundMode::Ss2022Single { method, key }
+        if method.is_2022() {
+            Ok(Self::with_users(
+                SsInboundMode::Ss2022Single { method, key },
+                Vec::new(),
+                Vec::new(),
+            ))
         } else if method.is_aead_2017() {
-            SsInboundMode::ClassicAead {
-                users: vec![ClassicUser {
+            Ok(Self::with_users(
+                SsInboundMode::ClassicAead,
+                vec![ClassicUser {
                     method,
                     key,
                     email: String::new(),
                 }],
-            }
+                Vec::new(),
+            ))
         } else {
-            SsInboundMode::ClassicStream { method, key }
-        };
-        Ok(Self {
-            mode,
-            replay: Mutex::new(HashMap::new()),
-            udp_sessions: Mutex::new(HashMap::new()),
-            dynamic: SsDynamicUsers::default(),
-        })
+            Ok(Self::with_users(
+                SsInboundMode::ClassicStream { method, key },
+                Vec::new(),
+                Vec::new(),
+            ))
+        }
     }
 
     /// Classic Shadowsocks `clients` list. AEAD-2017 entries may each have a
     /// different method and password; non-AEAD stream ciphers are single-user.
+    /// Configured users have no email; use [`Self::new_multi_with_emails`] to
+    /// attach one to each user.
     pub fn new_multi(users: &[(SsMethod, String)]) -> Result<Self> {
+        let users: Vec<(SsMethod, String, String)> = users
+            .iter()
+            .map(|(method, password)| (*method, password.clone(), String::new()))
+            .collect();
+        Self::new_multi_with_emails(&users)
+    }
+
+    /// Classic Shadowsocks `clients` list with per-user emails: `users` holds
+    /// `(method, password, email)` entries. The emails are returned on
+    /// [`Accepted::email`] and listed by `UserStore::user_emails`, so per-user
+    /// traffic counters and access-log `email:` fields work for configured
+    /// users as well.
+    pub fn new_multi_with_emails(users: &[(SsMethod, String, String)]) -> Result<Self> {
         if users.is_empty() {
             bail!("Shadowsocks inbound requires at least one user");
         }
-        if users.len() == 1 {
+        if users.len() == 1 && !users[0].0.is_aead_2017() {
+            // A single legacy stream cipher (or "none") keeps the fixed-key
+            // single-user path and has no user table, hence no email.
             return Self::new(users[0].0, &users[0].1);
         }
-        if users.iter().any(|(m, _)| m.is_2022()) {
+        if users.iter().any(|(m, _, _)| m.is_2022()) {
             bail!("Shadowsocks 2022 multi-user must use the 2022 multi-user constructor");
         }
-        if users.iter().any(|(m, _)| !m.is_aead_2017()) {
+        if users.iter().any(|(m, _, _)| !m.is_aead_2017()) {
             bail!(
                 "Shadowsocks legacy stream ciphers and \"none\" only support one user per inbound"
             );
         }
         let mut parsed = Vec::with_capacity(users.len());
-        for (method, password) in users {
+        for (method, password, email) in users {
             parsed.push(ClassicUser {
                 method: *method,
                 key: master_key(*method, password)?,
-                email: String::new(),
+                email: email.clone(),
             });
         }
-        Ok(Self {
-            mode: SsInboundMode::ClassicAead { users: parsed },
-            replay: Mutex::new(HashMap::new()),
-            udp_sessions: Mutex::new(HashMap::new()),
-            dynamic: SsDynamicUsers::default(),
-        })
+        Ok(Self::with_users(
+            SsInboundMode::ClassicAead,
+            parsed,
+            Vec::new(),
+        ))
     }
 
     /// Shadowsocks 2022 multi-user inbound: `master_password` is the server
     /// PSK shared with the client and every user has its own PSK.
+    /// Configured users have no email; use
+    /// [`Self::new_2022_multi_with_emails`] to attach one to each user.
     pub fn new_2022_multi(
         method: SsMethod,
         master_password: &str,
         user_passwords: &[String],
     ) -> Result<Self> {
+        let users: Vec<(String, String)> = user_passwords
+            .iter()
+            .map(|password| (password.clone(), String::new()))
+            .collect();
+        Self::new_2022_multi_with_emails(method, master_password, &users)
+    }
+
+    /// Shadowsocks 2022 multi-user inbound with per-user emails: `users` holds
+    /// `(user PSK, email)` entries. `master_password` is the server PSK shared
+    /// with the clients; each user PSK is the key the client's EIH resolves to.
+    pub fn new_2022_multi_with_emails(
+        method: SsMethod,
+        master_password: &str,
+        users: &[(String, String)],
+    ) -> Result<Self> {
         if !method.is_2022() || method == SsMethod::Ss2022ChaCha20Poly1305 {
             bail!("Shadowsocks 2022 multi-user supports only the AES BLAKE3 methods");
         }
         let master_key = parse_2022_key(master_password, method.key_len())?;
-        let mut users = Vec::with_capacity(user_passwords.len());
-        for password in user_passwords {
+        let mut parsed = Vec::with_capacity(users.len());
+        for (password, email) in users {
             let key = parse_2022_key(password, method.key_len())?;
-            users.push((user_psk_hash(&key), key));
+            parsed.push(Ss2022User {
+                hash: user_psk_hash(&key),
+                key,
+                email: email.clone(),
+            });
         }
-        if users.is_empty() {
+        if parsed.is_empty() {
             bail!("Shadowsocks 2022 multi-user requires at least one user");
         }
-        Ok(Self {
-            mode: SsInboundMode::Ss2022Multi {
-                method,
-                master_key,
-                users,
-            },
-            replay: Mutex::new(HashMap::new()),
-            udp_sessions: Mutex::new(HashMap::new()),
-            dynamic: SsDynamicUsers::default(),
-        })
+        Ok(Self::with_users(
+            SsInboundMode::Ss2022Multi { method, master_key },
+            Vec::new(),
+            parsed,
+        ))
     }
 
     /// Shadowsocks 2022 relay server (`clients[].address`): each client entry
@@ -1998,16 +2072,15 @@ impl SsInbound {
                 email: email.clone(),
             });
         }
-        Ok(Self {
-            mode: SsInboundMode::Ss2022Relay {
+        Ok(Self::with_users(
+            SsInboundMode::Ss2022Relay {
                 method,
                 relay_key,
                 destinations,
             },
-            replay: Mutex::new(HashMap::new()),
-            udp_sessions: Mutex::new(HashMap::new()),
-            dynamic: SsDynamicUsers::default(),
-        })
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 
     /// Adds a dynamic user (P4 `HandlerService.AddUser`). Supported on
@@ -2016,7 +2089,7 @@ impl SsInbound {
     /// omitted). `user.secret` is the password / user PSK.
     pub fn add_user(&self, _tag: &str, user: &crate::protocol::users::DynamicUser) -> Result<()> {
         match &self.mode {
-            SsInboundMode::ClassicAead { .. } => {
+            SsInboundMode::ClassicAead => {
                 let method_name = user
                     .method
                     .as_deref()
@@ -2027,13 +2100,14 @@ impl SsInbound {
                         "Shadowsocks classic multi-user only supports AEAD-2017 methods (got \"{method_name}\")"
                     );
                 }
+                let key = master_key(method, &user.secret)?;
                 let mut users = self.dynamic.classic_aead.write().unwrap();
                 if users.iter().any(|u| u.email == user.email) {
                     bail!("Shadowsocks user \"{}\" already exists", user.email);
                 }
                 users.push(ClassicUser {
                     method,
-                    key: master_key(method, &user.secret)?,
+                    key,
                     email: user.email.clone(),
                 });
                 Ok(())
@@ -2049,10 +2123,14 @@ impl SsInbound {
                 }
                 let key = parse_2022_key(&user.secret, method.key_len())?;
                 let mut users = self.dynamic.s2022_multi.write().unwrap();
-                if users.iter().any(|(_, _, email)| email == &user.email) {
+                if users.iter().any(|u| u.email == user.email) {
                     bail!("Shadowsocks user \"{}\" already exists", user.email);
                 }
-                users.push((user_psk_hash(&key), key, user.email.clone()));
+                users.push(Ss2022User {
+                    hash: user_psk_hash(&key),
+                    key,
+                    email: user.email.clone(),
+                });
                 Ok(())
             }
             _ => bail!(
@@ -2071,7 +2149,7 @@ impl SsInbound {
         let removed_2022 = {
             let mut users = self.dynamic.s2022_multi.write().unwrap();
             let before = users.len();
-            users.retain(|(_, _, e)| e != email);
+            users.retain(|u| u.email != email);
             before - users.len()
         };
         if before == 0 && removed_2022 == 0 {
@@ -2096,8 +2174,8 @@ impl SsInbound {
                 .read()
                 .unwrap()
                 .iter()
-                .filter(|(_, _, email)| !email.is_empty())
-                .map(|(_, _, email)| email.clone()),
+                .filter(|u| !u.email.is_empty())
+                .map(|u| u.email.clone()),
         );
         emails
     }
@@ -2114,13 +2192,11 @@ impl SsInbound {
     }
 
     async fn accept_2022(&self, mut stream: BoxStream) -> Result<Accepted> {
-        let (method, master_key, multi_users) = match &self.mode {
-            SsInboundMode::Ss2022Single { method, key } => (*method, key.clone(), None),
-            SsInboundMode::Ss2022Multi {
-                method,
-                master_key,
-                users,
-            } => (*method, master_key.clone(), Some(users)),
+        let (method, master_key, multi_user) = match &self.mode {
+            SsInboundMode::Ss2022Single { method, key } => (*method, key.clone(), false),
+            SsInboundMode::Ss2022Multi { method, master_key } => {
+                (*method, master_key.clone(), true)
+            }
             _ => bail!("inbound is not Shadowsocks 2022"),
         };
         let mut client_salt = vec![0u8; method.key_len()];
@@ -2131,8 +2207,9 @@ impl SsInbound {
         if !self.check_salt(&client_salt) {
             bail!("replayed Shadowsocks 2022 salt");
         }
-        let user_key = if let Some(users) = multi_users {
-            let dynamic: Vec<Ss2022DynamicUser> = self.dynamic.s2022_multi.read().unwrap().clone();
+        let mut email: Option<String> = None;
+        let user_key = if multi_user {
+            let users: Vec<Ss2022User> = self.dynamic.s2022_multi.read().unwrap().clone();
             let mut eih = [0u8; 16];
             stream
                 .read_exact(&mut eih)
@@ -2142,17 +2219,12 @@ impl SsInbound {
             let block = AesBlock::new(&identity[..method.key_len()])?;
             block.decrypt_block(&mut eih);
             let hash: [u8; 16] = eih;
-            let found = users
+            let user = users
                 .iter()
-                .find(|(h, _)| *h == hash)
-                .map(|(_, key)| key.clone())
-                .or_else(|| {
-                    dynamic
-                        .iter()
-                        .find(|(h, _, _)| *h == hash)
-                        .map(|(_, key, _)| key.clone())
-                });
-            found.context("unknown Shadowsocks 2022 user")?
+                .find(|u| u.hash == hash)
+                .context("unknown Shadowsocks 2022 user")?;
+            email = email_opt(&user.email);
+            user.key.clone()
         } else {
             master_key
         };
@@ -2233,21 +2305,23 @@ impl SsInbound {
             stream: Box::new(reader),
             session: InboundSession::Plain,
             early_data,
+            email,
         })
     }
 
     pub async fn accept(&self, stream: BoxStream) -> Result<Accepted> {
         let (method, key) = match &self.mode {
-            SsInboundMode::ClassicAead { users } => {
+            SsInboundMode::ClassicAead => {
                 let mut prefix = vec![0u8; 50];
                 let mut stream = stream;
                 stream
                     .read_exact(&mut prefix)
                     .await
                     .context("read Shadowsocks AEAD handshake")?;
-                let dynamic: Vec<ClassicUser> = self.dynamic.classic_aead.read().unwrap().clone();
+                // One live table: configured users followed by dynamic ones.
+                let users: Vec<ClassicUser> = self.dynamic.classic_aead.read().unwrap().clone();
                 let mut matched = None;
-                for user in users.iter().chain(dynamic.iter()) {
+                for user in users.iter() {
                     let iv_len = user.method.iv_len();
                     if prefix.len() < iv_len + 18 {
                         continue;
@@ -2266,6 +2340,7 @@ impl SsInbound {
                     }
                 }
                 let user = matched.context("no matching Shadowsocks AEAD user")?;
+                let email = email_opt(&user.email);
                 let prefixed: BoxStream = Box::new(PrefixedStream::new(prefix, stream));
                 let mut ss = SsStream::new(prefixed, user.method, user.key, None);
                 let target = read_target_socks(&mut ss)
@@ -2276,6 +2351,7 @@ impl SsInbound {
                     stream: Box::new(ss),
                     session: InboundSession::Plain,
                     early_data: Vec::new(),
+                    email,
                 });
             }
             SsInboundMode::ClassicStream { method, key } => (*method, key.clone()),
@@ -2291,6 +2367,9 @@ impl SsInbound {
             stream: Box::new(conn),
             session: InboundSession::Plain,
             early_data: Vec::new(),
+            // Legacy stream ciphers are single-user: attribution falls back to
+            // the inbound's `single_user_email` in core.
+            email: None,
         })
     }
 
@@ -2340,20 +2419,25 @@ impl SsInbound {
             stream,
             session: InboundSession::Plain,
             early_data,
+            email: email_opt(&dest.email),
         })
     }
 
-    /// Decodes one client UDP datagram using the inbound's configured users.
+    /// Decodes one client UDP datagram using the inbound's live user table.
+    /// The packet carries the email of the matched user (when it has one) so
+    /// that the core can attribute the datagram and its replies.
     pub fn decode_udp_packet(&self, peer: SocketAddr, packet: &[u8]) -> Result<SsUdpServerPacket> {
         match &self.mode {
-            SsInboundMode::ClassicAead { users } => {
+            SsInboundMode::ClassicAead => {
+                let users: Vec<ClassicUser> = self.dynamic.classic_aead.read().unwrap().clone();
                 let mut last_error = None;
-                for user in users {
+                for user in users.iter() {
                     match classic_udp_open(user.method, &user.key, packet) {
                         Ok((target, payload)) => {
                             return Ok(SsUdpServerPacket {
                                 target,
                                 payload,
+                                email: email_opt(&user.email),
                                 reply: SsUdpReply {
                                     inner: SsUdpReplyInner::Classic {
                                         method: user.method,
@@ -2372,6 +2456,7 @@ impl SsInbound {
                 Ok(SsUdpServerPacket {
                     target,
                     payload,
+                    email: None,
                     reply: SsUdpReply {
                         inner: SsUdpReplyInner::Classic {
                             method: *method,
@@ -2381,13 +2466,9 @@ impl SsInbound {
                 })
             }
             SsInboundMode::Ss2022Single { method, key } => {
-                self.decode_2022_udp(peer, *method, key, packet, None, false)
+                self.decode_2022_udp(peer, *method, key, packet, None, false, None)
             }
-            SsInboundMode::Ss2022Multi {
-                method,
-                master_key,
-                users,
-            } => {
+            SsInboundMode::Ss2022Multi { method, master_key } => {
                 if packet.len() < 32 {
                     bail!("Shadowsocks 2022 multi-user UDP packet is too short");
                 }
@@ -2401,21 +2482,14 @@ impl SsInbound {
                 for k in 0..16 {
                     eih[k] ^= raw[k];
                 }
-                let key = users
+                let users: Vec<Ss2022User> = self.dynamic.s2022_multi.read().unwrap().clone();
+                let user = users
                     .iter()
-                    .find(|(hash, _)| *hash == eih)
-                    .map(|(_, key)| key.clone())
-                    .or_else(|| {
-                        self.dynamic
-                            .s2022_multi
-                            .read()
-                            .unwrap()
-                            .iter()
-                            .find(|(hash, _, _)| *hash == eih)
-                            .map(|(_, key, _)| key.clone())
-                    })
+                    .find(|u| u.hash == eih)
                     .context("unknown Shadowsocks 2022 UDP user")?;
-                self.decode_2022_udp(peer, *method, &key, packet, Some(raw), true)
+                let key = user.key.clone();
+                let email = email_opt(&user.email);
+                self.decode_2022_udp(peer, *method, &key, packet, Some(raw), true, email)
             }
             SsInboundMode::Ss2022Relay {
                 method,
@@ -2450,6 +2524,7 @@ impl SsInbound {
                 Ok(SsUdpServerPacket {
                     target: dest.target.clone(),
                     payload: forwarded,
+                    email: email_opt(&dest.email),
                     reply: SsUdpReply {
                         inner: SsUdpReplyInner::Passthrough,
                     },
@@ -2458,6 +2533,10 @@ impl SsInbound {
         }
     }
 
+    // The arguments are the SIP022 UDP context (peer, method, PSK, packet,
+    // pre-decrypted header) plus the attribution email of the matched user;
+    // grouping them in a struct would not make the call sites clearer.
+    #[allow(clippy::too_many_arguments)]
     fn decode_2022_udp(
         &self,
         peer: SocketAddr,
@@ -2466,6 +2545,7 @@ impl SsInbound {
         packet: &[u8],
         decrypted_header: Option<[u8; 16]>,
         multi_user: bool,
+        email: Option<String>,
     ) -> Result<SsUdpServerPacket> {
         let (client_session_id, packet_id, body_plain) =
             if method == SsMethod::Ss2022ChaCha20Poly1305 {
@@ -2527,6 +2607,7 @@ impl SsInbound {
         Ok(SsUdpServerPacket {
             target,
             payload,
+            email,
             reply: SsUdpReply {
                 inner: SsUdpReplyInner::S2022 {
                     client_session_id,
@@ -2699,5 +2780,264 @@ impl crate::protocol::users::UserStore for SsInbound {
 
     fn user_emails(&self, tag: &str) -> Vec<String> {
         SsInbound::user_emails(self, tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Address;
+    use crate::protocol::users::DynamicUser;
+    use crate::stream::boxed;
+
+    fn test_target() -> Target {
+        Target::new(
+            Address::Ip(std::net::IpAddr::V4("1.2.3.4".parse().unwrap())),
+            80,
+        )
+    }
+
+    fn b64(key: &[u8]) -> String {
+        B64.encode(key)
+    }
+
+    fn duplex_pair() -> (BoxStream, BoxStream) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        (boxed(client), boxed(server))
+    }
+
+    fn dynamic(email: &str, secret: &str, method: &str) -> DynamicUser {
+        DynamicUser {
+            email: email.to_owned(),
+            secret: secret.to_owned(),
+            flow: None,
+            method: Some(method.to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_aead_accept_reports_the_matched_users_email() {
+        let inbound = SsInbound::new_multi_with_emails(&[
+            (
+                SsMethod::Aes128Gcm,
+                "first-password".to_string(),
+                "first@example.com".to_string(),
+            ),
+            (
+                SsMethod::Aes256Gcm,
+                "second-password".to_string(),
+                "second@example.com".to_string(),
+            ),
+        ])
+        .unwrap();
+        // Configured users are part of the live table.
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec![
+                "first@example.com".to_string(),
+                "second@example.com".to_string()
+            ]
+        );
+        // Adding a user whose email is already configured is rejected.
+        assert!(inbound
+            .add_user(
+                "in",
+                &dynamic("first@example.com", "other-password", "aes-128-gcm")
+            )
+            .is_err());
+
+        for (method, password, email) in [
+            (SsMethod::Aes128Gcm, "first-password", "first@example.com"),
+            (SsMethod::Aes256Gcm, "second-password", "second@example.com"),
+        ] {
+            let (client, server) = duplex_pair();
+            let mut ss = connect(client, method, password, &test_target())
+                .await
+                .unwrap();
+            ss.flush().await.unwrap();
+            let accepted = inbound.accept(server).await.unwrap();
+            assert_eq!(accepted.target, test_target());
+            assert_eq!(accepted.email.as_deref(), Some(email));
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_aead_dynamic_user_email_is_reported_for_tcp_and_udp() {
+        let inbound =
+            SsInbound::new_multi(&[(SsMethod::Aes128Gcm, "initial-password".to_string())]).unwrap();
+        // The configured user has no email and is not listed.
+        assert!(inbound.user_emails("in").is_empty());
+        inbound
+            .add_user(
+                "in",
+                &dynamic("dynamic@example.com", "dynamic-password", "aes-256-gcm"),
+            )
+            .unwrap();
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec!["dynamic@example.com".to_string()]
+        );
+
+        // TCP: the dynamic user uses a different method than the configured one.
+        let (client, server) = duplex_pair();
+        let mut ss = connect(
+            client,
+            SsMethod::Aes256Gcm,
+            "dynamic-password",
+            &test_target(),
+        )
+        .await
+        .unwrap();
+        ss.flush().await.unwrap();
+        let accepted = inbound.accept(server).await.unwrap();
+        assert_eq!(accepted.target, test_target());
+        assert_eq!(accepted.email.as_deref(), Some("dynamic@example.com"));
+
+        // UDP: dynamic classic AEAD users must be able to authenticate datagrams.
+        let key = master_key(SsMethod::Aes256Gcm, "dynamic-password").unwrap();
+        let packet = classic_udp_seal(SsMethod::Aes256Gcm, &key, &test_target(), b"hello").unwrap();
+        let decoded = inbound
+            .decode_udp_packet("127.0.0.1:1234".parse().unwrap(), &packet)
+            .unwrap();
+        assert_eq!(decoded.target, test_target());
+        assert_eq!(decoded.payload, b"hello");
+        assert_eq!(decoded.email.as_deref(), Some("dynamic@example.com"));
+    }
+
+    #[tokio::test]
+    async fn ss2022_multi_accept_reports_the_matched_users_email() {
+        let master = [0x11u8; 32];
+        let alice = [0x22u8; 32];
+        let bob = [0x33u8; 32];
+        let inbound = SsInbound::new_2022_multi_with_emails(
+            SsMethod::Ss2022Aes256Gcm,
+            &b64(&master),
+            &[
+                (b64(&alice), "alice@example.com".to_string()),
+                (b64(&bob), "bob@example.com".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            inbound.user_emails("in"),
+            vec![
+                "alice@example.com".to_string(),
+                "bob@example.com".to_string()
+            ]
+        );
+        // The email-less constructor still yields a table without emails.
+        let anonymous =
+            SsInbound::new_2022_multi(SsMethod::Ss2022Aes256Gcm, &b64(&master), &[b64(&alice)])
+                .unwrap();
+        assert!(anonymous.user_emails("in").is_empty());
+
+        for (user_key, email) in [(alice, "alice@example.com"), (bob, "bob@example.com")] {
+            let (client, server) = duplex_pair();
+            let password = format!("{}:{}", b64(&master), b64(&user_key));
+            let _ss = connect_2022(client, SsMethod::Ss2022Aes256Gcm, &password, &test_target())
+                .await
+                .unwrap();
+            let accepted = inbound.accept(server).await.unwrap();
+            assert_eq!(accepted.target, test_target());
+            assert_eq!(accepted.email.as_deref(), Some(email));
+        }
+
+        // A dynamic user added through UserStore resolves to its own email.
+        let carol = [0x44u8; 32];
+        inbound
+            .add_user(
+                "in",
+                &dynamic("carol@example.com", &b64(&carol), "2022-blake3-aes-256-gcm"),
+            )
+            .unwrap();
+        let (client, server) = duplex_pair();
+        let password = format!("{}:{}", b64(&master), b64(&carol));
+        let _ss = connect_2022(client, SsMethod::Ss2022Aes256Gcm, &password, &test_target())
+            .await
+            .unwrap();
+        let accepted = inbound.accept(server).await.unwrap();
+        assert_eq!(accepted.email.as_deref(), Some("carol@example.com"));
+    }
+
+    #[test]
+    fn ss2022_multi_udp_reports_the_users_email() {
+        let master = [0x51u8; 16];
+        let alice = [0x52u8; 16];
+        let bob = [0x53u8; 16];
+        let inbound = SsInbound::new_2022_multi_with_emails(
+            SsMethod::Ss2022Aes128Gcm,
+            &b64(&master),
+            &[
+                (b64(&alice), "alice@example.com".to_string()),
+                (b64(&bob), "bob@example.com".to_string()),
+            ],
+        )
+        .unwrap();
+        let peer: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+
+        let codec = SsUdpClient::new(
+            SsMethod::Ss2022Aes128Gcm,
+            &format!("{}:{}", b64(&master), b64(&bob)),
+        )
+        .unwrap();
+        let packet = codec.encode(&test_target(), b"ping").unwrap();
+        let decoded = inbound.decode_udp_packet(peer, &packet).unwrap();
+        assert_eq!(decoded.target, test_target());
+        assert_eq!(decoded.payload, b"ping");
+        assert_eq!(decoded.email.as_deref(), Some("bob@example.com"));
+
+        // Dynamic 2022 users are attributed as well.
+        let carol = [0x54u8; 16];
+        inbound
+            .add_user(
+                "in",
+                &dynamic("carol@example.com", &b64(&carol), "2022-blake3-aes-128-gcm"),
+            )
+            .unwrap();
+        let codec = SsUdpClient::new(
+            SsMethod::Ss2022Aes128Gcm,
+            &format!("{}:{}", b64(&master), b64(&carol)),
+        )
+        .unwrap();
+        let packet = codec.encode(&test_target(), b"pong").unwrap();
+        let decoded = inbound.decode_udp_packet(peer, &packet).unwrap();
+        assert_eq!(decoded.payload, b"pong");
+        assert_eq!(decoded.email.as_deref(), Some("carol@example.com"));
+    }
+
+    #[tokio::test]
+    async fn single_user_inbounds_report_no_email() {
+        // Classic AEAD single user (`new`): empty email in the table.
+        let single = SsInbound::new(SsMethod::Aes128Gcm, "single-password").unwrap();
+        assert!(single.user_emails("in").is_empty());
+        let (client, server) = duplex_pair();
+        let mut ss = connect(
+            client,
+            SsMethod::Aes128Gcm,
+            "single-password",
+            &test_target(),
+        )
+        .await
+        .unwrap();
+        ss.flush().await.unwrap();
+        let accepted = single.accept(server).await.unwrap();
+        assert_eq!(accepted.target, test_target());
+        assert_eq!(accepted.email, None);
+
+        // Legacy stream cipher: fixed-key single user, no email.
+        let stream = SsInbound::new(SsMethod::Aes128Cfb, "stream-password").unwrap();
+        let (client, server) = duplex_pair();
+        let mut ss = connect(
+            client,
+            SsMethod::Aes128Cfb,
+            "stream-password",
+            &test_target(),
+        )
+        .await
+        .unwrap();
+        ss.flush().await.unwrap();
+        let accepted = stream.accept(server).await.unwrap();
+        assert_eq!(accepted.target, test_target());
+        assert_eq!(accepted.email, None);
     }
 }

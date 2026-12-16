@@ -2,13 +2,13 @@
 //! counters, the gRPC API inbound and the configuration validation that goes
 //! with them. Everything here uses only loopback sockets and temporary files.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use x_rust::core::Instance;
 
 /// Unique scratch directory for one test.
@@ -594,4 +594,931 @@ fn stat_names(messages: &[Vec<u8>]) -> Vec<String> {
         }
     }
     names
+}
+
+// ---------------------------------------------------------------------------
+// Per-user accounting: `user>>>{email}>>>traffic>>>uplink/downlink` counters
+// and the access-log `email:` field, for every inbound protocol that carries
+// user identities (VLESS, VMess, Trojan, Shadowsocks), for dynamic users,
+// mux sub-streams and UDP flows.
+// ---------------------------------------------------------------------------
+
+const USER_A_UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+const USER_B_UUID: &str = "11112222-3333-4444-5555-666677778888";
+const USER_A: &str = "alice@example.com";
+const USER_B: &str = "bob@example.com";
+const USER_PAYLOAD: usize = 8_192;
+
+fn fixture(name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn tls_server_stream() -> Value {
+    json!({"security": "tls", "tlsSettings": {"certificates": [
+        {"certificateFile": fixture("localhost.crt"), "keyFile": fixture("localhost.key")}
+    ]}})
+}
+
+fn tls_client_stream() -> Value {
+    json!({"security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": true}})
+}
+
+fn vless_inbound(clients: Value, stream: Value) -> Value {
+    json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+        "settings": {"clients": clients, "decryption": "none"},
+        "streamSettings": stream
+    })
+}
+
+fn vmess_inbound(clients: Value) -> Value {
+    json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vmess",
+        "settings": {"clients": clients},
+        "streamSettings": {"network": "tcp"}
+    })
+}
+
+fn vless_outbound(port: u16, id: &str) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "vless",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+            "users": [{"id": id, "encryption": "none"}]}]},
+        "streamSettings": {"network": "tcp"}
+    })
+}
+
+fn vmess_outbound(port: u16, id: &str) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "vmess",
+        "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+            "users": [{"id": id, "security": "aes-128-gcm"}]}]},
+        "streamSettings": {"network": "tcp"}
+    })
+}
+
+fn trojan_outbound(port: u16, password: &str) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "trojan",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": password}]},
+        "streamSettings": tls_client_stream()
+    })
+}
+
+fn shadowsocks_outbound(port: u16, method: &str, password: &str) -> Value {
+    json!({
+        "tag": "proxy", "protocol": "shadowsocks",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": port,
+            "method": method, "password": password}]}
+    })
+}
+
+fn with_mux(mut outbound: Value) -> Value {
+    outbound
+        .as_object_mut()
+        .expect("outbound is an object")
+        .insert("mux".into(), json!({"enabled": true, "concurrency": 8}));
+    outbound
+}
+
+/// One UDP echo target on 127.0.0.1 with an ephemeral port.
+async fn udp_echo_server() -> Result<std::net::SocketAddr> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    Ok(addr)
+}
+
+/// Server (stats + access log) and one SOCKS-inbound client instance.
+struct UserRig {
+    instance: Arc<Instance>,
+    server: x_rust::core::Running,
+    client: x_rust::core::Running,
+    access: PathBuf,
+    dir: PathBuf,
+}
+
+impl UserRig {
+    fn proxy(&self) -> std::net::SocketAddr {
+        self.client.addrs[0]
+    }
+
+    fn user_up(&self, email: &str) -> u64 {
+        self.instance
+            .stats()
+            .get(&x_rust::stats::user_uplink(email))
+            .unwrap_or(0)
+    }
+
+    fn user_down(&self, email: &str) -> u64 {
+        self.instance
+            .stats()
+            .get(&x_rust::stats::user_downlink(email))
+            .unwrap_or(0)
+    }
+
+    fn inbound_up(&self, tag: &str) -> u64 {
+        self.instance
+            .stats()
+            .get(&x_rust::stats::inbound_uplink(tag))
+            .unwrap_or(0)
+    }
+
+    fn access(&self) -> String {
+        std::fs::read_to_string(&self.access).unwrap_or_default()
+    }
+
+    async fn shutdown(self) {
+        let UserRig {
+            server,
+            client,
+            dir,
+            ..
+        } = self;
+        client.shutdown().await;
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Starts a stats-enabled server with `inbounds` (first inbound tag "in") and
+/// a client whose SOCKS inbound forwards to `client_outbound(server_port)`.
+async fn start_user_rig(
+    tag: &str,
+    inbounds: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+) -> Result<UserRig> {
+    let dir = temp_dir(&format!("users-{tag}"));
+    let access = dir.join("access.log");
+    let server_cfg: x_rust::Config = serde_json::from_value(json!({
+        "log": {"loglevel": "warning", "access": access.to_string_lossy()},
+        "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+        "inbounds": [inbounds],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(server_cfg)?);
+    let server = instance.clone().start().await?;
+    let server_port = server.addrs[0].port();
+    let client_cfg: x_rust::Config = serde_json::from_value(json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [client_outbound(server_port)],
+    }))?;
+    let client = Arc::new(Instance::from_config(client_cfg)?);
+    let client_running = client.start().await?;
+    Ok(UserRig {
+        instance,
+        server,
+        client: client_running,
+        access,
+        dir,
+    })
+}
+
+async fn echo_tcp(
+    proxy: std::net::SocketAddr,
+    echo: std::net::SocketAddr,
+    payload: &[u8],
+) -> Result<()> {
+    let mut stream = socks_connect(proxy, echo).await?;
+    stream.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).await?;
+    anyhow::ensure!(got == payload, "echoed payload differs");
+    Ok(())
+}
+
+/// SOCKS5 UDP ASSOCIATE round trip through `proxy` to `target`.
+async fn socks_udp_echo(
+    proxy: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+    payload: &[u8],
+) -> Result<()> {
+    let mut control = TcpStream::connect(proxy).await?;
+    control.write_all(&[5, 1, 0]).await?;
+    let mut greet = [0u8; 2];
+    control.read_exact(&mut greet).await?;
+    anyhow::ensure!(greet == [5, 0], "SOCKS greeting rejected: {greet:?}");
+    control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut head = [0u8; 4];
+    control.read_exact(&mut head).await?;
+    anyhow::ensure!(
+        head[0] == 5 && head[1] == 0,
+        "SOCKS UDP ASSOCIATE failed: {head:?}"
+    );
+    anyhow::ensure!(
+        head[3] == 1,
+        "unexpected SOCKS BND address type {}",
+        head[3]
+    );
+    let mut ip = [0u8; 4];
+    control.read_exact(&mut ip).await?;
+    let mut port = [0u8; 2];
+    control.read_exact(&mut port).await?;
+    let ip = std::net::Ipv4Addr::from(ip);
+    let relay = std::net::SocketAddr::new(
+        if ip.is_unspecified() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(ip)
+        },
+        u16::from_be_bytes(port),
+    );
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let target_ip = match target.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets(),
+        std::net::IpAddr::V6(_) => anyhow::bail!("test target must be IPv4"),
+    };
+    let mut packet = vec![0, 0, 0, 1];
+    packet.extend_from_slice(&target_ip);
+    packet.extend_from_slice(&target.port().to_be_bytes());
+    let header_len = packet.len();
+    packet.extend_from_slice(payload);
+    socket.send_to(&packet, relay).await?;
+    let mut buf = [0u8; 65535];
+    let n = tokio::time::timeout(Duration::from_secs(10), socket.recv(&mut buf))
+        .await
+        .context("SOCKS5 UDP echo timed out")??;
+    anyhow::ensure!(
+        n >= header_len && buf[..header_len] == packet[..header_len],
+        "SOCKS5 UDP reply header mismatch"
+    );
+    anyhow::ensure!(
+        &buf[header_len..n] == payload,
+        "SOCKS5 UDP payload mismatch"
+    );
+    drop(control);
+    Ok(())
+}
+
+/// Runs one TCP echo through a freshly started client for `email`, then
+/// asserts the per-user counters and the access-log `email:` field belong to
+/// that user alone.
+async fn check_user_tcp(
+    tag: &str,
+    inbound: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+    email: &str,
+    other_email: &str,
+    echo: std::net::SocketAddr,
+    payload: &[u8],
+) -> Result<()> {
+    let rig = start_user_rig(tag, inbound, client_outbound).await?;
+    echo_tcp(rig.proxy(), echo, payload)
+        .await
+        .with_context(|| format!("{tag}: echo through the {email} client"))?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let expected = payload.len() as u64;
+    let up = rig.user_up(email);
+    let down = rig.user_down(email);
+    assert!(up >= expected, "{tag}: {email} uplink {up} < {expected}");
+    assert!(
+        down >= expected,
+        "{tag}: {email} downlink {down} < {expected}"
+    );
+    assert_eq!(
+        rig.user_up(other_email),
+        0,
+        "{tag}: {other_email} must not be credited for {email}'s uplink"
+    );
+    assert_eq!(
+        rig.user_down(other_email),
+        0,
+        "{tag}: {other_email} must not be credited for {email}'s downlink"
+    );
+    let access = rig.access();
+    let line = access
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("{tag}: no accepted line in access log: {access:?}"));
+    assert!(
+        line.ends_with(&format!("email: {email}")),
+        "{tag}: access log line for {email}: {line}"
+    );
+    rig.shutdown().await;
+    Ok(())
+}
+
+/// Same as [`check_user_tcp`] for one UDP echo round trip. `expect_access`
+/// controls whether an access-log line with the user's email is required.
+#[allow(clippy::too_many_arguments)]
+async fn check_user_udp(
+    tag: &str,
+    inbound: Value,
+    client_outbound: impl FnOnce(u16) -> Value,
+    email: &str,
+    other_email: &str,
+    echo: std::net::SocketAddr,
+    payload: &[u8],
+    expect_access: bool,
+) -> Result<()> {
+    let rig = start_user_rig(tag, inbound, client_outbound).await?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        socks_udp_echo(rig.proxy(), echo, payload),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{tag}: UDP echo timed out"))?
+    .with_context(|| format!("{tag}: UDP echo through the {email} client"))?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let expected = payload.len() as u64;
+    let up = rig.user_up(email);
+    let down = rig.user_down(email);
+    assert!(
+        up >= expected,
+        "{tag}: {email} UDP uplink {up} < {expected}"
+    );
+    assert!(
+        down >= expected,
+        "{tag}: {email} UDP downlink {down} < {expected}"
+    );
+    assert_eq!(
+        rig.user_up(other_email),
+        0,
+        "{tag}: {other_email} must not be credited for {email}'s UDP uplink"
+    );
+    assert_eq!(
+        rig.user_down(other_email),
+        0,
+        "{tag}: {other_email} must not be credited for {email}'s UDP downlink"
+    );
+    if expect_access {
+        let access = rig.access();
+        let line = access
+            .lines()
+            .find(|line| line.contains(" accepted udp:"))
+            .unwrap_or_else(|| panic!("{tag}: no accepted UDP line in access log: {access:?}"));
+        assert!(
+            line.ends_with(&format!("email: {email}")),
+            "{tag}: access log UDP line for {email}: {line}"
+        );
+    }
+    rig.shutdown().await;
+    Ok(())
+}
+
+/// Payload with a recognisable pattern.
+fn user_payload(seed: u32) -> Vec<u8> {
+    (0..USER_PAYLOAD as u32)
+        .map(|i| ((i * seed + 7) % 251) as u8)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_user_traffic_and_access_log_tcp_vless_vmess_trojan_shadowsocks() -> Result<()> {
+    let echo = echo_server().await?;
+    let payload = user_payload(31);
+    let tcp = json!({"network": "tcp"});
+
+    // VLESS: two configured users, each attributed to its own email.
+    let vless_in = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+        tcp.clone(),
+    );
+    check_user_tcp(
+        "vless-alice",
+        vless_in.clone(),
+        |p| vless_outbound(p, USER_A_UUID),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "vless-bob",
+        vless_in,
+        |p| vless_outbound(p, USER_B_UUID),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // VMess.
+    let vmess_in = vmess_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+    );
+    check_user_tcp(
+        "vmess-alice",
+        vmess_in.clone(),
+        |p| vmess_outbound(p, USER_A_UUID),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "vmess-bob",
+        vmess_in,
+        |p| vmess_outbound(p, USER_B_UUID),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // Trojan over TLS.
+    let trojan_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [
+            {"password": "alice-trojan-password", "email": USER_A},
+            {"password": "bob-trojan-password", "email": USER_B}
+        ]},
+        "streamSettings": tls_server_stream()
+    });
+    check_user_tcp(
+        "trojan-alice",
+        trojan_in.clone(),
+        |p| trojan_outbound(p, "alice-trojan-password"),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "trojan-bob",
+        trojan_in,
+        |p| trojan_outbound(p, "bob-trojan-password"),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // Shadowsocks classic AEAD multi-user.
+    let ss_classic_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {"clients": [
+            {"method": "aes-128-gcm", "password": "alice-ss-password", "email": USER_A},
+            {"method": "aes-256-gcm", "password": "bob-ss-password", "email": USER_B}
+        ]}
+    });
+    check_user_tcp(
+        "ss-classic-alice",
+        ss_classic_in.clone(),
+        |p| shadowsocks_outbound(p, "aes-128-gcm", "alice-ss-password"),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "ss-classic-bob",
+        ss_classic_in,
+        |p| shadowsocks_outbound(p, "aes-256-gcm", "bob-ss-password"),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // Shadowsocks 2022 multi-user (server PSK : user PSK).
+    let ss2022_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {
+            "method": "2022-blake3-aes-128-gcm", "password": "AAECAwQFBgcICQoLDA0ODw==",
+            "clients": [
+                {"password": "EBESExQVFhcYGRobHB0eHw==", "email": USER_A},
+                {"password": "ICEiIyQlJicoKSorLC0uLw==", "email": USER_B}
+            ]
+        }
+    });
+    check_user_tcp(
+        "ss2022-alice",
+        ss2022_in.clone(),
+        |p| {
+            shadowsocks_outbound(
+                p,
+                "2022-blake3-aes-128-gcm",
+                "AAECAwQFBgcICQoLDA0ODw==:EBESExQVFhcYGRobHB0eHw==",
+            )
+        },
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "ss2022-bob",
+        ss2022_in,
+        |p| {
+            shadowsocks_outbound(
+                p,
+                "2022-blake3-aes-128-gcm",
+                "AAECAwQFBgcICQoLDA0ODw==:ICEiIyQlJicoKSorLC0uLw==",
+            )
+        },
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_user_email_fallback_and_empty_email_not_counted() -> Result<()> {
+    let echo = echo_server().await?;
+    let payload = user_payload(17);
+
+    // Single configured VLESS user with an email: the per-user attribution
+    // comes from the user table.
+    let vless_single = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}]),
+        json!({"network": "tcp"}),
+    );
+    check_user_tcp(
+        "single-vless",
+        vless_single,
+        |p| vless_outbound(p, USER_A_UUID),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // Single-user Shadowsocks has no user table entry with an email; the core
+    // falls back to the inbound's single configured email.
+    let ss_single = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {"method": "aes-128-gcm", "password": "single-ss-password", "email": USER_A}
+    });
+    check_user_tcp(
+        "single-ss-fallback",
+        ss_single,
+        |p| shadowsocks_outbound(p, "aes-128-gcm", "single-ss-password"),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // A user without an email must not create any `user>>>` counter; only the
+    // inbound/outbound counters move and the access log has an empty email.
+    let vless_no_email = vless_inbound(json!([{"id": USER_A_UUID}]), json!({"network": "tcp"}));
+    let rig = start_user_rig("no-email", vless_no_email, |p| {
+        vless_outbound(p, USER_A_UUID)
+    })
+    .await?;
+    echo_tcp(rig.proxy(), echo, &payload).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rig.user_up(USER_A), 0, "no user uplink without an email");
+    assert_eq!(
+        rig.user_down(USER_A),
+        0,
+        "no user downlink without an email"
+    );
+    assert!(
+        rig.instance.stats().query("user>>>", false).is_empty(),
+        "no user>>> counters may exist when no user has an email"
+    );
+    assert!(
+        rig.inbound_up("in") >= payload.len() as u64,
+        "inbound counter must still move"
+    );
+    let access = rig.access();
+    let line = access
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("no accepted line in access log: {access:?}"));
+    assert!(
+        line.ends_with("email: "),
+        "access log line must end with an empty email: {line}"
+    );
+    rig.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_user_traffic_is_attributed_to_its_email() -> Result<()> {
+    use x_rust::protocol::users::DynamicUser;
+
+    let echo = echo_server().await?;
+    let payload = user_payload(13);
+
+    // VLESS: bob is added at runtime, alice is the static config user.
+    let vless_in = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}]),
+        json!({"network": "tcp"}),
+    );
+    let rig = start_user_rig("dyn-vless", vless_in, |p| vless_outbound(p, USER_B_UUID)).await?;
+    rig.instance.add_user(
+        "in",
+        &DynamicUser {
+            email: USER_B.into(),
+            secret: USER_B_UUID.into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    echo_tcp(rig.proxy(), echo, &payload).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        rig.user_up(USER_B) >= payload.len() as u64,
+        "dynamic VLESS user uplink {}",
+        rig.user_up(USER_B)
+    );
+    assert!(rig.user_down(USER_B) >= payload.len() as u64);
+    assert_eq!(rig.user_up(USER_A), 0, "static user must not be credited");
+    let access = rig.access();
+    let line = access
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("no accepted line in access log: {access:?}"));
+    assert!(
+        line.ends_with(&format!("email: {USER_B}")),
+        "dynamic user access log line: {line}"
+    );
+    rig.shutdown().await;
+
+    // Trojan: a runtime-added password is attributed to its email too.
+    let trojan_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [{"password": "static-trojan-password", "email": USER_A}]},
+        "streamSettings": tls_server_stream()
+    });
+    let rig = start_user_rig("dyn-trojan", trojan_in, |p| {
+        trojan_outbound(p, "dynamic-trojan-password")
+    })
+    .await?;
+    rig.instance.add_user(
+        "in",
+        &DynamicUser {
+            email: USER_B.into(),
+            secret: "dynamic-trojan-password".into(),
+            flow: None,
+            method: None,
+        },
+    )?;
+    echo_tcp(rig.proxy(), echo, &payload).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        rig.user_up(USER_B) >= payload.len() as u64,
+        "dynamic Trojan user uplink {}",
+        rig.user_up(USER_B)
+    );
+    assert!(rig.user_down(USER_B) >= payload.len() as u64);
+    assert_eq!(
+        rig.user_up(USER_A),
+        0,
+        "static Trojan user must not be credited"
+    );
+    let access = rig.access();
+    let line = access
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("no accepted line in access log: {access:?}"));
+    assert!(
+        line.ends_with(&format!("email: {USER_B}")),
+        "dynamic Trojan user access log line: {line}"
+    );
+    rig.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_substream_traffic_is_attributed_to_the_user() -> Result<()> {
+    let echo = echo_server().await?;
+    let payload = user_payload(7);
+
+    // VLESS over mux: the sub-stream is credited to the mux connection's user.
+    let vless_in = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+        json!({"network": "tcp"}),
+    );
+    check_user_tcp(
+        "mux-vless-alice",
+        vless_in.clone(),
+        |p| with_mux(vless_outbound(p, USER_A_UUID)),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "mux-vless-bob",
+        vless_in,
+        |p| with_mux(vless_outbound(p, USER_B_UUID)),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // VMess over mux.
+    let vmess_in = vmess_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+    );
+    check_user_tcp(
+        "mux-vmess-alice",
+        vmess_in.clone(),
+        |p| with_mux(vmess_outbound(p, USER_A_UUID)),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "mux-vmess-bob",
+        vmess_in,
+        |p| with_mux(vmess_outbound(p, USER_B_UUID)),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+
+    // Trojan over mux (TLS).
+    let trojan_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [
+            {"password": "alice-trojan-password", "email": USER_A},
+            {"password": "bob-trojan-password", "email": USER_B}
+        ]},
+        "streamSettings": tls_server_stream()
+    });
+    check_user_tcp(
+        "mux-trojan-alice",
+        trojan_in.clone(),
+        |p| with_mux(trojan_outbound(p, "alice-trojan-password")),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+    )
+    .await?;
+    check_user_tcp(
+        "mux-trojan-bob",
+        trojan_in,
+        |p| with_mux(trojan_outbound(p, "bob-trojan-password")),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mux_udp_substream_traffic_is_attributed_to_the_user() -> Result<()> {
+    let echo = udp_echo_server().await?;
+    let payload: Vec<u8> = (0..512u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+    let tcp = json!({"network": "tcp"});
+
+    // VLESS over mux: UDP (XUDP) sub-streams count for the mux user.
+    let vless_in = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+        tcp.clone(),
+    );
+    check_user_udp(
+        "mux-udp-vless-alice",
+        vless_in,
+        |p| with_mux(vless_outbound(p, USER_A_UUID)),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+
+    // VMess over mux: UDP (XUDP) sub-streams.
+    let vmess_in = vmess_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+    );
+    check_user_udp(
+        "mux-udp-vmess-bob",
+        vmess_in,
+        |p| with_mux(vmess_outbound(p, USER_B_UUID)),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_traffic_is_attributed_to_the_user() -> Result<()> {
+    let echo = udp_echo_server().await?;
+    let payload: Vec<u8> = (0..512u32).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+    let tcp = json!({"network": "tcp"});
+
+    // VLESS UDP.
+    let vless_in = vless_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+        tcp.clone(),
+    );
+    check_user_udp(
+        "udp-vless",
+        vless_in,
+        |p| vless_outbound(p, USER_A_UUID),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+
+    // VMess UDP: counters and the access-log line are both attributed to the
+    // user (handle_inbound_vmess_udp logs the accept with the user's email).
+    let vmess_in = vmess_inbound(
+        json!([{"id": USER_A_UUID, "email": USER_A}, {"id": USER_B_UUID, "email": USER_B}]),
+    );
+    check_user_udp(
+        "udp-vmess",
+        vmess_in,
+        |p| vmess_outbound(p, USER_B_UUID),
+        USER_B,
+        USER_A,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+
+    // Trojan UDP over TLS.
+    let trojan_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+        "settings": {"clients": [
+            {"password": "alice-trojan-password", "email": USER_A},
+            {"password": "bob-trojan-password", "email": USER_B}
+        ]},
+        "streamSettings": tls_server_stream()
+    });
+    check_user_udp(
+        "udp-trojan",
+        trojan_in,
+        |p| trojan_outbound(p, "alice-trojan-password"),
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+
+    // Shadowsocks 2022 multi-user UDP.
+    let ss2022_in = json!({
+        "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "shadowsocks",
+        "settings": {
+            "method": "2022-blake3-aes-128-gcm", "password": "AAECAwQFBgcICQoLDA0ODw==",
+            "clients": [
+                {"password": "EBESExQVFhcYGRobHB0eHw==", "email": USER_A},
+                {"password": "ICEiIyQlJicoKSorLC0uLw==", "email": USER_B}
+            ]
+        }
+    });
+    check_user_udp(
+        "udp-ss2022",
+        ss2022_in,
+        |p| {
+            shadowsocks_outbound(
+                p,
+                "2022-blake3-aes-128-gcm",
+                "AAECAwQFBgcICQoLDA0ODw==:EBESExQVFhcYGRobHB0eHw==",
+            )
+        },
+        USER_A,
+        USER_B,
+        echo,
+        &payload,
+        true,
+    )
+    .await?;
+    Ok(())
 }

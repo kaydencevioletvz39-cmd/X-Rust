@@ -76,6 +76,7 @@ impl Socks5Inbound {
                 stream,
                 session: InboundSession::Socks5Udp { hint: target },
                 early_data: Vec::new(),
+                email: None,
             });
         }
         if command != 1 {
@@ -92,6 +93,7 @@ impl Socks5Inbound {
                 version: 5,
             },
             early_data: Vec::new(),
+            email: None,
         })
     }
 
@@ -146,6 +148,7 @@ impl Socks5Inbound {
                 version: 4,
             },
             early_data: Vec::new(),
+            email: None,
         })
     }
 }

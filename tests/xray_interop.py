@@ -26,6 +26,16 @@ select the binaries; a generic XRAY_BIN / --xray-bin is used for every
 requested version that has no dedicated binary. The detected version is always
 reported so a mislabeled binary cannot go unnoticed.
 
+REALITY: the `p1-offline-*` cases use a local TLS 1.3 server as the REALITY
+`dest` and run by default (no external network). The dest is the Go helper in
+tests/reality_dest (X25519 only, GODEBUG=tlsmlkem=0; the Go toolchain is found
+on PATH or via GO_BIN), which lets both directions run. Without Go the harness
+falls back to a Python ssl dest, which only supports the "x-rust REALITY server
+<- Xray REALITY client" direction (Xray's REALITY server rejects the Python
+server flight). The external-dest `p1-*-reality` cases (both directions) are
+opt-in with XRUST_INTEROP_REALITY=1; set XRUST_INTEROP_REALITY_DEST=host:port
+to use another dest.
+
 Output: one human-readable line per case and direction, then a final line
 
     XRAY_INTEROP_RESULT {"tool": "xray_interop", ...}
@@ -846,39 +856,203 @@ def _p1_xray_major_version():
         return 0
 
 
-def p1_case(name, protocol, server_settings, client_settings, srv_stream, cli_stream):
-    print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        srv_port, cli_port = free_port(), free_port()
-        xray_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
-            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
-        }
-        xrust_cfg = {
-            "log": {"loglevel": "debug"},
-            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
-            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
-        }
-        run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, False)
-    print("OK")
-    print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        srv_port, cli_port = free_port(), free_port()
-        xrust_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
-            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
-        }
-        xray_cfg = {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth"}}],
-            "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
-        }
-        run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, False)
-    print("OK")
+def _go_binary():
+    """Path to the Go toolchain, or None (GO_BIN overrides PATH lookup)."""
+    candidate = os.environ.get("GO_BIN") or shutil_which("go")
+    return candidate if candidate and Path(candidate).exists() else None
+
+
+class RealityDest:
+    """Local TLS 1.3 server used as an offline REALITY ``dest``.
+
+    Preferred: the Go helper in ``tests/reality_dest`` (standard library only),
+    run with ``GODEBUG=tlsmlkem=0`` so it offers X25519 only. Xray 26's REALITY
+    server replays the dest's ServerHello and rejects the OpenSSL/Python server
+    flight (X25519MLKEM768, different encrypted-extensions record shape), so
+    with the Go dest **both** REALITY directions run fully offline.
+
+    Fallback when no Go toolchain is available: a Python ``ssl`` TLS 1.3
+    server. Xray's REALITY server rejects its flight, so only the
+    "x-rust server <- Xray client" direction can run (x-rust's REALITY server
+    only touches ``dest`` for the fallback path). ``self.directions`` tells the
+    caller which directions this dest supports.
+    """
+
+    def __init__(self):
+        self._proc = None
+        self._listener = None
+        self._ctx = None
+        self._build_dir = None
+        self.kind = None
+        self.port = None
+        self.directions = ("xray-server", "x-rust-server")
+        go = _go_binary()
+        if go:
+            try:
+                self._start_go(go)
+                self.kind = "go"
+                return
+            except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+                print(f"note: Go REALITY dest unavailable ({e}); falling back to the Python dest")
+        self._start_python()
+        self.kind = "python"
+        self.directions = ("x-rust-server",)
+
+    def _start_go(self, go):
+        src_dir = ROOT / "tests" / "reality_dest"
+        build_dir = Path(tempfile.mkdtemp(prefix="xrust-reality-dest-"))
+        exe = build_dir / ("reality_dest" + EXE)
+        build_env = os.environ.copy()
+        build = subprocess.run(
+            [str(go), "build", "-o", str(exe), "main.go"],
+            cwd=str(src_dir),
+            env=build_env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if build.returncode != 0 or not exe.exists():
+            raise RuntimeError(
+                "go build failed: " + (build.stderr or build.stdout).strip()[-400:]
+            )
+        portfile = build_dir / "port"
+        run_env = os.environ.copy()
+        # Xray 26's REALITY server only accepts an X25519-only server flight
+        # from the dest; GODEBUG=tlsmlkem=0 keeps the Go TLS stack on X25519.
+        debug = run_env.get("GODEBUG", "")
+        run_env["GODEBUG"] = (debug + ",tlsmlkem=0").lstrip(",")
+        proc = subprocess.Popen(
+            [str(exe), str(CERT), str(KEY), str(portfile)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=run_env,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if portfile.exists():
+                text = portfile.read_text(errors="replace").strip()
+                if text:
+                    self.port = int(text.rsplit(":", 1)[1])
+                    self._proc = proc
+                    self._build_dir = build_dir
+                    return
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode(errors="replace")[-400:] if proc.stderr else ""
+                raise RuntimeError(f"reality_dest exited early: {err.strip()}")
+            time.sleep(0.02)
+        proc.kill()
+        raise RuntimeError("reality_dest did not report a port")
+
+    def _start_python(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(str(CERT), str(KEY))
+        self._ctx = ctx
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(64)
+        self.port = self._listener.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            tls = self._ctx.wrap_socket(conn, server_side=True)
+            while True:
+                data = tls.recv(65536)
+                if not data:
+                    break
+                tls.sendall(data)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.kill()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            if self._proc.stderr is not None:
+                self._proc.stderr.close()
+            self._proc = None
+        if self._build_dir is not None:
+            import shutil
+
+            shutil.rmtree(self._build_dir, ignore_errors=True)
+            self._build_dir = None
+        if self._listener is not None:
+            try:
+                self._listener.close()
+            except OSError:
+                pass
+            self._listener = None
+
+
+def p1_case(
+    name,
+    protocol,
+    server_settings,
+    client_settings,
+    srv_stream,
+    cli_stream,
+    directions=("xray-server", "x-rust-server"),
+):
+    if "xray-server" not in directions:
+        print(
+            f"[{name}] Xray server <- x-rust client ... SKIP "
+            "(offline REALITY dest does not support this direction; install Go for both)"
+        )
+    else:
+        print(f"[{name}] Xray server <- x-rust client ... ", end="", flush=True)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            srv_port, cli_port = free_port(), free_port()
+            xray_cfg = {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+            }
+            xrust_cfg = {
+                "log": {"loglevel": "debug"},
+                "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {}}],
+                "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream, "mux": {"enabled": False}}],
+            }
+            run_pair(name, "xray-server", xray_cfg, "x-rust-client", xrust_cfg, cli_port, td, False)
+        print("OK")
+    if "x-rust-server" not in directions:
+        print(f"[{name}] x-rust server -> Xray client ... SKIP (not requested)")
+    else:
+        print(f"[{name}] x-rust server -> Xray client ... ", end="", flush=True)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            srv_port, cli_port = free_port(), free_port()
+            xrust_cfg = {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": srv_port, "protocol": protocol, "settings": server_settings, "streamSettings": srv_stream}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+            }
+            xray_cfg = {
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"listen": "127.0.0.1", "port": cli_port, "protocol": "socks", "settings": {"auth": "noauth"}}],
+                "outbounds": [{"tag": "proxy", "protocol": protocol, "settings": client_settings(srv_port), "streamSettings": cli_stream}],
+            }
+            run_pair(name, "x-rust-server", xrust_cfg, "xray-client", xray_cfg, cli_port, td, False)
+        print("OK")
 
 
 def _p1_dest_reachable(host, port, timeout=4.0):
@@ -918,47 +1092,90 @@ def run_p1_cases():
     trojan_srv = {"clients": [{"password": "p1-interop-password"}]}
     trojan_cli = lambda p: {"servers": [{"address": "127.0.0.1", "port": p, "password": "p1-interop-password"}]}
 
+    # `XRUST_INTEROP_REALITY_DEST=host:port` replaces the external dest used by
+    # the REALITY cases below and sets serverNames/serverName to that host.
+    # A loopback dest only works for the Xray-server direction when it serves
+    # an X25519-only TLS 1.3 flight (like tests/reality_dest, GODEBUG=tlsmlkem=0).
+    dest_override = os.environ.get("XRUST_INTEROP_REALITY_DEST", "").strip()
+    if dest_override:
+        dest_host = dest_override.rsplit(":", 1)[0].strip("[]")
+        reality_srv["realitySettings"]["dest"] = dest_override
+        reality_srv["realitySettings"]["serverNames"] = [dest_host]
+        reality_cli["realitySettings"]["serverName"] = dest_host
+
+    both = ("xray-server", "x-rust-server")
     p1_cases = [
-        ("p1-vless-vision-tls", "vless", vision_srv, vision_cli, tls_srv, tls_cli),
-        ("p1-vless-vision-reality", "vless", vision_srv, vision_cli, reality_srv, reality_cli),
-        ("p1-trojan-reality", "trojan", trojan_srv, trojan_cli, reality_srv, reality_cli),
-        ("p1-fingerprint-chrome", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "chrome"}}),
-        ("p1-fingerprint-firefox", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "firefox"}}),
+        ("p1-vless-vision-tls", "vless", vision_srv, vision_cli, tls_srv, tls_cli, both),
+        ("p1-vless-vision-reality", "vless", vision_srv, vision_cli, reality_srv, reality_cli, both),
+        ("p1-trojan-reality", "trojan", trojan_srv, trojan_cli, reality_srv, reality_cli, both),
+        ("p1-fingerprint-chrome", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "chrome"}}, both),
+        ("p1-fingerprint-firefox", "vless", plain_srv, plain_cli, tls_srv, {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "fingerprint": "firefox"}}, both),
     ]
+
+    # Offline REALITY cases: a local TLS 1.3 server is the dest, so no external
+    # network is needed and they run by default (including on CI). With the Go
+    # dest (tests/reality_dest, X25519 only, GODEBUG=tlsmlkem=0) both directions
+    # run; the Python fallback only supports the "x-rust server <- Xray client"
+    # direction. The opt-in external-dest cases above remain for real sites.
+    offline_cases = []
+    offline_dest = None
+    try:
+        offline_dest = RealityDest()
+        offline_srv = json.loads(json.dumps(reality_srv))
+        offline_srv["realitySettings"]["dest"] = f"127.0.0.1:{offline_dest.port}"
+        offline_srv["realitySettings"]["serverNames"] = ["localhost"]
+        offline_cli = json.loads(json.dumps(reality_cli))
+        offline_cli["realitySettings"]["serverName"] = "localhost"
+        print(
+            f"offline REALITY dest: {offline_dest.kind} TLS 1.3 server on 127.0.0.1:{offline_dest.port} "
+            f"(directions: {', '.join(offline_dest.directions)})"
+        )
+        offline_cases = [
+            ("p1-offline-vless-vision-reality", "vless", vision_srv, vision_cli, offline_srv, offline_cli, offline_dest.directions),
+            ("p1-offline-trojan-reality", "trojan", trojan_srv, trojan_cli, offline_srv, offline_cli, offline_dest.directions),
+        ]
+    except (OSError, ssl.SSLError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"SKIP offline REALITY case(s): local TLS 1.3 dest unavailable: {e}")
+
     filters = _legacy_filters()
     if filters:
         p1_cases = [c for c in p1_cases if any(f in c[0] for f in filters)]
-    # The REALITY cases point the Xray server's `dest` at www.apple.com:443
-    # (the server fetches the real certificate chain from there). They need
-    # outbound TLS to that site and fail in environments where the Xray
-    # REALITY server cannot complete its destination handshake (e.g. hosted CI
-    # runners), so they are opt-in: set XRUST_INTEROP_REALITY=1 to run them.
+        offline_cases = [c for c in offline_cases if any(f in c[0] for f in filters)]
+    # The external-dest REALITY cases point the Xray server's `dest` at
+    # www.apple.com:443 (the server fetches the real certificate chain from
+    # there). They need outbound TLS to that site, so they are opt-in: set
+    # XRUST_INTEROP_REALITY=1 to run them (or XRUST_INTEROP_REALITY_DEST to
+    # choose another dest).
     reality_cases = {"p1-vless-vision-reality", "p1-trojan-reality"}
     selected_reality = [c for c in p1_cases if c[0] in reality_cases]
-    reality_opt_in = os.environ.get("XRUST_INTEROP_REALITY", "") not in ("", "0", "false", "False")
-    if selected_reality and (not reality_opt_in or not _p1_dest_reachable("www.apple.com", 443)):
+    reality_opt_in = os.environ.get("XRUST_INTEROP_REALITY", "") not in ("", "0", "false", "False") or bool(dest_override)
+    if selected_reality and (not reality_opt_in or not dest_override and not _p1_dest_reachable("www.apple.com", 443)):
         skipped = [c[0] for c in selected_reality]
         p1_cases = [c for c in p1_cases if c[0] not in reality_cases]
         reason = (
-            "requires XRUST_INTEROP_REALITY=1"
+            "requires XRUST_INTEROP_REALITY=1 or XRUST_INTEROP_REALITY_DEST"
             if not reality_opt_in
             else "www.apple.com:443 unreachable from this host"
         )
         print(
             f"SKIP P1 REALITY case(s) ({reason}): " + ", ".join(skipped)
         )
+
+    selected_cases = p1_cases + offline_cases
     failures = []
-    for name, protocol, s, c, srv_stream, cli_stream in p1_cases:
+    for name, protocol, s, c, srv_stream, cli_stream, directions in selected_cases:
         try:
-            p1_case(name, protocol, s, c, srv_stream, cli_stream)
+            p1_case(name, protocol, s, c, srv_stream, cli_stream, directions)
         except Exception as e:
             failures.append((name, e))
             print("FAIL")
             print(e)
+    if offline_dest is not None:
+        offline_dest.close()
     if failures:
         print(f"\n{len(failures)} P1 failure(s): {', '.join(n for n, _ in failures)}")
         return 1
-    print(f"\nAll {len(p1_cases)} P1 Xray interop cases passed in both directions.")
+    print(f"\nAll {len(selected_cases)} P1 Xray interop cases passed.")
     return 0
 
 

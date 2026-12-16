@@ -32,6 +32,10 @@ pub struct Accepted {
     pub session: InboundSession,
     /// Bytes that belong to a plain-HTTP request already consumed from the client.
     pub early_data: Vec<u8>,
+    /// Email of the authenticated account, when the inbound protocol has one
+    /// (config users and users added through `UserStore`). Used for per-user
+    /// traffic counters and the access-log `email:` field.
+    pub email: Option<String>,
 }
 
 impl Accepted {
@@ -41,24 +45,7 @@ impl Accepted {
             stream,
             session: InboundSession::Plain,
             early_data: Vec::new(),
+            email: None,
         }
-    }
-}
-
-impl InboundSession {
-    /// Email of the authenticated user, used for per-user traffic counters
-    /// (`user>>>{email}>>>traffic>>>uplink|downlink`) and the `email:` field
-    /// of access-log lines.
-    ///
-    /// P1/P3 wiring point: carry the authenticated account's email in your
-    /// inbound/session type (for example add `email: Option<String>` to
-    /// `VmessServerSession`, or replace the unit `Vless`/`Trojan` variants
-    /// with `Vless { email: Option<String> }` / `Trojan { email: ... }`) and
-    /// return it here. Returning `None` is fully supported: the connection is
-    /// still proxied and the inbound/outbound tag counters are still updated,
-    /// only the `user>>>...` counters and the access-log `email:` field are
-    /// empty for it.
-    pub fn email(&self) -> Option<&str> {
-        None
     }
 }

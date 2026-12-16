@@ -241,6 +241,7 @@ pub(crate) async fn run_udp_flow(
     target: Target,
     mut requests: mpsc::Receiver<Vec<u8>>,
     responses: UdpResponseSink,
+    reporter: Option<TrafficReporter>,
 ) -> Result<()> {
     match &mut tunnel {
         UdpTunnel::Direct(socket) => {
@@ -249,13 +250,21 @@ pub(crate) async fn run_udp_flow(
             loop {
                 tokio::select! {
                     request = requests.recv() => match request {
-                        Some(data) => { socket.send(&data).await?; }
+                        Some(data) => {
+                            socket.send(&data).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(data.len() as u64);
+                            }
+                        }
                         None => break,
                     },
                     result = socket.recv(&mut buf) => {
                         let n = result?;
                         if !responses.send(&target, &buf[..n]).await? {
                             break;
+                        }
+                        if let Some(r) = &reporter {
+                            r.downlink(n as u64);
                         }
                     }
                 }
@@ -264,13 +273,21 @@ pub(crate) async fn run_udp_flow(
         UdpTunnel::Vless { reader, writer } => loop {
             tokio::select! {
                 request = requests.recv() => match request {
-                    Some(data) => { vless::write_udp_packet(writer, &data).await?; }
+                    Some(data) => {
+                        vless::write_udp_packet(writer, &data).await?;
+                        if let Some(r) = &reporter {
+                            r.uplink(data.len() as u64);
+                        }
+                    }
                     None => break,
                 },
                 result = vless::read_udp_packet(reader) => {
                     let data = result?;
                     if !responses.send(&target, &data).await? {
                         break;
+                    }
+                    if let Some(r) = &reporter {
+                        r.downlink(data.len() as u64);
                     }
                 }
             }
@@ -284,6 +301,9 @@ pub(crate) async fn run_udp_flow(
                         Some(data) => {
                             let packet = codec.encode(&target, &data)?;
                             socket.send(&packet).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(data.len() as u64);
+                            }
                         }
                         None => break,
                     },
@@ -292,6 +312,9 @@ pub(crate) async fn run_udp_flow(
                         let (source, payload) = codec.decode(&buf[..n])?;
                         if !responses.send(&source, &payload).await? {
                             break;
+                        }
+                        if let Some(r) = &reporter {
+                            r.downlink(payload.len() as u64);
                         }
                     }
                 }
@@ -304,6 +327,9 @@ pub(crate) async fn run_udp_flow(
             let send = async {
                 while let Some(data) = requests.recv().await {
                     trojan::write_udp_packet(writer, &target, &data).await?;
+                    if let Some(r) = &reporter {
+                        r.uplink(data.len() as u64);
+                    }
                 }
                 Ok::<(), anyhow::Error>(())
             };
@@ -312,6 +338,9 @@ pub(crate) async fn run_udp_flow(
                     let (source, data) = trojan::read_udp_packet(reader).await?;
                     if !responses.send(&source, &data).await? {
                         break;
+                    }
+                    if let Some(r) = &reporter {
+                        r.downlink(data.len() as u64);
                     }
                 }
                 Ok::<(), anyhow::Error>(())
@@ -325,6 +354,9 @@ pub(crate) async fn run_udp_flow(
             let send = async {
                 while let Some(data) = requests.recv().await {
                     mux::write_udp_packet(writer, &target, &data).await?;
+                    if let Some(r) = &reporter {
+                        r.uplink(data.len() as u64);
+                    }
                 }
                 Ok::<(), anyhow::Error>(())
             };
@@ -333,6 +365,9 @@ pub(crate) async fn run_udp_flow(
                     let data = mux::read_udp_packet(reader).await?;
                     if !responses.send(&target, &data).await? {
                         break;
+                    }
+                    if let Some(r) = &reporter {
+                        r.downlink(data.len() as u64);
                     }
                 }
                 Ok::<(), anyhow::Error>(())
@@ -356,6 +391,9 @@ pub(crate) async fn run_udp_flow(
                             packet.extend_from_slice(&encode_target_socks(udp_target)?);
                             packet.extend_from_slice(&data);
                             socket.send(&packet).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(data.len() as u64);
+                            }
                         }
                         None => break,
                     },
@@ -370,6 +408,9 @@ pub(crate) async fn run_udp_flow(
                         let payload = buf[3 + used..n].to_vec();
                         if !responses.send(&source, &payload).await? {
                             break;
+                        }
+                        if let Some(r) = &reporter {
+                            r.downlink(payload.len() as u64);
                         }
                     }
                 }
@@ -469,16 +510,17 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
                     }
                     let master = top_password
                         .context("Shadowsocks 2022 multi-user requires server \"password\"")?;
-                    let mut user_passwords = Vec::with_capacity(users.len());
+                    let mut user_entries = Vec::with_capacity(users.len());
                     for user in users {
                         if json_str(user, "method").is_some() {
                             bail!("Shadowsocks 2022 multi-user clients must have an empty method");
                         }
                         let password = json_str(user, "password")
                             .context("Shadowsocks 2022 client is missing \"password\"")?;
-                        user_passwords.push(password.to_owned());
+                        let email = json_str(user, "email").unwrap_or("").to_owned();
+                        user_entries.push((password.to_owned(), email));
                     }
-                    return SsInbound::new_2022_multi(method, master, &user_passwords);
+                    return SsInbound::new_2022_multi_with_emails(method, master, &user_entries);
                 }
                 let password =
                     top_password.context("Shadowsocks 2022 inbound is missing \"password\"")?;
@@ -494,9 +536,10 @@ fn build_shadowsocks_inbound(settings: &Value) -> Result<SsInbound> {
                 json_str(user, "method").context("Shadowsocks client is missing \"method\"")?;
             let password =
                 json_str(user, "password").context("Shadowsocks client is missing \"password\"")?;
-            list.push((SsMethod::parse(method)?, password.to_owned()));
+            let email = json_str(user, "email").unwrap_or("").to_owned();
+            list.push((SsMethod::parse(method)?, password.to_owned(), email));
         }
-        return SsInbound::new_multi(&list);
+        return SsInbound::new_multi_with_emails(&list);
     }
 
     let method_name = top_method.context("Shadowsocks inbound requires \"method\"")?;
@@ -1184,7 +1227,7 @@ impl Instance {
             .unwrap_or_default()
     }
 
-    fn traffic_reporter(
+    pub(crate) fn traffic_reporter(
         &self,
         inbound: &str,
         outbound: &str,
@@ -1202,7 +1245,7 @@ impl Instance {
         ))
     }
 
-    fn log_accept(
+    pub(crate) fn log_accept(
         &self,
         peer: Option<SocketAddr>,
         network: &str,
@@ -1554,13 +1597,14 @@ impl Instance {
                     if stale {
                         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                         let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+                        let reporter = self.traffic_reporter(&inbound.tag, &out_tag, None);
                         let engine = self.clone();
                         let flow_target = target.clone();
                         let flow_responses = UdpResponseSink::Channel(responses.clone());
                         tokio::spawn(async move {
                             match engine.dial_udp(&out_tag, &flow_target).await {
                                 Ok(tunnel) => {
-                                    if let Err(e) = run_udp_flow(tunnel, flow_target.clone(), request_rx, flow_responses).await {
+                                    if let Err(e) = run_udp_flow(tunnel, flow_target.clone(), request_rx, flow_responses, reporter).await {
                                         tracing::debug!(target = %flow_target, outbound = %out_tag, error = %format!("{e:#}"), "UDP flow ended");
                                     }
                                 }
@@ -1578,10 +1622,19 @@ impl Instance {
         Ok(())
     }
 
-    async fn handle_inbound_vless_udp(&self, accepted: Accepted, out_tag: String) -> Result<()> {
+    async fn handle_inbound_vless_udp(
+        &self,
+        accepted: Accepted,
+        out_tag: String,
+        inbound_tag: &str,
+    ) -> Result<()> {
         let Accepted {
-            target, mut stream, ..
+            target,
+            mut stream,
+            email,
+            ..
         } = accepted;
+        let reporter = self.traffic_reporter(inbound_tag, &out_tag, email);
         let mut tunnel = self.dial_udp(&out_tag, &target).await?;
         vless::send_response(&mut stream).await?;
         let (mut inbound_read, mut inbound_write) = tokio::io::split(stream);
@@ -1594,10 +1647,16 @@ impl Instance {
                         request = vless::read_udp_packet(&mut inbound_read) => {
                             let Ok(packet) = request else { break };
                             socket.send(&packet).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(packet.len() as u64);
+                            }
                         }
                         response = socket.recv(&mut buf) => {
                             let n = response?;
                             vless::write_udp_packet(&mut inbound_write, &buf[..n]).await?;
+                            if let Some(r) = &reporter {
+                                r.downlink(n as u64);
+                            }
                         }
                     }
                 }
@@ -1607,10 +1666,16 @@ impl Instance {
                     request = vless::read_udp_packet(&mut inbound_read) => {
                         let Ok(packet) = request else { break };
                         vless::write_udp_packet(writer, &packet).await?;
+                        if let Some(r) = &reporter {
+                            r.uplink(packet.len() as u64);
+                        }
                     }
                     response = vless::read_udp_packet(reader) => {
                         let packet = response?;
                         vless::write_udp_packet(&mut inbound_write, &packet).await?;
+                        if let Some(r) = &reporter {
+                            r.downlink(packet.len() as u64);
+                        }
                     }
                 }
             },
@@ -1623,11 +1688,17 @@ impl Instance {
                             let Ok(packet) = request else { break };
                             let encoded = codec.encode(&target, &packet)?;
                             socket.send(&encoded).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(packet.len() as u64);
+                            }
                         }
                         response = socket.recv(&mut buf) => {
                             let n = response?;
                             let (_, payload) = codec.decode(&buf[..n])?;
                             vless::write_udp_packet(&mut inbound_write, &payload).await?;
+                            if let Some(r) = &reporter {
+                                r.downlink(payload.len() as u64);
+                            }
                         }
                     }
                 }
@@ -1652,6 +1723,9 @@ impl Instance {
                             pkt.extend_from_slice(&encode_target_socks(udp_target)?);
                             pkt.extend_from_slice(&packet);
                             socket.send(&pkt).await?;
+                            if let Some(r) = &reporter {
+                                r.uplink(packet.len() as u64);
+                            }
                         }
                         response = socket.recv(&mut buf) => {
                             let n = response?;
@@ -1662,6 +1736,9 @@ impl Instance {
                                 continue;
                             };
                             vless::write_udp_packet(&mut inbound_write, &buf[3 + used..n]).await?;
+                            if let Some(r) = &reporter {
+                                r.downlink((n - 3 - used) as u64);
+                            }
                         }
                     }
                 }
@@ -1676,11 +1753,13 @@ impl Instance {
         self: Arc<Self>,
         accepted: Accepted,
         out_tag: String,
+        inbound_tag: &str,
     ) -> Result<()> {
         let Accepted {
             target,
             stream,
             session,
+            email,
             ..
         } = accepted;
         let InboundSession::Vmess(session) = session else {
@@ -1691,6 +1770,7 @@ impl Instance {
             .await
             .context("VMess response header")?;
         let tunnel = self.dial_udp(&out_tag, &target).await?;
+        let reporter = self.traffic_reporter(inbound_tag, &out_tag, email);
         let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
         let (response_tx, mut response_rx) = mpsc::channel::<(Target, Vec<u8>)>(256);
         let flow_target = target.clone();
@@ -1700,6 +1780,7 @@ impl Instance {
                 flow_target,
                 request_rx,
                 UdpResponseSink::Channel(response_tx),
+                reporter,
             )
             .await
         });
@@ -1808,6 +1889,7 @@ impl Instance {
         self: Arc<Self>,
         inbound: Arc<Inbound>,
         stream: BoxStream,
+        email: Option<String>,
     ) -> Result<()> {
         let (mut inbound_read, mut inbound_write) = tokio::io::split(stream);
         let (responses, mut response_rx) = mpsc::channel::<(Target, Vec<u8>)>(256);
@@ -1846,6 +1928,7 @@ impl Instance {
             if stale {
                 let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
                 let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+                let reporter = self.traffic_reporter(&inbound.tag, &out_tag, email.clone());
                 let engine = self.clone();
                 let flow_target = target.clone();
                 let flow_responses = UdpResponseSink::Channel(responses.clone());
@@ -1857,6 +1940,7 @@ impl Instance {
                                 flow_target.clone(),
                                 request_rx,
                                 flow_responses,
+                                reporter,
                             )
                             .await
                             {
@@ -1933,6 +2017,8 @@ impl Instance {
         inbound: Arc<Inbound>,
         mut stream: BoxStream,
         session: InboundSession,
+        email: Option<String>,
+        peer: Option<SocketAddr>,
     ) -> Result<()> {
         let stream: BoxStream = match session {
             InboundSession::Vless => {
@@ -1947,7 +2033,7 @@ impl Instance {
             _ => bail!("mux sessions are only supported over VLESS, VMess and Trojan"),
         };
         tracing::debug!(inbound = %inbound.tag, "mux session opened");
-        mux::serve(stream, self, inbound.tag.clone()).await
+        mux::serve(stream, self, inbound.tag.clone(), email, peer).await
     }
 
     async fn handle_connection(
@@ -2016,14 +2102,23 @@ impl Instance {
             stream,
             session,
             early_data,
+            email,
         } = accepted;
+        // The protocol handlers report the authenticated account's email on
+        // `Accepted`. The config-level fallback is only meaningful for
+        // single-user Shadowsocks inbounds that have no per-user table
+        // (`settings.email`); for the other protocols an authenticated user
+        // with an empty email must not be attributed to someone else.
+        let email = match (&inbound.kind, email) {
+            (_, Some(email)) => Some(email),
+            (InboundKind::Shadowsocks(_), None) => inbound.single_user_email.clone(),
+            _ => None,
+        };
         if mux::is_mux_target(&target) {
-            return self.handle_mux_session(inbound, stream, session).await;
+            return self
+                .handle_mux_session(inbound, stream, session, email, peer)
+                .await;
         }
-        let email = session
-            .email()
-            .map(str::to_owned)
-            .or_else(|| inbound.single_user_email.clone());
         if matches!(&session, InboundSession::Socks5Udp { .. }) {
             let InboundSession::Socks5Udp { hint } = session else {
                 unreachable!()
@@ -2033,7 +2128,7 @@ impl Instance {
         }
         if matches!(&session, InboundSession::TrojanUdp) {
             self.log_accept(peer, "udp", &target, &inbound.tag, "", email.as_deref());
-            return self.handle_inbound_trojan_udp(inbound, stream).await;
+            return self.handle_inbound_trojan_udp(inbound, stream, email).await;
         }
         let out_tag = self.router.select(&target, &inbound.tag).to_owned();
         tracing::debug!(
@@ -2058,12 +2153,22 @@ impl Instance {
                         stream,
                         session,
                         early_data,
+                        email,
                     },
                     out_tag,
+                    &inbound.tag,
                 )
                 .await;
         }
         if matches!(&session, InboundSession::Vmess(s) if s.is_udp()) {
+            self.log_accept(
+                peer,
+                "udp",
+                &target,
+                &inbound.tag,
+                &out_tag,
+                email.as_deref(),
+            );
             return self
                 .handle_inbound_vmess_udp(
                     Accepted {
@@ -2071,8 +2176,10 @@ impl Instance {
                         stream,
                         session,
                         early_data,
+                        email,
                     },
                     out_tag,
+                    &inbound.tag,
                 )
                 .await;
         }
@@ -2228,8 +2335,10 @@ impl Instance {
                             &decoded.target,
                             &inbound.tag,
                             &out_tag,
-                            None,
+                            decoded.email.as_deref(),
                         );
+                        let reporter =
+                            self.traffic_reporter(&inbound.tag, &out_tag, decoded.email.clone());
                         let engine = self.clone();
                         let target = decoded.target.clone();
                         let sink = UdpResponseSink::Shadowsocks {
@@ -2240,7 +2349,7 @@ impl Instance {
                         tokio::spawn(async move {
                             match engine.dial_udp(&out_tag, &target).await {
                                 Ok(tunnel) => {
-                                    if let Err(e) = run_udp_flow(tunnel, target.clone(), request_rx, sink).await {
+                                    if let Err(e) = run_udp_flow(tunnel, target.clone(), request_rx, sink, reporter).await {
                                         tracing::debug!(target = %target, outbound = %out_tag, error = %format!("{e:#}"), "Shadowsocks UDP flow ended");
                                     }
                                 }

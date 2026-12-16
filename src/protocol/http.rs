@@ -307,12 +307,14 @@ impl HttpInbound {
                 stream,
                 session: InboundSession::Http { reply: true },
                 early_data: Vec::new(),
+                email: None,
             }),
             ParsedHead::Plain(target, rewritten) => Ok(Accepted {
                 target,
                 stream,
                 session: InboundSession::Http { reply: false },
                 early_data: rewritten,
+                email: None,
             }),
         }
     }
