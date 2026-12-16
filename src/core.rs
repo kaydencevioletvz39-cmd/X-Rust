@@ -1,4 +1,4 @@
-﻿use crate::accesslog::{AccessRecord, Logs};
+use crate::accesslog::{AccessRecord, Logs};
 use crate::address::{encode_target_socks, parse_target_socks, Address, Target};
 use crate::config::{
     json_array, json_str, json_u16, Config, InboundConfig, OutboundConfig, StreamSettings,
@@ -102,7 +102,7 @@ struct Inbound {
     vless_enc: Option<Arc<vless_enc::ServerInstance>>,
     /// VLESS `settings.fallbacks` entries, matched in `handle_protocol_stream`
     /// when the first bytes are not a valid VLESS request.
-    vless_fallbacks: Vec<VlessFallback>,
+    fallbacks: Vec<FallbackEntry>,
     /// SIP003 plugin (`plugin` / `plugin_opts`) for Shadowsocks inbounds.
     ss_plugin: Option<(String, String)>,
     /// Dynamic credential table when the protocol handler implements
@@ -658,29 +658,9 @@ fn parse_plugin(obj: &Value) -> Option<(String, String)> {
     Some((name, opts))
 }
 
-/// Rejects VLESS/Trojan `settings.fallbacks` until fallback forwarding is
-/// implemented, rather than silently dropping traffic that is meant to reach
-/// the fallback destination.
-fn reject_fallbacks(protocol: &str, settings: &Value) -> Result<()> {
-    let Some(fb) = settings.get("fallbacks") else {
-        return Ok(());
-    };
-    let present = match fb {
-        Value::Array(items) => !items.is_empty(),
-        Value::Null => false,
-        _ => true,
-    };
-    if present {
-        bail!(
-            "{protocol} inbound \"fallbacks\" is not supported by this build; remove settings.fallbacks (fallback traffic would otherwise be dropped)"
-        );
-    }
-    Ok(())
-}
-
-/// One parsed entry of VLESS `settings.fallbacks`.
+/// One parsed entry of VLESS/Trojan `settings.fallbacks`.
 #[derive(Clone, Debug)]
-struct VlessFallback {
+struct FallbackEntry {
     /// SNI (server name) to match; empty matches any.
     name: String,
     /// Negotiated ALPN to match; empty matches any.
@@ -740,7 +720,7 @@ fn parse_fallback_dest(dest: &Value) -> Result<Target> {
     }
 }
 
-fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
+fn parse_fallbacks(settings: &Value) -> Result<Vec<FallbackEntry>> {
     let mut out = Vec::new();
     for (idx, entry) in json_array(settings, "fallbacks").iter().enumerate() {
         if !entry.is_object() {
@@ -763,7 +743,7 @@ fn parse_vless_fallbacks(settings: &Value) -> Result<Vec<VlessFallback>> {
         let dest =
             parse_fallback_dest(dest_raw).with_context(|| format!("fallbacks[{idx}].dest"))?;
         let path = json_str(entry, "path").unwrap_or("").to_owned();
-        out.push(VlessFallback {
+        out.push(FallbackEntry {
             name,
             alpn,
             path,
@@ -792,19 +772,19 @@ fn http_request_path(prefix: &[u8]) -> String {
     target.split('?').next().unwrap_or("").to_owned()
 }
 
-fn pick_vless_fallback<'a>(
-    fallbacks: &'a [VlessFallback],
+fn pick_fallback<'a>(
+    fallbacks: &'a [FallbackEntry],
     prefix: &[u8],
     sni: Option<&str>,
     alpn: Option<&str>,
-) -> Option<&'a VlessFallback> {
+) -> Option<&'a FallbackEntry> {
     let path = http_request_path(prefix);
     let sni = sni.map(|s| s.to_ascii_lowercase());
     let alpn = alpn.map(|s| s.to_ascii_lowercase());
     // Pick the most specific matching entry: name and alpn must match exactly
     // when configured (empty matches anything), and a non-empty path must
     // equal the HTTP request path. The default entry has all three empty.
-    let mut best: Option<(&VlessFallback, u8)> = None;
+    let mut best: Option<(&FallbackEntry, u8)> = None;
     for entry in fallbacks {
         let name_ok = entry.name.is_empty()
             || sni
@@ -845,7 +825,7 @@ fn pick_vless_fallback<'a>(
 /// destination instead. Returns `None` when the connection was consumed by
 /// the fallback path (or closed), otherwise a stream replaying the peeked
 /// bytes for the normal VLESS handshake.
-async fn precheck_vless_fallback(
+async fn precheck_fallback(
     inbound: &Inbound,
     mut stream: BoxStream,
     peer: Option<SocketAddr>,
@@ -885,7 +865,90 @@ async fn precheck_vless_fallback(
     // Not a VLESS request for a known user: gather enough bytes for an HTTP
     // request path (if any) and relay to the matching fallback destination.
     let mut prefix = head[..filled].to_vec();
-    let mut extra = vec![0u8; 512];
+    let mut stream = stream;
+    extend_prefix_until_crlf(&mut prefix, &mut stream).await;
+    relay_fallback(inbound, prefix, stream, peer, local, tls_meta.as_ref()).await?;
+    Ok(None)
+}
+
+/// True while `prefix` could still be the start of a Trojan password frame:
+/// 56 ASCII-hex characters followed by CRLF.
+fn trojan_prefix_plausible(prefix: &[u8]) -> bool {
+    let hex_len = prefix.len().min(56);
+    if prefix[..hex_len].iter().any(|b| !b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if prefix.len() > 56 && prefix[56] != b'\r' {
+        return false;
+    }
+    if prefix.len() > 57 && prefix[57] != b'\n' {
+        return false;
+    }
+    true
+}
+
+/// Peeks the Trojan password frame (56 hex characters + CRLF). A connection
+/// that is not a Trojan request for a known password is relayed to the
+/// matching fallback destination.
+async fn precheck_trojan_fallback(
+    inbound: &Inbound,
+    mut stream: BoxStream,
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+    tls_meta: Option<crate::transport::tls::TlsClientMeta>,
+) -> Result<Option<BoxStream>> {
+    let mut prefix: Vec<u8> = Vec::with_capacity(58);
+    let mut buf = [0u8; 64];
+    while prefix.len() < 58 {
+        let want = 58 - prefix.len();
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf[..want])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                prefix.extend_from_slice(&buf[..n]);
+                if !trojan_prefix_plausible(&prefix) {
+                    break;
+                }
+            }
+            Ok(Err(e)) => return Err(e).context("fallback precheck read"),
+            Err(_) => {
+                if prefix.is_empty() {
+                    tracing::debug!(inbound = %inbound.tag, "fallback precheck timed out");
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+    }
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    let is_trojan = prefix.len() == 58
+        && prefix[56] == b'\r'
+        && prefix[57] == b'\n'
+        && match &inbound.kind {
+            InboundKind::Trojan(h) => {
+                let mut hash = [0u8; 56];
+                hash.copy_from_slice(&prefix[..56]);
+                h.matches_password_hash(&hash)
+            }
+            _ => false,
+        };
+    if is_trojan {
+        let replay = crate::sniff::Replay::new(prefix, stream);
+        return Ok(Some(Box::new(replay)));
+    }
+    extend_prefix_until_crlf(&mut prefix, &mut stream).await;
+    relay_fallback(inbound, prefix, stream, peer, local, tls_meta.as_ref()).await?;
+    Ok(None)
+}
+
+/// Reads up to 512 more bytes (100 ms) until a CRLF is seen, for HTTP path
+/// matching in fallback selection.
+async fn extend_prefix_until_crlf(prefix: &mut Vec<u8>, stream: &mut BoxStream) {
+    if prefix.windows(2).any(|w| w == b"\r\n") {
+        return;
+    }
+    let mut extra = [0u8; 512];
     let mut total = 0usize;
     loop {
         match tokio::time::timeout(Duration::from_millis(100), stream.read(&mut extra[total..]))
@@ -901,14 +964,24 @@ async fn precheck_vless_fallback(
         }
     }
     prefix.extend_from_slice(&extra[..total]);
-    let sni = tls_meta.as_ref().and_then(|m| m.sni.as_deref());
-    let alpn = tls_meta.as_ref().and_then(|m| m.alpn.as_deref());
-    let Some(entry) = pick_vless_fallback(&inbound.vless_fallbacks, &prefix, sni, alpn) else {
+}
+
+async fn relay_fallback(
+    inbound: &Inbound,
+    prefix: Vec<u8>,
+    stream: BoxStream,
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+    tls_meta: Option<&crate::transport::tls::TlsClientMeta>,
+) -> Result<()> {
+    let sni = tls_meta.and_then(|m| m.sni.as_deref());
+    let alpn = tls_meta.and_then(|m| m.alpn.as_deref());
+    let Some(entry) = pick_fallback(&inbound.fallbacks, &prefix, sni, alpn) else {
         tracing::debug!(
             inbound = %inbound.tag,
-            "non-VLESS bytes with no matching fallback entry; closing"
+            "non-proxy bytes with no matching fallback entry; closing"
         );
-        return Ok(None);
+        return Ok(());
     };
     let addr = entry
         .dest
@@ -929,20 +1002,20 @@ async fn precheck_vless_fallback(
         tracing::debug!(
             inbound = %inbound.tag,
             dest = %entry.dest,
-            "VLESS fallback relay ended"
+            "fallback relay ended"
         );
         result?;
-        return Ok(None);
+        return Ok(());
     }
     let client: BoxStream = Box::new(crate::sniff::Replay::new(prefix, stream));
     let result = relay(client, boxed(dest)).await;
     tracing::debug!(
         inbound = %inbound.tag,
         dest = %entry.dest,
-        "VLESS fallback relay ended"
+        "fallback relay ended"
     );
     result?;
-    Ok(None)
+    Ok(())
 }
 
 fn fallback_proxy_header(
@@ -1025,7 +1098,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
     let mut tcp_enabled = true;
     let mut udp_enabled = false;
     let mut vless_enc = None;
-    let mut vless_fallbacks: Vec<VlessFallback> = Vec::new();
+    let mut fallbacks: Vec<FallbackEntry> = Vec::new();
     let mut ss_plugin = None;
     let kind = match cfg.protocol.to_ascii_lowercase().as_str() {
         "socks" | "socks5" => {
@@ -1037,8 +1110,8 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Http(Arc::new(HttpInbound::new(users)))
         }
         "vless" => {
-            vless_fallbacks = parse_vless_fallbacks(settings)?;
-            if !vless_fallbacks.is_empty() && !decryption_is_none(settings) {
+            fallbacks = parse_fallbacks(settings)?;
+            if !fallbacks.is_empty() && !decryption_is_none(settings) {
                 bail!("VLESS fallbacks cannot be combined with VLESS Encryption in this build");
             }
             let decryption = json_str(settings, "decryption").unwrap_or("none");
@@ -1089,7 +1162,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             InboundKind::Vmess(Arc::new(VmessInbound::new_with_users(users)))
         }
         "trojan" => {
-            reject_fallbacks("Trojan", settings)?;
+            fallbacks = parse_fallbacks(settings)?;
             let mut users = Vec::new();
             for client in json_array(settings, "clients") {
                 let pw = json_str(client, "password").context("Trojan client is missing \"password\"")?;
@@ -1155,7 +1228,7 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
         tcp_enabled,
         udp_enabled,
         vless_enc,
-        vless_fallbacks,
+        fallbacks,
         ss_plugin,
         users,
     })
@@ -1455,7 +1528,7 @@ impl Instance {
                         tcp_enabled: true,
                         udp_enabled: false,
                         vless_enc: None,
-                        vless_fallbacks: Vec::new(),
+                        fallbacks: Vec::new(),
                         ss_plugin: None,
                         users: None,
                         single_user_email: None,
@@ -2643,10 +2716,20 @@ impl Instance {
             ));
         };
         let handshake = async {
-            // VLESS fallbacks: non-VLESS first bytes are relayed to the
-            // matching fallback destination instead of failing the handshake.
-            let stream = if !inbound.vless_fallbacks.is_empty() {
-                match precheck_vless_fallback(&inbound, stream, peer, local, tls_meta).await? {
+            // VLESS/Trojan fallbacks: connections that do not authenticate as
+            // a known proxy request are relayed to the matching fallback
+            // destination instead of failing the handshake.
+            let stream = if !inbound.fallbacks.is_empty() {
+                let prechecked = match &inbound.kind {
+                    InboundKind::Vless(_) => {
+                        precheck_fallback(&inbound, stream, peer, local, tls_meta).await?
+                    }
+                    InboundKind::Trojan(_) => {
+                        precheck_trojan_fallback(&inbound, stream, peer, local, tls_meta).await?
+                    }
+                    _ => Some(stream),
+                };
+                match prechecked {
                     Some(stream) => stream,
                     None => return Ok::<_, anyhow::Error>(None),
                 }
@@ -3558,7 +3641,7 @@ mod tests {
 
     #[test]
     fn fallback_selection_prefers_sni_alpn_and_path_specificity() {
-        let fb = |name: &str, alpn: &str, path: &str, port: u16| VlessFallback {
+        let fb = |name: &str, alpn: &str, path: &str, port: u16| FallbackEntry {
             name: name.into(),
             alpn: alpn.into(),
             path: path.into(),
@@ -3576,7 +3659,7 @@ mod tests {
         ];
         let prefix = b"GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let pick = |sni: Option<&str>, alpn: Option<&str>| {
-            pick_vless_fallback(&entries, prefix, sni, alpn)
+            pick_fallback(&entries, prefix, sni, alpn)
                 .unwrap()
                 .dest
                 .port
@@ -3587,7 +3670,7 @@ mod tests {
         assert_eq!(pick(Some("other.com"), Some("h2")), 1);
         assert_eq!(pick(None, None), 1);
         let only_named = vec![fb("example.com", "", "", 2)];
-        assert!(pick_vless_fallback(&only_named, prefix, Some("other.com"), None).is_none());
+        assert!(pick_fallback(&only_named, prefix, Some("other.com"), None).is_none());
     }
 
     #[test]

@@ -325,11 +325,10 @@ fn tls_compat_settings_are_accepted_and_unsupported_ones_rejected() -> Result<()
     Ok(())
 }
 
-/// VLESS fallbacks: the supported subset (dest + optional exact path, no
-/// SNI/ALPN matching, no PROXY protocol) loads; unsupported entries are
-/// rejected explicitly. Trojan fallbacks remain unsupported.
+/// VLESS/Trojan fallbacks: supported entries load; unsupported features are
+/// rejected explicitly.
 #[test]
-fn vless_fallbacks_are_validated_and_trojan_rejected() {
+fn fallback_entries_are_validated() {
     let base = |protocol: &str, fallbacks: Value| -> Config {
         serde_json::from_value(json!({
             "inbounds": [{
@@ -404,13 +403,19 @@ fn vless_fallbacks_are_validated_and_trojan_rejected() {
         );
     }
 
-    // Trojan fallbacks are still rejected.
-    let err = match Instance::from_config(base(
+    // Trojan fallbacks use the same validation as VLESS.
+    Instance::from_config(base(
         "trojan",
         json!([{"dest": 8080, "name": "", "alpn": "", "path": ""}]),
+    ))
+    .context("Trojan fallback must load")
+    .unwrap();
+    let err = match Instance::from_config(base(
+        "trojan",
+        json!([{"dest": 8080, "name": "", "alpn": "", "path": "", "xver": 3}]),
     )) {
-        Ok(_) => panic!("Trojan fallbacks must be rejected"),
+        Ok(_) => panic!("unsupported Trojan fallback xver must be rejected"),
         Err(e) => e,
     };
-    assert!(format!("{err:#}").contains("fallbacks"));
+    assert!(format!("{err:#}").contains("xver"), "{err:#}");
 }

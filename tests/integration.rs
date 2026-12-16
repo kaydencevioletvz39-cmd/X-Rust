@@ -2489,3 +2489,66 @@ async fn freedom_domain_strategy_use_ipv4_connects_to_v4_echo() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trojan_fallback_relays_non_trojan_bytes_and_keeps_proxy_working() -> Result<()> {
+    init_logging();
+    let (fallback_addr, _fallback_task) = echo_server().await?;
+    let fallback_port = fallback_addr.port();
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let server_stream = || with_network(tls_server(&cert, &key), "tcp", json!({}));
+    let inbound = || {
+        json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+            "settings": {
+                "clients": [{"password": "pw"}],
+                "fallbacks": [{"dest": fallback_port, "name": "", "alpn": "", "path": ""}]
+            },
+            "streamSettings": server_stream()
+        })
+    };
+
+    // A valid Trojan client still works on the fallback-configured inbound.
+    run_case("trojan-fallback-valid", inbound(), |p| {
+        json!({
+            "tag": "proxy", "protocol": "trojan",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": p, "password": "pw"}]},
+            "streamSettings": with_network(tls_client(), "tcp", json!({}))
+        })
+    })
+    .await?;
+
+    // Non-Trojan bytes over TLS are relayed to the fallback destination.
+    let cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [inbound()],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }))?;
+    let instance = Arc::new(Instance::from_config(cfg)?);
+    let running = instance.start().await?;
+    let port = running.addrs[0].port();
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let tls_settings = x_rust::config::TlsSettings {
+        allow_insecure: true,
+        ..Default::default()
+    };
+    let mut stream = x_rust::transport::tls::connect(
+        x_rust::stream::boxed(tcp),
+        "localhost",
+        &tls_settings,
+        &[],
+    )
+    .await?;
+    let request = b"GET /fallback HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    stream.write_all(request).await?;
+    let mut buf = vec![0u8; request.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+        .await
+        .context("Trojan fallback echo timed out")??;
+    anyhow::ensure!(&buf[..] == request, "Trojan fallback echo mismatch");
+
+    running.shutdown().await;
+    Ok(())
+}

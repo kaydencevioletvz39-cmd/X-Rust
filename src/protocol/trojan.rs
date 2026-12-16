@@ -31,6 +31,16 @@ struct TrojanUser {
 }
 
 impl TrojanInbound {
+    /// True when `hash` matches a configured user's SHA-224 password hash.
+    /// Used by the inbound fallback precheck to decide whether the first
+    /// bytes are a Trojan password frame.
+    pub fn matches_password_hash(&self, hash: &[u8; 56]) -> bool {
+        match self.users.read() {
+            Ok(users) => users.iter().any(|u| &u.hash == hash),
+            Err(_) => false,
+        }
+    }
+
     pub fn new(passwords: impl IntoIterator<Item = String>) -> Self {
         Self::new_with_users(
             passwords
