@@ -341,6 +341,8 @@ def main():
         ("vmess-grpc", "vmess", vmess_server, vmess_chacha_client, "grpc"),
         ("trojan-tls", "trojan", trojan_server, trojan_client, "tls"),
         ("trojan-ws-tls", "trojan", trojan_server, trojan_client, "ws-tls"),
+        ("trojan-udp-tls", "trojan", trojan_server, trojan_client, "tls"),
+        ("trojan-udp-ws-tls", "trojan", trojan_server, trojan_client, "ws-tls"),
         ("socks5-tcp", "socks", {"auth": "noauth"}, proxy_client, "tcp"),
         ("http-tcp", "http", {}, proxy_client, "tcp"),
     ]

@@ -153,6 +153,10 @@ enum UdpTunnel {
         socket: UdpSocket,
         codec: SsUdpClient,
     },
+    Trojan {
+        reader: ReadHalf<BoxStream>,
+        writer: WriteHalf<BoxStream>,
+    },
 }
 
 enum UdpResponseSink {
@@ -242,6 +246,30 @@ async fn run_udp_flow(
                         }
                     }
                 }
+            }
+        }
+        UdpTunnel::Trojan { reader, writer } => {
+            // Keep the frame reader and writer in separate futures so a
+            // select! wakeup on one side never cancels a half-read frame on
+            // the other.
+            let send = async {
+                while let Some(data) = requests.recv().await {
+                    trojan::write_udp_packet(writer, &target, &data).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            let receive = async {
+                loop {
+                    let (source, data) = trojan::read_udp_packet(reader).await?;
+                    if !responses.send(&source, &data).await? {
+                        break;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                result = send => result?,
+                result = receive => result?,
             }
         }
     }
@@ -394,6 +422,11 @@ fn build_inbound(cfg: &InboundConfig, index: usize) -> Result<Inbound> {
             let mut passwords = Vec::new();
             for client in json_array(settings, "clients") {
                 let pw = json_str(client, "password").context("Trojan client is missing \"password\"")?;
+                if let Some(flow) = json_str(client, "flow") {
+                    bail!(
+                        "Trojan client flow \"{flow}\" is not supported by this build (Xray v26.11.9 removed Trojan flow; use VLESS with flow instead)"
+                    );
+                }
                 passwords.push(pw.to_owned());
             }
             if passwords.is_empty() {
@@ -470,6 +503,11 @@ fn build_outbound(cfg: &OutboundConfig, index: usize) -> Result<Outbound> {
             let password = json_str(server, "password")
                 .context("Trojan outbound server is missing \"password\"")?
                 .to_owned();
+            if let Some(flow) = json_str(server, "flow").or_else(|| json_str(settings, "flow")) {
+                bail!(
+                    "Trojan flow \"{flow}\" is not supported by this build (Xray v26.11.9 removed Trojan flow; use VLESS with flow instead)"
+                );
+            }
             OutboundKind::Trojan { server: target, password }
         }
         "shadowsocks" | "ss" => {
@@ -672,8 +710,14 @@ impl Instance {
                 let codec = SsUdpClient::new(*method, password)?;
                 Ok(UdpTunnel::Shadowsocks { socket, codec })
             }
+            OutboundKind::Trojan { server, password } => {
+                let stream = transport::connect(server, stream_cfg).await?;
+                let stream = trojan::connect_udp(stream, password, target).await?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok(UdpTunnel::Trojan { reader, writer })
+            }
             _ => bail!(
-                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, shadowsocks)"
+                "outbound \"{tag}\" does not support UDP yet (supported: freedom, vless, shadowsocks, trojan)"
             ),
         }
     }
@@ -841,7 +885,110 @@ impl Instance {
                     }
                 }
             }
+            UdpTunnel::Trojan { .. } => {
+                unreachable!("VLESS UDP sessions never use a Trojan tunnel")
+            }
         }
+        Ok(())
+    }
+
+    /// Serves a Trojan UDP association (`command = 3`). Each datagram carries
+    /// its own destination and is routed independently; replies carry the
+    /// source address of the datagram they answer.
+    async fn handle_inbound_trojan_udp(
+        self: Arc<Self>,
+        inbound: Arc<Inbound>,
+        stream: BoxStream,
+    ) -> Result<()> {
+        let (mut inbound_read, mut inbound_write) = tokio::io::split(stream);
+        let (responses, mut response_rx) = mpsc::channel::<(Target, Vec<u8>)>(256);
+        let writer_task = tokio::spawn(async move {
+            while let Some((source, payload)) = response_rx.recv().await {
+                if let Err(e) =
+                    trojan::write_udp_packet(&mut inbound_write, &source, &payload).await
+                {
+                    tracing::debug!(
+                        error = %format!("{e:#}"),
+                        "Trojan UDP response write failed"
+                    );
+                    break;
+                }
+            }
+            let _ = inbound_write.shutdown().await;
+        });
+
+        let mut flows: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        loop {
+            let (target, payload) = match trojan::read_udp_packet(&mut inbound_read).await {
+                Ok(packet) => packet,
+                Err(e) => {
+                    tracing::debug!(
+                        inbound = %inbound.tag,
+                        error = %format!("{e:#}"),
+                        "Trojan UDP association ended"
+                    );
+                    break;
+                }
+            };
+            let stale = match flows.get(&target) {
+                Some(tx) => tx.is_closed(),
+                None => true,
+            };
+            if stale {
+                let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>(256);
+                let out_tag = self.router.select(&target, &inbound.tag).to_owned();
+                let engine = self.clone();
+                let flow_target = target.clone();
+                let flow_responses = UdpResponseSink::Channel(responses.clone());
+                tokio::spawn(async move {
+                    match engine.dial_udp(&out_tag, &flow_target).await {
+                        Ok(tunnel) => {
+                            if let Err(e) = run_udp_flow(
+                                tunnel,
+                                flow_target.clone(),
+                                request_rx,
+                                flow_responses,
+                            )
+                            .await
+                            {
+                                tracing::debug!(
+                                    target = %flow_target,
+                                    outbound = %out_tag,
+                                    error = %format!("{e:#}"),
+                                    "Trojan UDP flow ended"
+                                );
+                            }
+                        }
+                        Err(e) => tracing::debug!(
+                            target = %flow_target,
+                            outbound = %out_tag,
+                            error = %format!("{e:#}"),
+                            "Trojan UDP flow dial failed"
+                        ),
+                    }
+                });
+                flows.insert(target.clone(), request_tx);
+            }
+            if let Some(tx) = flows.get(&target) {
+                match tx.try_send(payload) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        flows.remove(&target);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::debug!(
+                            inbound = %inbound.tag,
+                            target = %target,
+                            "Trojan UDP flow queue full; dropping datagram"
+                        );
+                    }
+                }
+            }
+        }
+        drop(flows);
+        drop(responses);
+        writer_task.abort();
+        let _ = writer_task.await;
         Ok(())
     }
 
@@ -901,6 +1048,9 @@ impl Instance {
             };
             return self.handle_socks_udp(inbound, stream, hint).await;
         }
+        if matches!(&session, InboundSession::TrojanUdp) {
+            return self.handle_inbound_trojan_udp(inbound, stream).await;
+        }
         let out_tag = self.router.select(&target, &inbound.tag).to_owned();
         tracing::debug!(
             inbound = %inbound.tag,
@@ -941,7 +1091,9 @@ impl Instance {
                 vless::send_response(&mut stream).await?;
                 relay(stream, outbound).await?
             }
-            InboundSession::VlessUdp | InboundSession::Socks5Udp { .. } => {
+            InboundSession::VlessUdp
+            | InboundSession::Socks5Udp { .. }
+            | InboundSession::TrojanUdp => {
                 unreachable!("datagram sessions are handled before generic dispatch")
             }
             InboundSession::Vmess(session) => {

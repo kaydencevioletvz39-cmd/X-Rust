@@ -1,10 +1,19 @@
-use crate::address::{read_target_socks, write_target_socks};
+use crate::address::{encode_target_socks, read_target_socks, Target};
 use crate::protocol::{Accepted, InboundSession};
 use crate::stream::BoxStream;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha224};
 use std::collections::HashSet;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Trojan command for a TCP stream.
+pub const COMMAND_TCP: u8 = 1;
+/// Trojan command for a UDP association carried inside the stream.
+pub const COMMAND_UDP: u8 = 3;
+
+/// Largest UDP payload Xray-core accepts in one Trojan packet (`maxLength` in
+/// `proxy/trojan/protocol.go`). Enforced in both directions.
+pub const MAX_UDP_PAYLOAD: usize = 8192;
 
 pub fn password_hash(password: &str) -> [u8; 56] {
     let digest = Sha224::digest(password.as_bytes());
@@ -37,9 +46,11 @@ impl TrojanInbound {
             bail!("malformed Trojan header (missing CRLF)");
         }
         let command = stream.read_u8().await?;
-        if command != 1 {
-            bail!("unsupported Trojan command {command} (only TCP is implemented)");
-        }
+        let session = match command {
+            COMMAND_TCP => InboundSession::Plain,
+            COMMAND_UDP => InboundSession::TrojanUdp,
+            other => bail!("unsupported Trojan command {other} (only TCP and UDP are implemented)"),
+        };
         let target = read_target_socks(&mut stream).await?;
         let mut tail = [0u8; 2];
         stream.read_exact(&mut tail).await?;
@@ -49,25 +60,158 @@ impl TrojanInbound {
         Ok(Accepted {
             target,
             stream,
-            session: InboundSession::Plain,
+            session,
             early_data: Vec::new(),
         })
     }
 }
 
-pub async fn connect(
+pub async fn connect(stream: BoxStream, password: &str, target: &Target) -> Result<BoxStream> {
+    connect_command(stream, password, COMMAND_TCP, target).await
+}
+
+/// Opens a Trojan UDP association (`command = 3`) carrying length-framed
+/// datagrams; each frame also repeats its destination address.
+pub async fn connect_udp(stream: BoxStream, password: &str, target: &Target) -> Result<BoxStream> {
+    connect_command(stream, password, COMMAND_UDP, target).await
+}
+
+async fn connect_command(
     mut stream: BoxStream,
     password: &str,
-    target: &crate::address::Target,
+    command: u8,
+    target: &Target,
 ) -> Result<BoxStream> {
     let key = password_hash(password);
     let mut head = Vec::with_capacity(70);
     head.extend_from_slice(&key);
     head.extend_from_slice(b"\r\n");
-    head.push(1);
+    head.push(command);
+    head.extend_from_slice(&encode_target_socks(target)?);
+    head.extend_from_slice(b"\r\n");
     stream.write_all(&head).await?;
-    write_target_socks(&mut stream, target).await?;
-    stream.write_all(b"\r\n").await?;
     stream.flush().await?;
     Ok(stream)
+}
+
+/// Writes one Trojan UDP packet:
+/// `ATYP | address | port | length (u16 BE) | CRLF | payload`.
+pub async fn write_udp_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    target: &Target,
+    payload: &[u8],
+) -> Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if payload.len() > MAX_UDP_PAYLOAD {
+        bail!(
+            "Trojan UDP payload is {} bytes, exceeding the {MAX_UDP_PAYLOAD}-byte limit",
+            payload.len()
+        );
+    }
+    let address = encode_target_socks(target)?;
+    let mut frame = Vec::with_capacity(address.len() + 4 + payload.len());
+    frame.extend_from_slice(&address);
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(b"\r\n");
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads one Trojan UDP packet, returning its destination/source and payload.
+/// Empty frames are skipped, matching Xray-core's reader loop.
+pub async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(Target, Vec<u8>)> {
+    loop {
+        let target = read_target_socks(reader)
+            .await
+            .context("read Trojan UDP address")?;
+        let len = reader.read_u16().await.context("read Trojan UDP length")? as usize;
+        if len > MAX_UDP_PAYLOAD {
+            bail!("Trojan UDP payload length {len} exceeds the {MAX_UDP_PAYLOAD}-byte limit");
+        }
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .context("read Trojan UDP CRLF")?;
+        if &crlf != b"\r\n" {
+            bail!("malformed Trojan UDP packet (missing CRLF)");
+        }
+        let mut payload = vec![0u8; len];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .context("read Trojan UDP payload")?;
+        if !payload.is_empty() {
+            return Ok((target, payload));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Address;
+    use std::net::IpAddr;
+
+    #[test]
+    fn password_hash_is_lowercase_sha224_hex() {
+        let hash = password_hash("password");
+        assert_eq!(
+            std::str::from_utf8(&hash).unwrap(),
+            "d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_packet_layout_matches_xray_wire_format() {
+        let target = Target::new(Address::Ip(IpAddr::V4("1.2.3.4".parse().unwrap())), 53);
+        let mut wire = Vec::new();
+        write_udp_packet(&mut wire, &target, b"hello")
+            .await
+            .unwrap();
+        assert_eq!(
+            wire,
+            vec![
+                1, 1, 2, 3, 4, // ATYP IPv4 + address
+                0, 53, // port
+                0, 5, // length
+                b'\r', b'\n', // CRLF
+                b'h', b'e', b'l', b'l', b'o',
+            ]
+        );
+        let (decoded, payload) = read_udp_packet(&mut &wire[..]).await.unwrap();
+        assert_eq!(decoded, target);
+        assert_eq!(payload, b"hello");
+    }
+
+    #[tokio::test]
+    async fn udp_packet_domain_target_roundtrip() {
+        let target = Target::from_host_port("example.com", 443);
+        let mut wire = Vec::new();
+        write_udp_packet(&mut wire, &target, b"datagram")
+            .await
+            .unwrap();
+        assert_eq!(wire[0], 3);
+        assert_eq!(wire[1], 11);
+        let (decoded, payload) = read_udp_packet(&mut &wire[..]).await.unwrap();
+        assert_eq!(decoded, target);
+        assert_eq!(payload, b"datagram");
+    }
+
+    #[tokio::test]
+    async fn udp_reader_rejects_oversize_and_bad_crlf() {
+        let mut oversize = vec![1, 1, 2, 3, 4, 0, 53];
+        oversize.extend_from_slice(&(MAX_UDP_PAYLOAD as u16 + 1).to_be_bytes());
+        oversize.extend_from_slice(b"\r\n");
+        let err = read_udp_packet(&mut &oversize[..]).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+
+        let bad_crlf = [1, 1, 2, 3, 4, 0, 53, 0, 1, b'\n', b'\n', b'x'];
+        let err = read_udp_packet(&mut &bad_crlf[..]).await.unwrap_err();
+        assert!(err.to_string().contains("CRLF"));
+    }
 }

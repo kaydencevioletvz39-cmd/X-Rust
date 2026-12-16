@@ -13,6 +13,7 @@ pub enum InboundSession {
     Plain,
     Vless,
     VlessUdp,
+    TrojanUdp,
     Vmess(vmess::VmessServerSession),
     Socks5 { reply: bool, version: u8 },
     Socks5Udp { hint: Target },

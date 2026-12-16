@@ -77,6 +77,18 @@ async fn udp_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> 
     Ok((addr, task))
 }
 
+fn socks_addr(addr: SocketAddr) -> Vec<u8> {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let mut out = vec![1];
+            out.extend_from_slice(&ip.octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+            out
+        }
+        std::net::IpAddr::V6(_) => panic!("test target must be IPv4"),
+    }
+}
+
 async fn socks_udp_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> Result<()> {
     let mut control = TcpStream::connect(proxy)
         .await
@@ -654,5 +666,189 @@ async fn trojan_and_shadowsocks() -> Result<()> {
         };
         run_case(&format!("shadowsocks-{method}"), server, client).await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trojan_udp_over_tls_ws_httpupgrade_and_grpc() -> Result<()> {
+    let cert = fixture("localhost.crt");
+    let key = fixture("localhost.key");
+    let trojan_server = |stream: Value| {
+        json!({
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+            "settings": {"clients": [{"password": "correct horse battery staple"}]},
+            "streamSettings": stream
+        })
+    };
+    let trojan_client = |port: u16, stream: Value| {
+        json!({
+            "tag": "proxy", "protocol": "trojan",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": "correct horse battery staple"}]},
+            "streamSettings": stream
+        })
+    };
+    run_udp_case(
+        "trojan-udp-tls",
+        trojan_server(with_network(tls_server(&cert, &key), "tcp", json!({}))),
+        |p| trojan_client(p, with_network(tls_client(), "tcp", json!({}))),
+    )
+    .await?;
+    run_udp_case(
+        "trojan-udp-ws-tls",
+        trojan_server(with_network(
+            tls_server(&cert, &key),
+            "ws",
+            json!({"wsSettings": {"path": "/tj-udp"}}),
+        )),
+        |p| {
+            trojan_client(
+                p,
+                with_network(
+                    tls_client(),
+                    "ws",
+                    json!({"wsSettings": {"path": "/tj-udp"}}),
+                ),
+            )
+        },
+    )
+    .await?;
+    run_udp_case(
+        "trojan-udp-httpupgrade",
+        trojan_server(json!({
+            "network": "httpupgrade",
+            "httpupgradeSettings": {"path": "/tj-up"}
+        })),
+        |p| {
+            trojan_client(
+                p,
+                json!({"network": "httpupgrade", "httpupgradeSettings": {"path": "/tj-up"}}),
+            )
+        },
+    )
+    .await?;
+    run_udp_case(
+        "trojan-udp-grpc",
+        trojan_server(json!({
+            "network": "grpc",
+            "grpcSettings": {"serviceName": "tj.Grpc"}
+        })),
+        |p| {
+            trojan_client(
+                p,
+                json!({"network": "grpc", "grpcSettings": {"serviceName": "tj.Grpc"}}),
+            )
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn trojan_flow_is_rejected_explicitly() -> Result<()> {
+    let inbound: Config = serde_json::from_value(json!({
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+            "settings": {"clients": [{"password": "p", "flow": "xtls-rprx-vision"}]}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+    }))?;
+    let err = match Instance::from_config(inbound) {
+        Ok(_) => panic!("Trojan inbound flow must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("Trojan client flow"),
+        "unexpected error: {err:#}"
+    );
+
+    let outbound: Config = serde_json::from_value(json!({
+        "outbounds": [{
+            "tag": "proxy", "protocol": "trojan",
+            "settings": {"servers": [{
+                "address": "127.0.0.1", "port": 443, "password": "p",
+                "flow": "xtls-rprx-vision"
+            }]}
+        }]
+    }))?;
+    let err = match Instance::from_config(outbound) {
+        Ok(_) => panic!("Trojan outbound flow must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("Trojan flow"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trojan_udp_association_routes_each_packet_target() -> Result<()> {
+    init_logging();
+    let echo_a = udp_echo_server().await?.0;
+    let echo_b = udp_echo_server().await?.0;
+    let server_cfg: Config = serde_json::from_value(json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [{
+            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "trojan",
+            "settings": {"clients": [{"password": "association-password"}]}
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    }))?;
+    let server = Arc::new(Instance::from_config(server_cfg)?);
+    let running = server.start().await?;
+    let mut stream = TcpStream::connect(running.addrs[0]).await?;
+
+    let mut head = x_rust::protocol::trojan::password_hash("association-password").to_vec();
+    head.extend_from_slice(b"\r\n");
+    head.push(3);
+    head.extend_from_slice(&socks_addr(echo_a));
+    head.extend_from_slice(b"\r\n");
+    stream.write_all(&head).await?;
+
+    let payload_a = b"to-echo-a".to_vec();
+    let payload_b: Vec<u8> = (0..257u32).map(|i| ((i * 29 + 5) % 251) as u8).collect();
+    for (addr, payload) in [(&echo_a, &payload_a), (&echo_b, &payload_b)] {
+        let mut frame = socks_addr(*addr);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(b"\r\n");
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).await?;
+    }
+    stream.flush().await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut seen_a = false;
+    let mut seen_b = false;
+    while !(seen_a && seen_b) {
+        let mut atyp = [0u8; 1];
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut atyp))
+            .await
+            .context("timed out reading Trojan UDP reply address")??;
+        let addr = match atyp[0] {
+            1 => {
+                let mut ip = [0u8; 4];
+                let mut port = [0u8; 2];
+                stream.read_exact(&mut ip).await?;
+                stream.read_exact(&mut port).await?;
+                SocketAddr::new(std::net::IpAddr::V4(ip.into()), u16::from_be_bytes(port))
+            }
+            other => anyhow::bail!("unexpected Trojan UDP reply address type {other}"),
+        };
+        let len = stream.read_u16().await? as usize;
+        let mut crlf = [0u8; 2];
+        stream.read_exact(&mut crlf).await?;
+        anyhow::ensure!(&crlf == b"\r\n", "Trojan UDP reply is missing CRLF");
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await?;
+        if addr == echo_a && payload == payload_a {
+            seen_a = true;
+        } else if addr == echo_b && payload == payload_b {
+            seen_b = true;
+        } else {
+            anyhow::bail!("unexpected Trojan UDP reply from {addr}: {payload:?}");
+        }
+    }
+    drop(stream);
+    running.shutdown().await;
     Ok(())
 }
