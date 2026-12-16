@@ -4,42 +4,75 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build all assets and verify their names without publishing a GitHub Release'
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  # Fixed asset names. They match what XrayR-rs's install.sh downloads
+  # (`x-rust-linux-<arch>` with arch = amd64 | arm64 | armv7) and the Windows /
+  # macOS names its documentation points at.
+  ASSET_LINUX_AMD64: x-rust-linux-amd64
+  ASSET_LINUX_ARM64: x-rust-linux-arm64
+  ASSET_LINUX_ARMV7: x-rust-linux-armv7
+  ASSET_WINDOWS_AMD64: x-rust-windows-amd64.exe
+  ASSET_WINDOWS_ARM64: x-rust-windows-arm64.exe
+  ASSET_DARWIN_AMD64: x-rust-darwin-amd64
+  ASSET_DARWIN_ARM64: x-rust-darwin-arm64
+
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build ${{ matrix.asset }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset: x-rust-linux-x86_64
-            ext: tar.gz
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset: x-rust-linux-x86_64-musl
-            ext: tar.gz
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            asset: x-rust-linux-aarch64
-            ext: tar.gz
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-gnueabihf
+          - target: x86_64-unknown-linux-musl
+            asset: x-rust-linux-amd64
+            os: ubuntu-latest
+            cross: true
+            binary: x-rust
+          - target: aarch64-unknown-linux-musl
+            asset: x-rust-linux-arm64
+            os: ubuntu-latest
+            cross: true
+            binary: x-rust
+          - target: armv7-unknown-linux-musleabihf
             asset: x-rust-linux-armv7
-            ext: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: x-rust-windows-x86_64
-            ext: zip
-          - os: windows-latest
-            target: i686-pc-windows-msvc
-            asset: x-rust-windows-x86
-            ext: zip
+            os: ubuntu-latest
+            cross: true
+            binary: x-rust
+          - target: x86_64-pc-windows-msvc
+            asset: x-rust-windows-amd64.exe
+            os: windows-latest
+            cross: false
+            binary: x-rust.exe
+          - target: aarch64-pc-windows-msvc
+            asset: x-rust-windows-arm64.exe
+            os: windows-latest
+            cross: false
+            binary: x-rust.exe
+          - target: x86_64-apple-darwin
+            asset: x-rust-darwin-amd64
+            os: macos-latest
+            cross: false
+            binary: x-rust
+          - target: aarch64-apple-darwin
+            asset: x-rust-darwin-arm64
+            os: macos-latest
+            cross: false
+            binary: x-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,62 +81,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-      - name: Install ARM64 cross compiler
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Install ARMv7 cross compiler
-        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf
-      - name: Configure cross linker
-        if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-gnu'
-        run: |
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-musl)
-              echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
-              ;;
-            aarch64-unknown-linux-gnu)
-              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-              echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
-              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-              ;;
-            armv7-unknown-linux-gnueabihf)
-              echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> "$GITHUB_ENV"
-              echo "AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar" >> "$GITHUB_ENV"
-              echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> "$GITHUB_ENV"
-              ;;
-          esac
-      - name: Release build
+      - name: Install cross (Linux musl targets)
+        if: matrix.cross
+        uses: taiki-e/install-action@cross
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --locked --release --target ${{ matrix.target }}
+      - name: Build (native)
+        if: ${{ !matrix.cross }}
         run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
+      - name: Stage asset
+        shell: bash
         run: |
+          set -euo pipefail
+          src="target/${{ matrix.target }}/release/${{ matrix.binary }}"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/x-rust" dist/x-rust
-          tar -C dist -czf "${{ matrix.asset }}.tar.gz" x-rust
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Path "target/${{ matrix.target }}/release/x-rust.exe" -Destination "dist/x-rust.exe"
-          Compress-Archive -Path "dist/x-rust.exe" -DestinationPath "${{ matrix.asset }}.zip" -Force
+          cp "$src" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}" 2>/dev/null || true
+          ls -l "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.${{ matrix.ext }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
-  release:
-    name: Publish GitHub Release
+  verify:
+    name: Verify the 7 release assets
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -111,6 +114,47 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Check asset names
+        run: |
+          set -euo pipefail
+          expected=(
+            "$ASSET_LINUX_AMD64"
+            "$ASSET_LINUX_ARM64"
+            "$ASSET_LINUX_ARMV7"
+            "$ASSET_WINDOWS_AMD64"
+            "$ASSET_WINDOWS_ARM64"
+            "$ASSET_DARWIN_AMD64"
+            "$ASSET_DARWIN_ARM64"
+          )
+          fail=0
+          for asset in "${expected[@]}"; do
+            if [ -f "dist/$asset" ]; then
+              echo "ok: dist/$asset ($(stat -c%s "dist/$asset") bytes)"
+            else
+              echo "MISSING: dist/$asset"
+              fail=1
+            fi
+          done
+          extra=$(ls dist | grep -v -x -F -f <(printf '%s\n' "${expected[@]}") || true)
+          if [ -n "$extra" ]; then
+            echo "unexpected extra assets:"; echo "$extra"; fail=1
+          fi
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x-rust-release-assets
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: x-rust-release-assets
+          path: dist
       - name: Remove previous release for this tag
         env:
           GH_TOKEN: ${{ github.token }}
