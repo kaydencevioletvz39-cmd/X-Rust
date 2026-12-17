@@ -21,14 +21,21 @@ env:
   CARGO_TERM_COLOR: always
   # Fixed asset names. They match what XrayR-rs's install.sh downloads
   # (`x-rust-linux-<arch>` with arch = amd64 | arm64 | armv7) and the Windows /
-  # macOS names its documentation points at.
+  # names its documentation points at.
+  #
+  # Platform scope since v0.2.0: Linux (amd64 / arm64 / armv7) and Windows
+  # (amd64 / arm64) only. macOS (darwin) is no longer a supported release
+  # target: GitHub-hosted macOS runners were repeatedly unavailable for long
+  # periods (queued builds cancelled without ever getting a runner), while the
+  # same darwin jobs succeeded when a runner was available. Rather than ship a
+  # release that can silently lose two of its assets, darwin is dropped from
+  # the matrix; the `verify`/`release` checks below therefore require
+  # exactly these 5 assets.
   ASSET_LINUX_AMD64: x-rust-linux-amd64
   ASSET_LINUX_ARM64: x-rust-linux-arm64
   ASSET_LINUX_ARMV7: x-rust-linux-armv7
   ASSET_WINDOWS_AMD64: x-rust-windows-amd64.exe
   ASSET_WINDOWS_ARM64: x-rust-windows-arm64.exe
-  ASSET_DARWIN_AMD64: x-rust-darwin-amd64
-  ASSET_DARWIN_ARM64: x-rust-darwin-arm64
 
 jobs:
   validate:
@@ -120,16 +127,6 @@ jobs:
             os: windows-latest
             cross: false
             binary: x-rust.exe
-          - target: x86_64-apple-darwin
-            asset: x-rust-darwin-amd64
-            os: macos-latest
-            cross: false
-            binary: x-rust
-          - target: aarch64-apple-darwin
-            asset: x-rust-darwin-arm64
-            os: macos-latest
-            cross: false
-            binary: x-rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -163,12 +160,11 @@ jobs:
           if-no-files-found: error
 
   verify:
-    name: Verify the 7 release assets
+    name: Verify the 5 release assets
     needs: build
-    # `always()` so a failed or cancelled build job (for example a macOS
-    # runner that never became available) still runs this check and fails
-    # the workflow because assets are missing. Without it GitHub would skip
-    # `verify` and `release` and leave a green-looking partial run.
+    # `always()` so a failed or cancelled build job still runs this check and
+    # fails the workflow because assets are missing. Without it GitHub would
+    # skip `verify` and `release` and leave a green-looking partial run.
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -177,7 +173,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Check asset names (exactly 7, all non-empty)
+      - name: Check asset names (exactly 5, all non-empty)
         run: |
           set -euo pipefail
           expected=(
@@ -186,8 +182,6 @@ jobs:
             "$ASSET_LINUX_ARMV7"
             "$ASSET_WINDOWS_AMD64"
             "$ASSET_WINDOWS_ARM64"
-            "$ASSET_DARWIN_AMD64"
-            "$ASSET_DARWIN_ARM64"
           )
           fail=0
           for asset in "${expected[@]}"; do
@@ -207,7 +201,7 @@ jobs:
             echo "::error::unexpected extra assets:"; echo "$extra"; fail=1
           fi
           if [ "$fail" -ne 0 ]; then
-            echo "::error::release assets are incomplete (need exactly 7); refusing to publish"
+            echo "::error::release assets are incomplete (need exactly 5); refusing to publish"
           fi
           exit $fail
       - uses: actions/upload-artifact@v4
@@ -218,7 +212,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [verify, validate]
-    # Only a tag push whose verify job passed (7 assets present) publishes.
+    # Only a tag push whose verify job passed (5 assets present) publishes.
     # workflow_dispatch runs are dry runs; pull_request runs never publish.
     if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true' && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
@@ -238,8 +232,6 @@ jobs:
             "$ASSET_LINUX_ARMV7"
             "$ASSET_WINDOWS_AMD64"
             "$ASSET_WINDOWS_ARM64"
-            "$ASSET_DARWIN_AMD64"
-            "$ASSET_DARWIN_ARM64"
           )
           fail=0
           for asset in "${expected[@]}"; do
@@ -251,8 +243,8 @@ jobs:
             fi
           done
           count=$(ls dist | wc -l)
-          if [ "$count" -ne 7 ]; then
-            echo "::error::expected exactly 7 assets, found $count"
+          if [ "$count" -ne 5 ]; then
+            echo "::error::expected exactly 5 assets, found $count"
             fail=1
           fi
           if [ "$fail" -ne 0 ]; then

@@ -11,7 +11,7 @@
 
 ## [0.2.0] - 2026-12-17
 
-**预览版（Pre-release）。** `v0.2.0` 是 P5「硬化与发布」的交付版本，基于分支 `feat/p5-hardening`（代码提交 `301d4db` + 本文件所在版本号/发布门禁提交）。它把 GitHub 上早先只发布了 5/7 资产的 `v0.1.2`（仅版本号提交 `d876954`）与其全部代码改动重新打包，并新增 P5 的控制面补齐、依赖审计、fuzz、发布门禁、对等基准与文档。**本版本取代 `v0.1.2`。**
+**预览版（Pre-release）。** `v0.2.0` 是 P5「硬化与发布」的交付版本，基于分支 `feat/p5-hardening`（代码提交 `301d4db` + 本文件所在版本号/发布门禁提交）。它把 GitHub 上早先只发布了 5/7 资产的 `v0.1.2`（仅版本号提交 `d876954`）与其全部代码改动重新打包，并新增 P5 的控制面补齐、依赖审计、fuzz、发布门禁、对等基准与文档。**本版本取代 `v0.1.2`，并自本版本起放弃 macOS（darwin）平台：发布资产固定为 5 个（Linux musl ×3、Windows ×2），CI 测试矩阵不再包含 macOS（原因见下方 Changed「平台范围」）。**
 
 > **升级前必读（行为变化）**：`policy` 统计开关的缺省值改为 `false`（与 Xray 一致）。只写 `"stats": {}` 的配置升级到 `v0.2.0` 后将**不再产生任何流量计数器 / access 日志 email 归属**，必须在 `policy.levels."0"` 与 `policy.system` 中显式打开需要的开关（见下方 Changed 第一条）。`handshake` 默认超时由 4 秒改为 60 秒。最低 Rust 版本变为 **1.85**。
 
@@ -21,16 +21,22 @@
 
 - **控制面（P5）**：顶层 `metrics` 配置与 `GET /debug/vars` expvar 导出（`src/metrics.rs`）；`statsUserOnline` 在线 IP 统计；`StatsService` 新增 `GetStatsOnline`、`GetStatsOnlineIpList`、`GetAllOnlineUsers`、`GetUsersStats`；`x-rust api` 新增 `statsonline`、`onlineiplist`、`onlineusers`、`usersstats [--include-traffic] [--reset]`。
 - **依赖审计与 fuzz（P5）**：`deny.toml`；`fuzz/` cargo-fuzz 工程（6 个目标 + 共享 harness crate + 稳定版确定性冒烟二进制 `fuzz_smoke`）；CI 新增 `audit`、`fuzz-smoke`、`fuzz` 三个 job；`scripts/bench_compare.py` 对等基准脚本；`CHANGELOG.md`、`docs/P5_REPORT.md`、`docs/RELEASE_CHECKLIST.md`、`docs/release-notes/v0.2.0.md`。
-- **发布门禁（P5）**：`.github/workflows/release.yml` 新增 `validate` job（tag 必须等于 `Cargo.toml` 版本；`docs/release-notes/<tag>.md` 必须存在）；`verify` job 加 `if: always()` 并检查 7 个资产存在且非空；`release` job 在发布前再次核对恰好这 7 个资产，使用仓库内手写 Release Notes（`body_path`），并设为 latest。缺任何资产时流水线失败、不发布。
+- **发布门禁（P5）**：`.github/workflows/release.yml` 新增 `validate` job（tag 必须等于 `Cargo.toml` 版本；`docs/release-notes/<tag>.md` 必须存在）；`verify` job 加 `if: always()` 并检查 5 个资产存在且非空；`release` job 在发布前再次核对恰好这 5 个资产，使用仓库内手写 Release Notes（`body_path`），`fail_on_unmatched_files: true`，并按 `validate` 的输出设为 Pre-release（`0.x`）。缺任何资产时流水线失败、不发布。
 
 ### Changed
 
 - **`policy` 默认值对齐 Xray（P5，行为变化）**：`handshake` 默认由 4 秒改为 **60 秒**；`connIdle` 300 秒、`uplinkOnly` / `downlinkOnly` 各 1 秒不变（写 0 禁用）。**所有统计开关缺省改为 `false`**（`statsUserUplink/Downlink/Online`、`statsInbound*/statsOutbound*`）：只写 `"stats": {}` 不再产生任何流量计数器，必须在 `policy.levels."0"` / `policy.system` 显式打开；显式写出的字段覆盖默认，未写出的布尔字段按 `false` 处理。依赖旧默认值的配置需要补开关（仓库内 `tests/control_plane.rs`、`tests/integration.rs`、`scripts/verify_control_plane.py` 的测试配置已同步）。
 - **依赖升级（P5，审计处置）**：`x25519-dalek` 2 → **3.0.0**（`features = ["static_secrets", "getrandom"]`，解析到 `curve25519-dalek 5.1.0`），修复 RUSTSEC-2026-0620（仅 AVX-512 后端的标量乘漏洞）；移除 `rustls-pemfile`（RUSTSEC-2025-0134，不再维护），PEM 解析改用 `rustls::pki_types::pem::PemObject`；`vless_enc.rs` 改用 `StaticSecret::random()`；`Cargo.lock` 重锁为 188 个包。**最低 Rust 版本 `rust-version` 由 1.80 升至 1.85**。
 - **CI（P5）**：新增 `audit`（cargo-deny 0.22.3 + cargo-audit 0.23.0，fail-closed）、`fuzz-smoke`（ubuntu + windows，每目标 50,000 输入）、`fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2，每目标 20 秒）。原有 `fmt` / `clippy` / `test` / `interop` 未改动。
-- **发布流水线（P5）**：`.github/workflows/release.yml` 新增 `validate` job（tag 必须等于 `Cargo.toml` 版本，且 `docs/release-notes/<tag>.md` 必须存在）；`verify` 加 `if: always()` 并检查 7 个资产非空；`release` job 在发布前再次核对资产清单，并使用 `body_path` 读取手写 Release Notes、`make_latest: true`。`v0.1.2` 的 5/7 资产问题由此不再可能被静默放行：缺任何资产时流水线失败、不发布。
+- **发布流水线（P5）**：`.github/workflows/release.yml` 新增 `validate` job（tag 必须等于 `Cargo.toml` 版本，且 `docs/release-notes/<tag>.md` 必须存在；输出 `prerelease` / `make_latest`）；`verify` 加 `if: always()` 并检查 5 个资产非空；`release` job 在发布前再次核对资产清单，使用 `body_path` 读取手写 Release Notes，`prerelease` 由版本号规则决定（`0.x` 为 `true`，`make_latest=false`）。`v0.1.2` 的资产缺失问题由此不再可能被静默放行：缺任何资产时流水线失败、不发布。`v0.2.0` tag 上的实跑记录见 Release Notes 与 docs/P5_REPORT.md §9。
 
 
+### Changed — 平台范围（v0.2.0 决定）
+
+- **自 `v0.2.0` 起放弃 macOS（darwin）平台**：不再构建或发布 `x-rust-darwin-amd64` / `x-rust-darwin-arm64`，CI 测试矩阵不再包含 `macos-latest`。发布资产固定为 5 个：`x-rust-linux-amd64`、`x-rust-linux-arm64`、`x-rust-linux-armv7`、`x-rust-windows-amd64.exe`、`x-rust-windows-arm64.exe`。
+- **原因**：GitHub 托管 macOS runner 长时间不可用。`v0.1.2` 的 tag run 中两个 darwin 构建排队约 15 分钟未获 runner 被取消（导致 5/7 资产）；`v0.2.0` 的 tag run（attempt 1：15:27:59→15:43:00）两个 darwin 构建同样始终 `queued`、`runnerName` 为空，到 15:43 被取消，重跑（16:28:46→16:43:48）再次被取消；而同一提交的 `workflow_dispatch` dry-run 中两个 darwin 构建都成功（各约 2–3 分钟），证明代码可编译，问题是托管 runner 可用性而非编译失败。为避免发布长期被不可用 runner 阻塞或再次产出残缺资产，项目决定放弃 macOS 支持。
+- `v0.1.1` 是最后一个带 darwin 资产的版本。macOS 用户请使用 `v0.1.1`（旧版本，无 P5 内容）或自行从源码构建；上游未对 macOS 的 P5 改动做过实机验证。
+- 说明：更早的提交 `134b792`（版本号与发布门禁）与 `49987247616` / `49999808090` 两次 CI run 曾包含 `macos-latest` 测试 job 并全部通过；自「放弃 macOS」提交起 CI 只跑 ubuntu 与 windows。
 ### Fixed
 
 - mKCP 按对端记录 plain 分帧状态，不再因单个未认证数据报翻转共享混淆模式；并修正 plain 对端与 legacy AuthID 的查找顺序。
@@ -59,7 +65,7 @@
 - **性能（DoD 第 4 条）**：同一 `00B15A8A…` 二进制上两轮 `bench_compare.py`（7 轮×4 s×32 并发）vs Xray 26.11.9：单流吞吐 **1.0171x / 1.3240x**、32 并发 **1.0651x / 1.0595x**、p50 连接建立 **0.8629x / 0.9968x**；vs Xray 1.8.20：单流 **1.5208x / 1.4629x**、并发 **1.0452x / 1.0404x**、p50 **0.8377x / 0.9069x**——两轮三项全部 PASS。但同一 relay 代码在 12:51 的 `20B0FA9E…` 构建上两轮单流为 **0.664x / 0.622x FAIL**，更早 0.577–1.329x，方差极大；因此**不能宣布 DoD 第 4 条稳定通过**（仅覆盖 SOCKS5→freedom 明文回环）。诊断显示默认 32 KiB relay 缓冲是可验证主因（仅改 `bufferSize=128` 单流 +30–38%），留待下一版本优化。
 - **稳定性**：`20B0FA9E…` 上未修改的 `stability_smoke.py` 60 s：socks 582 请求 / vless 575 请求，均 0 失败，RSS +84 / +232 KiB；150 s 长跑（25 req/s，包装器仅调整端口）socks 3439 请求、vless 3497 请求均 0 失败，RSS +288 / +432 KiB。更早 09:44 构建的 vless 50 req/s 高频长跑因测试机 Windows 临时端口耗尽失败 84 次（客户端侧），降速 25 req/s 后 0 失败。**72 小时实跑未完成。**
 - **互通**：`20B0FA9E…` 单独整跑一次 144/144（1.8.20 72/72、26.11.9 72/72）；但同日 5 个 release 构建共 8 次完整整跑只有 2 次 144/144，合计 1143/1152 方向通过，9 个失败全部是 Xray 作客户端 → x-rust 作 VLESS 服务端方向的约 15.5 s 超时（`vless-tls` ×2、`vless-ws` ×4、`vless-ws-tls` ×3），根因未定位，**不能记为稳定全通过**。CI `interop` job 在 run `49987247616` 通过（ubuntu-latest）。
-- **未完成（1.0 剩余项）**：对 padding 溢出修复做独立动态复核；外部独立安全评审；持续 fuzz（夜间/定时 + 持久语料 + 握手级目标）；72 小时稳定性实跑；真机 CDN 与 REALITY/指纹抗探测评估；单流吞吐稳定达标与 VLESS 服务端间歇性超时的根因定位；`SECURITY.md`、部署/故障排查文档、校验和/签名、稳定分支与发布/响应/上游同步流程；`release.yml` 七资产在 `v0.2.0` tag 上的实跑记录（见 Release Notes）。
+- **未完成（1.0 剩余项）**：对 padding 溢出修复做独立动态复核；外部独立安全评审；持续 fuzz（夜间/定时 + 持久语料 + 握手级目标）；72 小时稳定性实跑；真机 CDN 与 REALITY/指纹抗探测评估；单流吞吐稳定达标与 VLESS 服务端间歇性超时的根因定位；`SECURITY.md`、部署/故障排查文档、校验和/签名、稳定分支与发布/响应/上游同步流程；各发布资产的跨平台运行冒烟（当前只在 CI 构建/校验，未在 Linux/Windows arm 真机运行）；macOS 平台支持（已放弃）。
 
 ## [0.1.2] - 2026-12-16
 

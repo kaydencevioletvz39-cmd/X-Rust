@@ -43,7 +43,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Platform scope since v0.2.0: Linux and Windows. macOS is no longer a
+        # supported target (see README「支持平台」 / release.yml), so its
+        # tests are not run in CI.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
