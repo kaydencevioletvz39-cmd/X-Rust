@@ -1,4 +1,4 @@
-﻿//! VLESS Encryption (Xray-core v26 `mlkem768x25519plus`).
+//! VLESS Encryption (Xray-core v26 `mlkem768x25519plus`).
 //!
 //! The handshake runs on the raw transport stream *before* the VLESS request
 //! header. It mirrors `proxy/vless/encryption` from Xray-core:
@@ -390,16 +390,30 @@ struct PaddingSpec {
     gaps: Vec<PaddingRule>,
 }
 
+/// Upper bound accepted for a single padding length/gap value and for the
+/// ticket lifetime seconds. Generous compared with anything a real config
+/// uses, but it keeps every intermediate value far inside `i64` so no
+/// arithmetic below can overflow in debug or release builds.
+const MAX_PADDING_VALUE: i64 = 1 << 30;
+const MAX_TICKET_SECONDS: i64 = u16::MAX as i64;
+
 /// Xray's `crypto.RandBetween`: uniform in `[from, to)`.
 fn rand_between(from: i64, to: i64) -> i64 {
     let (from, to) = if from > to { (to, from) } else { (from, to) };
-    let span = to - from;
+    // Callers only pass bounded values (padding rules are validated in
+    // `PaddingSpec::parse`, seconds in `ServerInstance::parse`); this guard
+    // keeps the span arithmetic overflow-free even for an out-of-range call.
+    let to = to.max(from);
+    let span = match to.checked_sub(from) {
+        Some(span) => span,
+        None => return from,
+    };
     if span <= 1 {
         return from;
     }
     let mut buf = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut buf);
-    from + (u64::from_le_bytes(buf) % span as u64) as i64
+    from.saturating_add((u64::from_le_bytes(buf) % span as u64) as i64)
 }
 
 impl PaddingSpec {
@@ -408,7 +422,10 @@ impl PaddingSpec {
         if padding.is_empty() {
             return Ok(spec);
         }
-        let mut max_len: i64 = 0;
+        // Accumulate in i128 so a hostile padding string with thousands of
+        // large rules can never overflow (debug builds panic on overflow,
+        // release builds would wrap and bypass the 65553 limit).
+        let mut max_len: i128 = 0;
         for (i, part) in padding.split('.').enumerate() {
             let fields: Vec<&str> = part.split('-').collect();
             if fields.len() < 3 || fields.iter().any(|f| f.is_empty()) {
@@ -423,17 +440,29 @@ impl PaddingSpec {
                 from: parse(fields[1])?,
                 to: parse(fields[2])?,
             };
+            // Negative lengths/gaps and absurd values have no valid meaning
+            // in Xray either; rejecting them here keeps `rand_between` and
+            // the padding allocations bounded. `chance > 100` and
+            // `from > to` stay accepted like Xray's parser.
+            if rule.from < 0 || rule.to < 0 {
+                bail!("VLESS encryption padding length/gap must not be negative: {part}");
+            }
+            if rule.from > MAX_PADDING_VALUE || rule.to > MAX_PADDING_VALUE {
+                bail!(
+                    "VLESS encryption padding number is too large (max {MAX_PADDING_VALUE}): {part}"
+                );
+            }
             if i == 0 && (rule.chance < 100 || rule.from < 35 || rule.to < 35) {
                 bail!("VLESS encryption first padding length must not be smaller than 35");
             }
             if i % 2 == 0 {
-                max_len += std::cmp::max(rule.from, rule.to);
+                max_len += i128::from(std::cmp::max(rule.from, rule.to));
                 spec.lens.push(rule);
             } else {
                 spec.gaps.push(rule);
             }
         }
-        if max_len > 18 + 65535 {
+        if max_len > i128::from(18 + 65535) {
             bail!("VLESS encryption total padding length must not be larger than 65553");
         }
         Ok(spec)
@@ -668,6 +697,19 @@ impl ServerInstance {
                 .with_context(|| format!("invalid VLESS decryption seconds \"{}\"", parts[2]))?,
             None => 0,
         };
+        // Bounded so the ticket-lifetime arithmetic in the handshake
+        // (`seconds_from * rand_between(50, 100) / 100`, `Duration::from_secs`,
+        // `u16` ticket encoding) can never overflow or panic.
+        if seconds_from < 0
+            || seconds_to < 0
+            || seconds_from > MAX_TICKET_SECONDS
+            || seconds_to > MAX_TICKET_SECONDS
+        {
+            bail!(
+                "VLESS decryption seconds \"{}\" must be between 0 and {MAX_TICKET_SECONDS}",
+                parts[2]
+            );
+        }
         let mut padding_tokens = Vec::new();
         let mut keys = Vec::new();
         for token in &parts[3..] {
@@ -1033,7 +1075,7 @@ fn client_relays(keys: &[ClientKey], iv: &[u8; 16]) -> Result<(Vec<u8>, Vec<u8>)
         let index = key.relay_len();
         match key {
             ClientKey::X25519(peer) => {
-                let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+                let secret = StaticSecret::random();
                 relays[cursor..cursor + X25519_LEN].copy_from_slice(&x25519_public(&secret));
                 nfs_key = dh(&secret, peer)?.to_vec();
             }
@@ -1209,7 +1251,7 @@ pub async fn client_handshake(
     hello[pfs_area..pfs_area + 18].copy_from_slice(&len_ct);
 
     let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut rand::rngs::OsRng);
-    let x_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let x_secret = StaticSecret::random();
     let mut pfs_public = Vec::with_capacity(MLKEM_EK_LEN + X25519_LEN);
     pfs_public.extend_from_slice(mlkem_ek.as_bytes().as_slice());
     pfs_public.extend_from_slice(&x25519_public(&x_secret));
@@ -1438,7 +1480,7 @@ pub async fn server_handshake(
         .try_into()
         .unwrap();
     let client_x = X25519Public::from(client_x_bytes);
-    let x_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let x_secret = StaticSecret::random();
     let x_key = dh(&x_secret, &client_x)?;
     let mut pfs_key = Vec::with_capacity(64);
     pfs_key.extend_from_slice(mlkem_key.as_slice());
@@ -1602,5 +1644,58 @@ mod tests {
         let spec = PaddingSpec::parse("100-111-1111.50-0-3333.75-0-111").unwrap();
         assert_eq!(spec.lens.len(), 2);
         assert_eq!(spec.gaps.len(), 1);
+    }
+
+    #[test]
+    fn padding_spec_rejects_overflowing_and_invalid_numbers() {
+        // Thousands of large rules must be rejected by the 65553 total limit,
+        // never overflow `max_len` (debug panic / release wrap-around).
+        let big = "100-35-35.".to_owned() + &vec!["50-0-0.1-0-999999"; 10_000].join(".");
+        let err = PaddingSpec::parse(&big).unwrap_err().to_string();
+        assert!(err.contains("65553"), "unexpected error: {err}");
+        // A single rule at the limit is still fine; one past it is not.
+        let edge = "100-35-35.50-0-0.1-0-65518";
+        assert!(PaddingSpec::parse(edge).is_ok());
+        let over = "100-35-35.50-0-0.1-0-65519";
+        assert!(PaddingSpec::parse(over).is_err());
+        // Negative and absurd values are rejected up front.
+        assert!(PaddingSpec::parse("100-35-35.50-0-0.1--5-10").is_err());
+        assert!(PaddingSpec::parse("100-35-35.50-0-0.1-0-999999999999999").is_err());
+        assert!(PaddingSpec::parse("100-35-35.50-0-0.1-0-2000000000").is_err());
+        // Out-of-range chance / reversed ranges stay accepted like Xray.
+        assert!(PaddingSpec::parse("200-35-35").is_ok());
+        assert!(PaddingSpec::parse("100-100-35").is_ok());
+    }
+
+    #[test]
+    fn server_spec_rejects_out_of_range_seconds_and_padding_overflow() {
+        let key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let base = format!("mlkem768x25519plus.native.600s.{key}");
+        assert!(ServerInstance::parse(&base).is_ok());
+        // Bounded ticket lifetime: negative, absurdly large and reversed
+        // range ends are rejected instead of overflowing later.
+        for secs in ["-1s", "999999999999999999s", "0-999999999999999s"] {
+            let spec = format!("mlkem768x25519plus.native.{secs}.{key}");
+            assert!(
+                ServerInstance::parse(&spec).is_err(),
+                "seconds {secs} should be rejected"
+            );
+        }
+        // A padding string with thousands of large rules: rejected cleanly.
+        let big = format!(
+            "{base}.100-35-35.{}",
+            vec!["50-0-0.1-0-999999"; 10_000].join(".")
+        );
+        let err = match ServerInstance::parse(&big) {
+            Ok(_) => panic!("overflowing padding must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("65553"), "unexpected error: {err}");
+        // Client side with the same overflow shape is rejected too.
+        let client = format!(
+            "mlkem768x25519plus.native.1rtt.{key}.100-35-35.{}",
+            vec!["50-0-0.1-0-999999"; 10_000].join(".")
+        );
+        assert!(ClientInstance::parse(&client).is_err());
     }
 }

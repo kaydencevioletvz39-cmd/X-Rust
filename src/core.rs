@@ -169,6 +169,9 @@ enum OutboundKind {
         outbounds: Vec<String>,
         counter: AtomicUsize,
     },
+    /// Xray metrics pseudo-outbound: serves the expvar JSON endpoint on
+    /// the routed stream instead of dialing anything.
+    Metrics,
 }
 
 impl OutboundKind {
@@ -587,6 +590,10 @@ pub struct Instance {
     logs: Logs,
     api_services: Vec<String>,
     user_stores: RwLock<HashMap<String, Arc<dyn UserStore>>>,
+    /// Normalized metrics.tag when the metrics section is configured.
+    metrics_tag: Option<String>,
+    /// Socket address the metrics HTTP listener should bind, if listen is set.
+    metrics_listen: Option<String>,
     started: Instant,
 }
 
@@ -930,6 +937,16 @@ fn session_is_udp(session: &InboundSession) -> bool {
         session,
         InboundSession::VlessUdp | InboundSession::TrojanUdp | InboundSession::Socks5Udp { .. }
     ) || matches!(session, InboundSession::Vmess(s) if s.is_udp())
+}
+
+/// Source address of a peer in the textual form Xray's online map uses: a
+/// bare IPv4 address (`203.0.113.5`) or a bracketed IPv6 address (`[2001:db8::1]`),
+/// without the port (`sessionInbound.Source.Address.String()`).
+fn client_ip(peer: Option<SocketAddr>) -> Option<String> {
+    peer.map(|addr| match addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    })
 }
 
 /// Xray's plain-HTTP inbound records its routing attributes from the parsed
@@ -2170,6 +2187,52 @@ impl Instance {
                 }
             }
         }
+        // `metrics` (Xray's `MetricsConfig`): a standalone HTTP `listen`
+        // endpoint and/or a pseudo-outbound registered under `tag` that serves
+        // the expvar JSON endpoint on any stream routed to it. An empty tag
+        // defaults to "Metrics" when `listen` is set; both empty is an error,
+        // like Xray's `infra/conf/metrics.go`.
+        let (metrics_tag, metrics_listen) = match &config.metrics {
+            Some(metrics) => {
+                let tag = metrics
+                    .effective_tag()
+                    .context("invalid metrics configuration")?;
+                if tags.contains(&tag)
+                    || config
+                        .inbounds
+                        .iter()
+                        .any(|i| i.tag.as_deref() == Some(tag.as_str()))
+                {
+                    bail!(
+                        "metrics tag \"{tag}\" collides with an existing inbound or outbound tag"
+                    );
+                }
+                let listen = metrics.listen.trim();
+                let listen = (!listen.is_empty()).then(|| listen.to_owned());
+                if let Some(addr) = &listen {
+                    // Syntactic host:port check so `check` rejects nonsense
+                    // instead of deferring the bind error to `run`.
+                    let ok = addr.parse::<SocketAddr>().is_ok()
+                        || addr
+                            .rsplit_once(':')
+                            .map(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+                            .unwrap_or(false);
+                    if !ok {
+                        bail!("metrics.listen \"{addr}\" is not a host:port address");
+                    }
+                }
+                tags.insert(tag.clone());
+                outbounds.push(Outbound {
+                    tag: tag.clone(),
+                    kind: OutboundKind::Metrics,
+                    stream: None,
+                    mux: None,
+                    send_through: None,
+                });
+                (Some(tag), listen)
+            }
+            None => (None, None),
+        };
         // Reject cycles across selector / fallback / load-balance chains at
         // load time rather than at the first dial.
         validate_delegation_cycles(&outbounds)?;
@@ -2351,6 +2414,8 @@ impl Instance {
             logs,
             api_services,
             user_stores: RwLock::new(HashMap::new()),
+            metrics_tag,
+            metrics_listen,
             started: Instant::now(),
         })
     }
@@ -2373,6 +2438,16 @@ impl Instance {
 
     pub fn outbound_tags(&self) -> Vec<&str> {
         self.outbounds.iter().map(|o| o.tag.as_str()).collect()
+    }
+
+    /// True when `metrics` is configured with a `listen` address.
+    pub fn metrics_listen_enabled(&self) -> bool {
+        self.metrics_listen.is_some()
+    }
+
+    /// Normalized `metrics.tag`, when the `metrics` section is configured.
+    pub fn metrics_tag(&self) -> Option<&str> {
+        self.metrics_tag.as_deref()
     }
 
     /// Canonical names of the `api.services` entries enabled by the config.
@@ -2604,6 +2679,26 @@ impl Instance {
         ))
     }
 
+    /// Starts tracking the authenticated user's source IP in the
+    /// `user>>>{email}>>>online` map when `policy.levels."0".statsUserOnline`
+    /// is enabled. The returned guard removes the IP again when dropped, so
+    /// the map only ever holds IPs of currently active sessions. Loopback
+    /// sources are ignored by `Stats::online_add_ip`, matching Xray.
+    pub(crate) fn track_user_online(
+        &self,
+        email: Option<&str>,
+        peer: Option<SocketAddr>,
+    ) -> Option<crate::stats::OnlineGuard> {
+        if !self.policy.stats_user_online || !self.stats.enabled() {
+            return None;
+        }
+        let email = email.filter(|e| !e.is_empty())?;
+        let ip = client_ip(peer)?;
+        let name = crate::stats::user_online(email);
+        self.stats.online_add_ip(&name, &ip);
+        Some(crate::stats::OnlineGuard::new(self.stats.clone(), name, ip))
+    }
+
     pub(crate) fn log_accept(
         &self,
         peer: Option<SocketAddr>,
@@ -2735,6 +2830,7 @@ impl Instance {
                 Err(anyhow!("direct connect to {target} failed: {detail}"))
             }
             OutboundKind::Blackhole => bail!("connection blocked by blackhole outbound \"{tag}\""),
+            OutboundKind::Metrics => Ok(crate::metrics::outbound_stream(self.stats.clone())),
             OutboundKind::Vless {
                 server,
                 id,
@@ -2856,6 +2952,9 @@ impl Instance {
             }
             OutboundKind::Blackhole => {
                 bail!("datagram blocked by blackhole outbound \"{tag}\"")
+            }
+            OutboundKind::Metrics => {
+                bail!("metrics outbound \"{tag}\" only serves HTTP over TCP, not UDP")
             }
             OutboundKind::Vless {
                 server,
@@ -3668,6 +3767,9 @@ impl Instance {
             (InboundKind::Shadowsocks(_), None) => inbound.single_user_email.clone(),
             _ => None,
         };
+        // `policy.levels."0".statsUserOnline`: count this session's source IP
+        // as online for the authenticated user until the connection ends.
+        let _online_guard = self.track_user_online(email.as_deref(), peer);
         if mux::is_mux_target(&target) {
             return self
                 .handle_mux_session(inbound, stream, session, email, peer)
@@ -4041,6 +4143,20 @@ impl Instance {
         let mut tasks = Vec::new();
         let mut addrs = Vec::new();
         let mut plugins = Vec::new();
+        let mut metrics_addr = None;
+        if let Some(listen) = &self.metrics_listen {
+            let listener = TcpListener::bind(listen.as_str())
+                .await
+                .with_context(|| format!("bind metrics listener on {listen}"))?;
+            let local = listener.local_addr()?;
+            metrics_addr = Some(local);
+            let stats = self.stats.clone();
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                crate::metrics::serve(listener, stats, rx).await;
+            }));
+            tracing::info!("metrics server listening on {local}");
+        }
         for inbound in &self.inbounds {
             let stream_cfg = inbound.stream.as_ref();
             if transport::is_datagram_transport(stream_cfg)
@@ -4255,6 +4371,7 @@ impl Instance {
             shutdown_tx,
             tasks,
             _plugins: plugins,
+            metrics_addr,
             _private: (),
         })
     }
@@ -4498,6 +4615,8 @@ where
 
 pub struct Running {
     pub addrs: Vec<SocketAddr>,
+    /// Local address of the `metrics.listen` HTTP endpoint, when configured.
+    pub metrics_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     _plugins: Vec<ss_plugin::PluginProcess>,

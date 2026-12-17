@@ -1,3 +1,4 @@
+use anyhow::{bail, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +39,9 @@ pub struct Config {
     pub stats: Option<StatsConfig>,
     #[serde(default)]
     pub policy: Option<PolicyConfig>,
+    /// Xray `metrics` section: expvar-compatible JSON exporter.
+    #[serde(default)]
+    pub metrics: Option<MetricsConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -812,7 +816,7 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub levels: HashMap<String, PolicyLevel>,
     #[serde(default)]
-    pub system: PolicySystem,
+    pub system: Option<PolicySystem>,
 }
 
 /// One `policy.levels."<n>"` entry. All fields are optional; missing ones
@@ -840,16 +844,23 @@ pub struct PolicyLevel {
 }
 
 impl PolicyLevel {
+    /// Xray's `Policy` struct uses plain Go booleans: a configured level that
+    /// omits a switch leaves it false.
     pub fn stats_user_uplink_enabled(&self) -> bool {
-        self.stats_user_uplink.unwrap_or(true)
+        self.stats_user_uplink.unwrap_or(false)
     }
 
     pub fn stats_user_downlink_enabled(&self) -> bool {
-        self.stats_user_downlink.unwrap_or(true)
+        self.stats_user_downlink.unwrap_or(false)
+    }
+
+    pub fn stats_user_online_enabled(&self) -> bool {
+        self.stats_user_online.unwrap_or(false)
     }
 }
 
-/// `policy.system` traffic switches; Xray defaults all four to true.
+/// `policy.system` traffic switches. Like Xray's `SystemPolicy`, every switch
+/// defaults to false when the object or the field is omitted.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicySystem {
@@ -865,18 +876,49 @@ pub struct PolicySystem {
 
 impl PolicySystem {
     pub fn stats_inbound_uplink_enabled(&self) -> bool {
-        self.stats_inbound_uplink.unwrap_or(true)
+        self.stats_inbound_uplink.unwrap_or(false)
     }
 
     pub fn stats_inbound_downlink_enabled(&self) -> bool {
-        self.stats_inbound_downlink.unwrap_or(true)
+        self.stats_inbound_downlink.unwrap_or(false)
     }
 
     pub fn stats_outbound_uplink_enabled(&self) -> bool {
-        self.stats_outbound_uplink.unwrap_or(true)
+        self.stats_outbound_uplink.unwrap_or(false)
     }
 
     pub fn stats_outbound_downlink_enabled(&self) -> bool {
-        self.stats_outbound_downlink.unwrap_or(true)
+        self.stats_outbound_downlink.unwrap_or(false)
+    }
+}
+
+/// Top-level `metrics` section (Xray-core `MetricsConfig`).
+///
+/// `listen` starts an HTTP server exposing `/debug/vars`; `tag` registers a
+/// pseudo-outbound with that tag so a routing rule can send an inbound's
+/// traffic to the exporter. At least one of the two must be set, and an empty
+/// `tag` defaults to `"Metrics"` when `listen` is present (same rules as
+/// Xray's `infra/conf/metrics.go`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub listen: String,
+}
+
+impl MetricsConfig {
+    /// Validates and normalizes the section: `None` when both fields are
+    /// empty, the effective tag otherwise.
+    pub fn effective_tag(&self) -> Result<String> {
+        if self.listen.trim().is_empty() && self.tag.trim().is_empty() {
+            bail!("Metrics must have a tag or listen address.");
+        }
+        if self.tag.trim().is_empty() {
+            Ok("Metrics".to_owned())
+        } else {
+            Ok(self.tag.trim().to_owned())
+        }
     }
 }

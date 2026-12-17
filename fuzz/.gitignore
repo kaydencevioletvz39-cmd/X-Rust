@@ -1,0 +1,11 @@
+# cargo-fuzz build outputs and generated corpora (never committed)
+target
+corpus
+artifacts
+coverage
+
+# build outputs when a tool is pointed at fuzz/ directly
+harness/target
+
+# `fuzz/Cargo.lock` IS committed: it pins the tooling workspace (libFuzzer
+# wrappers + the fuzz_smoke harness) so CI can build the harness with --locked.

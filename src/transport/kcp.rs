@@ -375,7 +375,7 @@ fn simple_seal(plain: &[u8]) -> Vec<u8> {
     let dst_len = dst.len();
     let xtra = 4 - dst_len % 4;
     if xtra != 4 {
-        dst.extend(std::iter::repeat(0u8).take(xtra));
+        dst.extend(std::iter::repeat_n(0u8, xtra));
     }
     for i in 4..dst.len() {
         dst[i] ^= dst[i - 4];
@@ -392,7 +392,7 @@ fn simple_open(cipher: &[u8]) -> Option<Vec<u8>> {
     let dst_len = dst.len();
     let xtra = 4 - dst_len % 4;
     if xtra != 4 {
-        dst.extend(std::iter::repeat(0u8).take(xtra));
+        dst.extend(std::iter::repeat_n(0u8, xtra));
     }
     for i in (4..dst.len()).rev() {
         dst[i] ^= dst[i - 4];

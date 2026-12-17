@@ -447,7 +447,13 @@ mod tests {
         // Same shape as XrayR's parser tests: `<date> from <src> accepted
         // tcp:<host>:<port> [<in> >> <out>] email: <email>`.
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(tokens[0], "2026/12/16");
+        // The date prefix is `YYYY/MM/DD` of the current UTC day; assert the
+        // shape rather than a hard-coded date so the test does not rot.
+        assert_eq!(tokens[0].len(), 10, "date token: {tokens:?}");
+        assert_eq!(tokens[0].as_bytes()[4], b'/', "date token: {tokens:?}");
+        assert_eq!(tokens[0].as_bytes()[7], b'/', "date token: {tokens:?}");
+        assert_eq!(tokens[1].len(), 8, "time token: {tokens:?}");
+        assert_eq!(tokens[1].as_bytes()[2], b':', "time token: {tokens:?}");
         assert_eq!(tokens[2], "from");
         assert_eq!(tokens[3], "127.0.0.1:54321");
         assert_eq!(tokens[4], "accepted");

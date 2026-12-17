@@ -1,0 +1,36 @@
+# Shared, sanitizer-free harness for the X-Rust parser fuzz targets.
+#
+# * library: the body (`run(data: &[u8]) -> bool`) of every target, used by
+#   the libFuzzer binaries in `../fuzz_targets/`;
+# * binary `fuzz_smoke`: the deterministic smoke driver (fixed seed + havoc
+#   mutation of a seed corpus) that runs on stable toolchains on every OS.
+#
+# This package is a member of the `fuzz/` workspace (the parent directory),
+# which has no members other than the fuzz targets and this harness. Its
+# `fuzz_smoke` binary needs only `x-rust`, tokio's `rt` feature, base64 and
+# serde_json; it never links libFuzzer, so it builds with a stable toolchain:
+#
+#   cargo build --release --manifest-path fuzz/harness/Cargo.toml --bin fuzz_smoke
+#
+# Profile settings (debug assertions + overflow checks in release) live in
+# the workspace root manifest, `fuzz/Cargo.toml`.
+
+[package]
+name = "x-rust-fuzz-harness"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "x_rust_fuzz_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fuzz_smoke"
+path = "src/bin/fuzz_smoke.rs"
+
+[dependencies]
+x-rust = { path = "../.." }
+tokio = { version = "1", features = ["rt"] }
+base64 = "0.22"
+serde_json = "1"

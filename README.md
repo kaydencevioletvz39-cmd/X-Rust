@@ -8,8 +8,10 @@
 - 示例配置：[examples/client.json](examples/client.json)、[examples/server.json](examples/server.json)、[examples/xrayr-xray-core.json](examples/xrayr-xray-core.json)
 - 协议兼容性与缺口以本 README 为准
 
-> **状态：v0.1.1 —— 能用，但不是 Xray 的功能超集。**
-> 核心代理协议（VLESS、VMess、Trojan、Shadowsocks，含 Mux.Cool/XUDP、VLESS Encryption `mlkem768x25519plus` native 模式、Shadowsocks 2022 relay 与 SIP003 插件）、常用传输（RAW/TCP、WS、HTTPUpgrade、gRPC、h2、XHTTP、mKCP、QUIC、DomainSocket、finalmask 的 TCP 子集）、安全层（TLS + uTLS 风格指纹、REALITY、XTLS Vision padding 模式）以及控制面（Xray 兼容的 access/error 日志、流量统计、gRPC API）已与真实 Xray-core **v1.8.20 / v26.11.9** 双向互通。Hysteria2、WireGuard、TUN、ECH 等尚未实现，详见[未实现与已知限制](#未实现与已知限制)。把当前版本称为“支持 Xray 所有协议”是不准确的。
+> **状态：v0.1.1 已发布；`main` 工作树包含尚未提交的 P5 硬化改动（控制面补齐、依赖审计、fuzz、基准验证；尚未发新版本、尚未升版号）—— 能用，但不是 Xray 的功能超集，也还不是 1.0。**
+> 核心代理协议（VLESS、VMess、Trojan、Shadowsocks，含 Mux.Cool/XUDP、VLESS Encryption `mlkem768x25519plus` native 模式、Shadowsocks 2022 relay 与 SIP003 插件）、常用传输（RAW/TCP、WS、HTTPUpgrade、gRPC、h2、XHTTP、mKCP、QUIC、DomainSocket、finalmask 的 TCP 子集）、安全层（TLS + uTLS 风格指纹、REALITY、XTLS Vision padding 模式）以及控制面（Xray 兼容的 access/error 日志、流量统计与按用户在线 IP、`/debug/vars` metrics 导出、gRPC API）已与真实 Xray-core **v1.8.20 / v26.11.9** 双向互通；互通矩阵存在低频间歇性超时（见[已知限制](#已知限制与注意事项)）。Hysteria2、WireGuard、TUN、ECH 等尚未实现，详见[未实现与已知限制](#未实现与已知限制)。把当前版本称为“支持 Xray 所有协议”是不准确的。
+>
+> P5 交付内容、DoD 对照与剩余项见 [docs/P5_REPORT.md](docs/P5_REPORT.md)，发布门禁见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
@@ -25,7 +27,7 @@
 
 ## 特性概览
 
-验证环境：Windows，Rust 1.100.1；对照内核为 Xray-core **v1.8.20 与 v26.11.9**（官方 Windows x64 发布包）。CI 在 ubuntu-latest 上同样运行互通矩阵。
+验证环境：Windows，Rust 1.100.1（最低支持 Rust 1.85，`Cargo.toml` 的 `rust-version`）；对照内核为 Xray-core **v1.8.20 与 v26.11.9**（官方 Windows x64 发布包）。CI 在 ubuntu-latest 上同样运行互通矩阵。
 
 ### 协议
 
@@ -84,7 +86,7 @@
 
 ## 快速开始
 
-构建需要 Rust 稳定版和一个可用的 C 编译器（`ring` 会编译少量 C/汇编；Windows 可用 MSVC Build Tools 或 MinGW-w64）。
+构建需要 Rust 稳定版 **≥ 1.85**（`x25519-dalek 3` / `curve25519-dalek 5.1` 的 MSRV）和一个可用的 C 编译器（`ring` 会编译少量 C/汇编；Windows 可用 MSVC Build Tools 或 MinGW-w64）。
 
 ```bash
 # 构建
@@ -132,14 +134,20 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
   },
   "stats": {},               // 出现即开启流量统计
   "policy": {
-    "levels": {"0": {"connIdle": 300, "statsUserUplink": true, "statsUserDownlink": true}},
+    "levels": {"0": {"handshake": 60, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1,
+                     "statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true}},
     "system": {"statsInboundUplink": true, "statsInboundDownlink": true,
                "statsOutboundUplink": true, "statsOutboundDownlink": true}
-  }
+  },
+  "metrics": {"tag": "Metrics", "listen": "127.0.0.1:11111"}  // 可选：expvar 导出（见「控制面」）
 }
 ```
 
 `api.tag` 命中的入站是 API 入站：不参与路由，也不做代理转发。Xray 通过 `routing.rules` 里 `inboundTag: ["api"] -> outboundTag: "api"` 把 API 入站交给名为 `api` 的出站；本实现直接在该入站上提供 gRPC，但**接受**这条路由规则（XrayR-rs 生成的配置里带它），不会因为找不到名为 `api` 的出站而报错。`log.dnsLog` 会明确报错（未实现 DNS 日志）。
+
+`policy` 的默认值与 Xray 一致：`handshake` 60 秒、`connIdle` 300 秒、`uplinkOnly` / `downlinkOnly` 1 秒（写 `0` 表示禁用对应超时）；**所有统计开关缺省为 `false`**——只写 `"stats": {}` 不会产生任何计数器，必须像上例那样在 `policy.levels."0"` / `policy.system` 中显式打开（未写出的布尔字段按 `false` 处理，与 Xray 的零值语义一致）。`statsUserOnline` 只对通过认证的 VLESS / VMess / Trojan / Shadowsocks 会话生效，且忽略回环来源（`127.0.0.1`、`[::1]`）。
+
+`metrics`（与 Xray `infra/conf/metrics.go` 的 `MetricsConfig` 同形）：`tag` 与 `listen` 不能同时为空（否则 `check` 报 `Metrics must have a tag or listen address.`）；`tag` 为空且给了 `listen` 时默认 tag 为 `"Metrics"`。`listen` 非空时启动一个独立 HTTP 监听（`GET /debug/vars` 返回 expvar 形状 JSON，其它路径 404、非 GET 405）；`tag` 同时注册为一个伪出站，路由到它的 TCP 流会收到同一份 `/debug/vars` 响应（只支持 TCP，UDP 会报错），也可被普通出站规则按 tag 选中。tag 不能与已有入站/出站 tag 重名；`listen` 必须是合法的 `host:port`。
 
 ### 入站与出站通用字段
 
@@ -296,14 +304,16 @@ Windows 下把路径换成 `target\release\x-rust.exe` 与 `examples\client.json
 | `log.access` / `log.error` 文件 | ✅ | 与 Xray-core 相同的行格式；XrayR-rs 的 `common/accesslog.rs` 解析器可直接解析 |
 | `log.loglevel` 与 `RUST_LOG` | ✅ | `RUST_LOG` 优先；Xray 的 `warning` 映射到 tracing 的 `warn`；`none` 关闭 |
 | 日志轮转 / 自动重开 | ✅ | 文件被移走或截断后下一次写入自动重开；Unix 上 `SIGHUP` 与 gRPC `LoggerService.RestartLogger` 都会重开文件 |
-| 流量统计（`stats` 段） | ✅ | `user>>>{email}>>>traffic>>>uplink\|downlink`、`inbound>>>{tag}>>>traffic>>>uplink\|downlink`、`outbound>>>{tag}>>>traffic>>>uplink\|downlink`；`GetStats` 支持 `reset` |
+| 流量统计（`stats` 段） | ✅ | `user>>>{email}>>>traffic>>>uplink\|downlink`、`inbound>>>{tag}>>>traffic>>>uplink\|downlink`、`outbound>>>{tag}>>>traffic>>>uplink\|downlink`；`GetStats` 支持 `reset`。`stats` 段只是总开关：每一类计数器还要由 `policy` 中对应的开关显式启用（默认全部关闭） |
 | `api` 段 + `dokodemo-door` API 入站 | ✅ | 明文 HTTP/2（h2c）上的 gRPC，默认只监听 `127.0.0.1`；`api.services` 按 Xray 规则大小写不敏感匹配（`HandlerService` / `LoggerService` / `StatsService` 生效；`RoutingService` / `ObservatoryService` / `ReflectionService` 被接受但返回 UNIMPLEMENTED；未知名称忽略并记录 debug 日志） |
-| `StatsService` | ✅ | `GetStats`、`QueryStats`（按计数器名子串匹配，可 reset）、`GetSysStats`（仅 `Uptime`，Go 运行时计数为 0） |
+| `StatsService` | ✅ | `GetStats`、`QueryStats`（按计数器名子串匹配，可 reset）、`GetSysStats`（仅 `Uptime`，Go 运行时计数为 0）；在线用户：`GetStatsOnline`（`user>>>{email}>>>online` → 唯一在线 IP 数，未知 map 返回 `NOT_FOUND`）、`GetStatsOnlineIpList`（→ `name` + `ips: map<string,int64>`，值为最后活跃的 Unix 秒）、`GetAllOnlineUsers`（→ 至少有一个在线 IP 的 map 名列表）、`GetUsersStats`（`include_traffic` / `reset` → `users[email, ips[], traffic[uplink, downlink]]`，仅 `include_traffic` 时带 `traffic`，`reset` 清零流量计数） |
 | `HandlerService.AlterInbound` | ✅ | `AddUserOperation` / `RemoveUserOperation`；inbound 未实现 `UserStore` 时返回 `UNIMPLEMENTED` 并说明原因 |
 | `LoggerService.RestartLogger` | ✅ | 关闭并重开 `log.access` / `log.error` |
 | `policy.levels."0".connIdle` | ✅ | 连接在双向都无流量达到 `connIdle` 秒后关闭（默认 300，与 Xray 相同） |
-| `policy` 其余开关 | ✅ | `statsUserUplink/Downlink`、`statsInbound*`、`statsOutbound*` 生效；`handshake`（握手超时，默认 4 秒，0 禁用）、`uplinkOnly`（下行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`downlinkOnly`（上行关闭后等待多少秒再关闭连接，默认 1 秒，0 禁用）、`bufferSize`（TCP 中继缓冲 KiB，0 表示默认 32 KiB）生效；`statsUserOnline` 不生效 |
-| `x-rust api` CLI | ✅ | 自带 gRPC 客户端：`statsquery` / `statsget` / `statssys` / `adduser` / `removeuser` / `restartlogger` |
+| `policy` 其余超时/开关 | ✅ | `handshake`：入站握手（传输层 + 协议层）超时，**默认 60 秒**（对齐 Xray `SessionDefault`；写 0 禁用），并发握手上限 512；`uplinkOnly`（下行关闭后保留上行多少秒，默认 1，0 禁用）、`downlinkOnly`（上行关闭后保留下行多少秒，默认 1，0 禁用）；`bufferSize`（TCP 中继缓冲 KiB，0 表示默认 32 KiB，上限 1024 KiB）。统计开关 `statsUserUplink` / `statsUserDownlink` / `statsUserOnline`、`statsInboundUplink/Downlink`、`statsOutboundUplink/Downlink` 全部生效，**缺省均为 `false`**（与 Xray 一致；只配置 `levels."0"` 而未写的布尔字段按 `false` 处理，`policy` 段整体缺省时也全部为 `false`） |
+| `policy.levels."0".statsUserOnline` | ✅ | 开启后，通过认证的入站会话（VLESS / VMess / Trojan / Shadowsocks 的 TCP、UDP 与 mux 会话，按认证后的 email）按来源 IP 记入 `user>>>{email}>>>online` online map（引用计数：同一 IP 多条会话只算一个，最后一条会话结束即移除）；回环来源 `127.0.0.1` / `[::1]` / `::1` 被忽略（与 Xray 一致）；IPv6 以 `[addr]` 文本形式出现。无用户身份的 `Socks` / `HTTP` 入站与未认证或被拒绝的连接不统计；仍需同时存在 `stats` 段 |
+| `metrics` 导出（expvar） | ✅ | 顶层 `"metrics": {"tag": "...", "listen": "host:port"}`；`GET /debug/vars` 返回 `{"cmdline":[...],"observatory":null,"stats":{"inbound":{tag:{uplink,downlink}},"outbound":{...},"user":{...}}}`，`stats` 字段按 `inbound` / `outbound` / `user` 分组，与 Xray `app/metrics/metrics.go` 的 expvar 形状一致（Xray 1.8.20 也有 metrics，但字段更少）。只输出已注册的流量计数器（未开启对应 `policy` 开关时分组为空）；**不含 Go 运行时的 `memstats` 等基础键，也没有 `/debug/pprof/*`**（这些仅返回 404）；`observatory` 恒为 `null` |
+| `x-rust api` CLI | ✅ | 自带 gRPC 客户端：`statsquery` / `statsget` / `statssys` / `adduser` / `removeuser` / `restartlogger`，以及在线统计子命令 `statsonline <email>`（唯一在线 IP 数）、`onlineiplist <email>`（`{"email":..,"ips":{"<ip>":<last_seen>}}`）、`onlineusers`（map 名 JSON 数组）、`usersstats [--include-traffic] [--reset]`（`{"users":[{"email":..,"ips":[{"ip":..,"last_seen":..}],"traffic":{uplink,downlink}}]}`；`--reset` 必须与 `--include-traffic` 同用） |
 | 其它 Xray 服务（Routing、Commander、Observatory、Reflection） | ❌ | `api.services` 中可写（配置可加载），但 gRPC 调用返回 UNIMPLEMENTED |
 
 access 行格式与 Xray-core 一致（时间为 UTC，格式 `YYYY/MM/DD HH:MM:SS`）：
@@ -315,7 +325,7 @@ access 行格式与 Xray-core 一致（时间为 UTC，格式 `YYYY/MM/DD HH:MM:
 - 接受、拒绝（出站失败/握手失败）、UDP 关联都会写一行；`[<inboundTag> >> <outboundTag>]` 中出站失败时写所选 outbound 的 tag，UDP 关联没有单一出站时只写 `[<inboundTag>]`。
 - `email:` 来自已认证用户。单用户入站（`clients` 只有一个且带 `email`）会把该 email 作为流量归属，因此 `user>>>{email}>>>traffic>>>...` 与 access 日志的 `email:` 在单用户 VLESS/VMess/Trojan/Shadowsocks 入站上开箱可用；`Socks`/`HTTP` 入站为空。
 - 逐用户归属：VLESS、VMess、Trojan、Shadowsocks（含 2022 多用户与动态用户）在 TCP、UDP 与 mux 子流上都会把流量计入 `user>>>{email}>>>traffic>>>uplink|downlink`，access 日志也写入该 email；Socks / HTTP 入站没有用户身份，只统计 `inbound>>>` / `outbound>>>` 计数器。
-- 统计只在配置里出现 `stats` 段时开启（与 Xray 相同）；计数器在首次使用时注册。
+- 统计需要同时满足两个条件（与 Xray 相同）：配置里出现 `stats` 段作为总开关，并且 `policy` 中对应的统计开关为 `true`；计数器在首次使用时注册。`statsUserOnline` 只记录在线 map，不产生 `traffic` 计数器；它同样要求 `stats` 段存在。
 
 ### 动态用户（UserStore）
 
@@ -347,6 +357,15 @@ x-rust api statsget   -s 127.0.0.1:10085 "user>>>alice@example.com>>>traffic>>>u
 x-rust api restartlogger -s 127.0.0.1:10085
 x-rust api adduser    -s 127.0.0.1:10085 --tag vless-in --protocol vless alice@example.com <uuid>
 x-rust api removeuser -s 127.0.0.1:10085 --tag vless-in alice@example.com
+
+# 在线用户统计（需 stats 段 + policy.levels."0".statsUserOnline: true）
+x-rust api statsonline  -s 127.0.0.1:10085 alice@example.com
+x-rust api onlineiplist -s 127.0.0.1:10085 alice@example.com
+x-rust api onlineusers  -s 127.0.0.1:10085
+x-rust api usersstats   -s 127.0.0.1:10085 --include-traffic
+
+# expvar 指标（metrics.listen 上的 HTTP 端点）
+curl http://127.0.0.1:11111/debug/vars
 ```
 
 ## 测试与 Xray 互通验证
@@ -358,7 +377,7 @@ cargo test --lib
 # 自包含端到端测试：本地 SOCKS -> 代理协议 -> 回显服务器
 cargo test --test integration
 
-# 控制面端到端测试：access 日志、流量计数器、gRPC API、policy.connIdle
+# 控制面端到端测试：access 日志、流量计数器、gRPC API、policy 超时与统计开关、在线用户、metrics
 cargo test --test control_plane
 
 # 安全层测试：REALITY 回落/错误 shortId、TLS/REALITY/ECH 配置校验
@@ -378,7 +397,27 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 ### 最近一次验证结果
 
-2026-12-16，`main` 分支（clippy 清零、policy/传输加固、XHTTP `stream-up`/`stream-one` 双向互通与 TLS 兼容性字段后），Windows + Rust 1.100.1：
+**P5 验证结果（2026-12-17，`main` 工作树 = `74dbec2` + P5 未提交改动，Windows 11 + Rust 1.100.1；原始证据在 `tmp/p5/`，不入版本库）**
+
+> 两个最终构建：12:51:43 的 `20B0FA9E…`（12,833,792 字节）含全部 P5 功能改动，性能 / 稳定性 / 互通数字取自它；13:14:39 的 `00B15A8A…`（12,835,328 字节）只在此基础上多出 `vless_enc` padding 溢出修复与 2 个回归单测，测试计数与 fuzz 冒烟以它为准，但**未在它上面重跑 bench / interop / stability**。
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test --locked --lib` | **226 passed**（修复后最终工作树；原 224 + `vless_enc` 的 2 个 padding 溢出回归单测） |
+| `cargo test --locked --test integration` | **39 passed** |
+| `cargo test --locked --test control_plane` | **23 passed**（新增 `metrics` 配置校验 / 监听 `/debug/vars` / 伪出站 tag、`statsUserOnline` 按活跃会话与 IP 计数、忽略回环来源且默认关闭、以及 4 个在线统计 RPC 的端到端用例） |
+| `cargo test --locked --test p1_security` | **6 passed** |
+| `cargo test --locked --test robustness` | **13 passed** |
+| `cargo fmt --all --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过（clippy 曾报 `src/transport/kcp.rs` 两处 `manual_repeat_n`，已修复后复跑通过；padding 修复后再次复跑通过） |
+| `cargo build --locked --release` | 通过：12:51:43 构建 `20B0FA9E…`（12,833,792 字节）；修复后 13:14:39 重建 `00B15A8A…`（12,835,328 字节） |
+| `scripts/verify_control_plane.py` | **16/16** 检查通过（脚本的测试配置补上了 `policy.system` 四个开关——开关缺省为 false 后不再自动计数） |
+| `tests/xray_interop.py --version both`（release `20B0FA9E…`，12:55 单独整跑） | **144/144**（1.8.20 72/72、26.11.9 72/72，exit 0，正常方向约 0.47–0.64 s）。但这是间歇性结果：同一天 5 个 release 构建共 8 次完整整跑只有 2 次 144/144，其余 6 次为 141–143/144（合计 1143/1152 方向通过），9 个失败全部是「Xray 作客户端 → x-rust 作 VLESS 服务端」方向在 `tls` / `ws` / `ws-tls` 传输上的约 15.5 s 探针超时，详见[已知限制](#已知限制与注意事项)与 [docs/P5_REPORT.md](docs/P5_REPORT.md) |
+| 依赖审计 | `cargo deny check`：advisories / bans / licenses / sources 全 ok（bans 10 条重复大版本 warning）；`cargo audit`：188 个依赖 0 漏洞 0 告警 |
+| fuzz | 6 个目标 × 每目标 50,000 输入（主种子，release + debug assertions）= 300,000 输入 0 panic；另两个附加种子各 300,000 输入同样 0 panic。本机 Windows 未能构建 libFuzzer 二进制，只做了 `cargo +nightly check` 与确定性冒烟。人工定向探针另复现了 1 个确定性冒烟未命中的真实缺陷：VLESS Encryption 的 padding 规则解析整数溢出（debug 构建 panic、release 构建回绕后接受超限配置）——**已在本轮修复**并补 2 个回归单测（修复后 lib 226，重建的 `fuzz_smoke` 6 × 50,000 再次 0 panic，`tmp/p5/fuzz-smoke-after-fix.json`），详见[已知限制](#已知限制与注意事项) |
+| 对等基准 vs Xray（`bench_compare.py`，release `20B0FA9E…`，12:52 主运行，7 轮 × 4 s，`ok=true`、0 错误） | 32 并发吞吐 **1.0770x / 1.0446x**（对 26.11.9 / 1.8.20；481.19 vs 446.81 / 460.66 MiB/s）PASS；p50 连接建立 **0.8997x / 0.8900x**（0.906 vs 1.007 / 1.018 ms）PASS；**单流吞吐 0.6640x / 0.6219x FAIL（112.74 vs 169.79 / 181.29 MiB/s，要求 ≥ 0.90）**。汇总 5 个 release 构建的 12 个有效判定：并发 12/12、p50 12/12 达标，单流仅 3/12 达标（均在非最终构建上；首轮构建曾一轮两项均达标，09:44 构建为 0.5774x / 0.7096x）。**DoD 第 4 条判为未达标**（仅覆盖 SOCKS5→freedom 明文回环；TLS/REALITY/Vision 未测） |
+| 稳定性（`20B0FA9E…`） | 未修改的 `stability_smoke.py` 60 s（`--interval 0.1`）：socks 582 请求 0 失败，RSS 8356→8440 KiB（+84）；vless 575 请求 0 失败，RSS 8392→8624 KiB（+232，client+server 两进程）。150 s 长跑（25 req/s，包装器仅把监听端口移出 Windows 临时端口范围）：socks 3439 请求 0 失败，RSS 8396→8684 KiB（+288，100 s 后平台化）；vless 3497 请求 0 失败，RSS 8424→8856 KiB（+432，两进程合计）。更早 09:44 构建上 vless 在 50 req/s 下因测试机临时端口耗尽失败 84 次（客户端侧）。**未做 72 小时实跑** |
+
+更早一次基线（2026-12-16，v0.1.1 标签后的 `74dbec2`，clippy 清零、policy/传输加固、XHTTP `stream-up`/`stream-one` 双向互通与 TLS 兼容性字段后），Windows + Rust 1.100.1（此时 `control_plane` 为 18 passed、`lib` 为 217 passed，已被上表取代；互通同样记录为 144/144）：
 
 | 检查 | 结果 |
 | --- | --- |
@@ -508,7 +547,7 @@ scripts/
 - **Shadowsocks**：2022 relay 服务端已实现（`clients[].address` / `port`，TCP 与 UDP；只支持 AES 两种方法，与 Xray 一致）；SIP003 外部插件（`plugin` / `plugin_opts`）已实现，仅转发 TCP。legacy stream 与 `none` 仍只支持单用户（Xray v26 已不接受这些方法）。
 - **TUN / 透明代理**：无 Wintun/smoltcp 用户态协议栈；无 tproxy。
 - **本地代理**：mixed 自动识别入站、Dokodemo-door（只支持作为 `api` 入站提供 gRPC；端口转发、followRedirect、REDIRECT/TPROXY 均未实现，其它 `dokodemo-door` 入站在 `check` 阶段报错）、HTTP 透明代理。
-- **出站/控制面**：DNS 出站与 DNS 服务、loopback、URLTest（延迟探测）、observatory、反向代理。selector / fallback / load-balance 已实现基础委托（fallback 仅在 TCP dial 顺序尝试，UDP 取首个候选；selector 无 API 动态切换）。没有 Routing、Commander、Observatory、Reflection 服务；`statsUserOnline` 不生效（`handshake` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已生效）。
+- **出站/控制面**：DNS 出站与 DNS 服务、loopback、URLTest（延迟探测）、observatory、反向代理。selector / fallback / load-balance 已实现基础委托（fallback 仅在 TCP dial 顺序尝试，UDP 取首个候选；selector 无 API 动态切换）。没有 Routing、Commander、Observatory、Reflection 服务。`handshake` / `connIdle` / `uplinkOnly` / `downlinkOnly` / `bufferSize`、全部统计开关（含 `statsUserOnline`）与 `metrics` 导出均已生效；它们的已知限制见下方「已知限制与注意事项」。
 - **路由**：fake DNS、`ext:` 外部数据文件、`vlessRoute` / `process` / `localOS` / `webhook` 条件；sniffing 仅支持 TCP 首包 HTTP Host / TLS SNI（无 QUIC/BT/FakeDNS），因此 `protocol` matcher 仅能识别 `http` / `tls`，`attrs` 仅提供 HTTP 属性（`:method` / `:path` / `:host` 与请求头）。
 - **UDP 范围**：已支持 SOCKS5 UDP ASSOCIATE（入站与出站）、freedom UDP、VLESS 直连 UDP、VMess UDP（command 2，逐记录一个数据报）、Trojan UDP（入站与出站，每报文携带独立目标地址，单个载荷上限 8192 字节，与 Xray 的 `maxLength` 一致）、Shadowsocks UDP（AEAD-2017、legacy stream、`none`、2022 单/多用户/relay）、Mux.Cool/XUDP 子流上的 UDP；HTTP 代理的 UDP 不存在。
 
@@ -523,12 +562,14 @@ scripts/
 
 - **UDP**：Xray 默认把 UDP 包进 Mux.Cool/XUDP，需设置 `XRAY_CONE_DISABLED=true` 才会发送直连 VLESS/Trojan UDP（互通脚本已设置）。Xray 的 XUDP 全局 ID（cone 模式）在服务端被忽略：每个 mux 连接独立维护会话，回包仍走对应子流。
 - **Mux.Cool**：`xudpProxyUDP443` 默认 `reject`；`mux.concurrency` 为 0 时取 8（Xray v1.8.20 语义；v26 客户端会把它提升到 128，本实现不跟随）；`xudpConcurrency > 0` 时 UDP 使用独立连接池。mux 只支持 VLESS / VMess / Trojan 出站，其它协议开启 mux 会在配置阶段报错；VLESS 的 `flow: xtls-rprx-vision` 与 mux 不能同时使用。服务端在收到对端 `End` 后只关闭目标写方向，继续转发响应直到目标关闭；与 Xray 互通时若本地先半关闭，回包可能被 Xray 丢弃（互通脚本不做半关闭）。
-- **VLESS Encryption**：只实现 `native` 模式；只支持 1-RTT 与 0-RTT 票证恢复，不实现 xdrive（`testpre`）与 VLESS reverse；`encryption`/`decryption` 的 padding 规则、秒数、多公钥链（relay）按 Xray v26 语法解析。0-RTT 票证缓存在客户端实例内，服务端按票证记录已用 nonce（防重放）并在过期后清理。
+- **VLESS Encryption**：只实现 `native` 模式；只支持 1-RTT 与 0-RTT 票证恢复，不实现 xdrive（`testpre`）与 VLESS reverse；`encryption`/`decryption` 的 padding 规则、秒数、多公钥链（relay）按 Xray v26 语法解析。0-RTT 票证缓存在客户端实例内，服务端按票证记录已用 nonce（防重放）并在过期后清理。**已修复的缺陷（P5 fuzz 定向探针动态复现，lead 落地修复）**：`PaddingSpec::parse` 原先对 padding 规则的 `max_len` 做未检查的 `i64` 累加。构造约 249 KB 的配置串（合法密钥 + 首段 `100-35-35` + 9224 条 `.50-0-0.1-0-999999999999999`）时，开启溢出检查的构建（debug、`cargo test`、fuzz harness）下 `ClientInstance::parse` / `ServerInstance::parse` 会 panic `attempt to add with overflow`；关闭溢出检查的 release 构建下累加回绕为负，超限的 padding 规格被静默接受（输入来自本地配置，不是远程未认证流量）。现已改为 `i128` 累加并拒绝负值或超过 `1 << 30` 的单个数值（`rand_between` 改用 `checked_sub` / `saturating_add`，服务端票证秒数限制在 `0..=65535`），`chance > 100` 与 `from > to` 仍按 Xray 语义接受；新增两个回归单测。`tmp/p5/fuzz-report.md`（13:05 版）记录的是修复前状态，修复细节见 `docs/P5_REPORT.md` §3.2。
 - **Shadowsocks**：经典多用户仅支持 AEAD-2017；legacy stream cipher 与 `none` 只支持单用户；2022 多用户入站仅支持 AES 两种方法（chacha20 多 PSK 不支持，与 Xray 一致）；2022 relay 服务端只支持 AES 两种方法，TCP 转发时会把客户端盐值与固定头合并为一次写入以满足下一跳的单次读取握手（SIP022 §3.1.3），UDP 转发时用下一跳 PSK 重新加密 16 字节包头并原样回传下一跳的响应；SIP003 插件只转发 TCP，UDP 会在配置阶段或拨号时明确报错，插件进程随 `Running` 存活并在退出时终止；2022 TCP 盐值防重放缓存保留 60 秒，2022 UDP 服务端按会话维护 2048 个包序号的滑动重放窗口。
 - **HTTP 入站**：普通 HTTP 请求按 `Content-Length` / `Transfer-Encoding: chunked` 帧边界转发，客户端 keep-alive 时对同一目标复用上游连接（目标变化时重新拨号）；`UntilClose` 响应（无长度、非 chunked）会在响应结束后关闭客户端连接。HTTPS 必须走 `CONNECT`；不支持 HTTP/2 入站，也不支持 `CONNECT` 之后的 HTTP/2。
 - **路由**：`AsIs`（默认）只对目标地址本身做匹配；`IPIfNonMatch` / `IPOnDemand` 会用系统解析器解析域名后再按 IP 规则匹配（解析失败按无匹配处理）。
-- **连接限制**：入站握手阶段（传输层 + 协议层）有并发上限（512）与 `policy.levels."0".handshake` 超时（默认 4 秒，每个阶段各计一次）；已建立的连接不占握手名额。mux 子流中单个不读取数据的会话在通道满时会被关闭（发送 `End`），不会阻塞同一条 mux 连接上的其它会话。`bufferSize` 只作用于 TCP 中继（UDP 与 mux 子流使用固定缓冲）。
-- **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
+- **连接限制**：入站握手阶段（传输层 + 协议层）有并发上限（512）与 `policy.levels."0".handshake` 超时（**默认 60 秒**，与 Xray 的 `SessionDefault` 一致；协议层与传输层各自计时一次；写 `0` 禁用）；已建立的连接不占握手名额。`connIdle` 默认 300 秒、`uplinkOnly` / `downlinkOnly` 默认各 1 秒，写 `0` 分别禁用。mux 子流中单个不读取数据的会话在通道满时会被关闭（发送 `End`），不会阻塞同一条 mux 连接上的其它会话。`bufferSize` 只作用于 TCP 中继（UDP 与 mux 子流使用固定缓冲），上限 1024 KiB。
+- **控制面**：`log.access` / `log.error` 按 Xray 的 `YYYY/MM/DD HH:MM:SS` 格式写 UTC 时间（Xray 写本地时间，字段布局相同）；`error` 日志是 tracing 的格式化输出（没有 Xray 的 `[Info]/[Warning]` 标签与 `[PID]` 前缀）。access 日志的 `email:` 与 `user>>>{email}>>>traffic>>>...` 计数器按认证用户归属（VLESS/VMess/Trojan/Shadowsocks，含多用户、动态用户、UDP 与 mux 子流）；单用户入站配置了 email 时作为兜底；Socks/HTTP 入站没有用户身份。UDP 流量（VLESS/VMess/Trojan/Shadowsocks/mux 子流）按载荷字节计入 uplink/downlink。**计数默认关闭**：`stats` 段存在但不写 `policy` 统计开关（或开关为 `false`）时不产生任何 `traffic` 计数器，access 日志的 `email:` 不受影响。gRPC API 只监听明文 h2c，没有 TLS、没有 Reflection；`HandlerService` 只支持用户增删，`AddInbound`/`RemoveInbound` 等操作返回 `UNIMPLEMENTED`；`GetSysStats` 的 Go 运行时字段为 0。
+- **在线用户（statsUserOnline）**：默认关闭，需 `stats` 段 + `policy.levels."0".statsUserOnline: true`。只跟踪通过认证的入站会话（VLESS / VMess / Trojan / Shadowsocks，含 UDP 会话与 mux 会话本身），按来源 IP 做引用计数，会话结束（连接 drop，mux 以整条会话计）即移除该 IP；来源为回环地址（`127.0.0.1`、`[::1]`、`::1`）的连接不计入，因此本机回环测试看不到在线 IP，需要经非回环地址接入。`last_seen` 是该 IP 最近一次登记新会话的 Unix 秒（同一 IP 再建会话时刷新，不随流量更新）。无用户身份的 Socks / HTTP 入站不产生在线记录。**`GetAllOnlineUsers` / `onlineusers` 返回的是 online map 的名字（`user>>>{email}>>>online`），不是裸 email**——与 Xray 语义一致；`GetUsersStats` / `usersstats` 的 `email` 字段才是裸 email。`user>>>{email}>>>online` 是 online map，不出现在 `GetStats` / `QueryStats` 的计数器里，也不会出现在 `/debug/vars` 的 `stats` 中。
+- **metrics 导出**：只实现 `GET /debug/vars` 的 JSON 形状（`cmdline`、`observatory: null`、`stats.{inbound,outbound,user}`）。**不提供** Go 运行时的 `memstats`、`num_goroutine` 等基础键，也没有 `/debug/pprof/*`（未命中路径返回 404，非 GET 方法返回 405；查询串被忽略，`GET /debug/vars?x=1` 同样返回 200）；`observatory` 恒为 `null`（未实现 observatory）。`stats` 只包含 `kind>>>tag>>>traffic>>>direction` 形式的已注册计数器，是否出现取决于 `policy` 开关与 `stats` 段；计数器在首次有非零流量时注册，之后即使被 reset 为 0 仍以 0 出现；未启用任何统计开关时三个分组都是空对象。响应附带 `Connection: close`，每个连接只回答一个请求，请求头超过 16 KiB 或 10 秒无完整请求头即放弃。`metrics.tag` 作为伪出站只服务 TCP（UDP 路由到它会报错）；`listen` 端点是明文 HTTP，没有鉴权，应只绑定回环或受信地址。
 - **安全审计**：未经独立安全审计。协议实现以互通性为首要目标，未做侧信道加固、内存清零、限速等抗滥用设计（VMess 有 120 秒时间窗和已见 AuthID 过滤）。
 - **clippy**：`cargo clippy --locked --all-targets -- -D warnings` 已清零（全仓无告警），CI 直接以 `-D warnings` 运行、不再用 `-A` 放行任何 lint；出现新告警即门禁失败。
 - **归属声明**：本项目与 XTLS/Xray-core、xray-rust 项目没有隶属关系。测试向量和协议细节参考了 Xray-core 与 xray-rust（MPL-2.0）；详见 `tests/fixtures/README.md`。
@@ -557,7 +598,12 @@ scripts/
   Linux 三个资产是静态 musl 二进制，与 XrayR-rs `install.sh` 下载的 `x-rust-linux-<arch>`（`amd64` / `arm64` / `armv7`）同名，可直接被其安装脚本使用；`verify` job 会检查恰好产出这 7 个名字。
 - `scripts/verify_control_plane.py`：只用构建好的 `x-rust` 验证 XrayR-rs 风格配置的 `check`/`run`、access 日志（用 XrayR-rs 解析器的 Python 移植断言字段）、`x-rust api` 的统计读取/reset 与 `RestartLogger`、`AlterInbound` 的 `AddUser`/`RemoveUser`（对实现了 `UserStore` 的 VLESS 入站返回成功）以及 `--version`，共 16 项检查。
 - `scripts/bench.py`：回环吞吐（单流 + 并发）与连接建立延迟（p50/p95/p99），输出 `BENCH_RESULT <json>`。
-- `scripts/stability_smoke.py`：持续建连/回显并采样 RSS，默认 72 小时，可用 `--seconds` 缩短为冒烟。
+- `scripts/stability_smoke.py`：持续建连/回显并采样 RSS，默认 72 小时，可用 `--seconds` 缩短为冒烟。注意：在 Windows 默认动态端口范围较小（如 1024–15000）的机器上，脚本用 `bind(0)` 选的监听端口可能与客户端临时端口冲突，且高频短连接长跑会耗尽临时端口——这只影响压测客户端，不是 x-rust 报错；高频长跑请降低频率或使用非临时端口段。
+- **P5 新增的工程化产物**（2026-12-17，未提交工作树；详细结果见 [docs/P5_REPORT.md](docs/P5_REPORT.md)）：
+  - `scripts/bench_compare.py`：x-rust 与真实 Xray-core 的对等回环基准（相同 SOCKS→freedom 配置、同一个 echo 与压测器、7 轮交替引擎顺序取中位），输出 `BENCH_COMPARE_RESULT <json>`，按 DoD 判定单流吞吐 / 32 并发吞吐 / p50 连接延迟；只覆盖明文 SOCKS→freedom，不代表 TLS/REALITY/Vision 场景。
+  - `deny.toml` + CI `audit` job：`cargo-deny 0.22.3`（advisories / bans / licenses / sources，`ignore = []`，禁止 OpenSSL/native-tls）+ `cargo-audit 0.23.0 --deny warnings`。首次审计的 2 条 advisory（`curve25519-dalek 4.1.3` RUSTSEC-2026-0620、`rustls-pemfile 2.2.0` RUSTSEC-2025-0134）已通过依赖升级根治：`x25519-dalek 3.0.0 → curve25519-dalek 5.1.0`、移除 `rustls-pemfile` 改用 `rustls::pki_types::pem::PemObject`；`rust-version` 随之升到 1.85。
+  - `fuzz/` + CI `fuzz-smoke`（ubuntu + windows，稳定版确定性冒烟）与 `fuzz`（ubuntu + nightly + cargo-fuzz，每目标 20 秒）job：6 个 cargo-fuzz 目标（`sniff`、`http_framing`、`http_authority`、`address_targets`、`mux_read_frame`、`vless_enc_parse`）与共享 harness crate `x-rust-fuzz-harness`（含 `fuzz_smoke` 二进制）。本机只验证了确定性冒烟与 `cargo +nightly check`，libFuzzer 运行留给 CI，且 CI 尚未在真实 runner 上跑过。
+  - **P5 状态**：控制面补齐（metrics / statsUserOnline / policy 默认值）、依赖审计、fuzz 目标与 CI job、对等基准与短时稳定性冒烟已落地；单流吞吐未稳定达到 DoD 门槛、VLESS 服务端间歇性超时待排查；外部安全评审、72 小时稳定性实跑、跨平台 release 真实构建、真机 CDN/抗探测评估仍未完成，1.0 尚不具备发布条件。
 
 ## License
 

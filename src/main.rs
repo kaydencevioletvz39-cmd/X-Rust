@@ -62,6 +62,34 @@ enum ApiCommands {
         #[arg(short, long, default_value = "127.0.0.1:10085")]
         server: String,
     },
+    /// Print the number of unique online IPs for a user
+    Statsonline {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        email: String,
+    },
+    /// Print a user's online IP addresses with last-seen Unix timestamps
+    Onlineiplist {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        email: String,
+    },
+    /// Print all users with at least one online IP
+    Onlineusers {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+    },
+    /// Print online users with their IPs and (optionally) traffic counters
+    Usersstats {
+        #[arg(short, long, default_value = "127.0.0.1:10085")]
+        server: String,
+        /// Include uplink/downlink traffic counters
+        #[arg(long)]
+        include_traffic: bool,
+        /// Reset the traffic counters after reading them (with --include-traffic)
+        #[arg(long)]
+        reset: bool,
+    },
     /// Add a user to an inbound (HandlerService.AlterInbound AddUserOperation)
     Adduser {
         #[arg(short, long, default_value = "127.0.0.1:10085")]
@@ -120,6 +148,61 @@ async fn run_api(command: ApiCommands) -> Result<()> {
         }
         ApiCommands::Statssys { server } => {
             println!("Uptime: {}", client::stats_sys(&server).await?);
+            Ok(())
+        }
+        ApiCommands::Statsonline { server, email } => {
+            println!("{}", client::stats_online(&server, &email).await?);
+            Ok(())
+        }
+        ApiCommands::Onlineiplist { server, email } => {
+            let rows = serde_json::Value::Object(
+                client::stats_online_ip_list(&server, &email)
+                    .await?
+                    .into_iter()
+                    .map(|(ip, last_seen)| (ip, serde_json::Value::from(last_seen)))
+                    .collect(),
+            );
+            println!("{}", serde_json::json!({"email": email, "ips": rows}));
+            Ok(())
+        }
+        ApiCommands::Onlineusers { server } => {
+            let users: Vec<serde_json::Value> = client::all_online_users(&server)
+                .await?
+                .into_iter()
+                .map(serde_json::Value::from)
+                .collect();
+            println!("{}", serde_json::Value::Array(users));
+            Ok(())
+        }
+        ApiCommands::Usersstats {
+            server,
+            include_traffic,
+            reset,
+        } => {
+            if reset && !include_traffic {
+                anyhow::bail!("--reset requires --include-traffic");
+            }
+            let users: Vec<serde_json::Value> =
+                client::users_stats(&server, include_traffic, reset)
+                    .await?
+                    .into_iter()
+                    .map(|u| {
+                        let ips: Vec<serde_json::Value> = u
+                        .ips
+                        .into_iter()
+                        .map(|(ip, last_seen)| {
+                            serde_json::json!({"ip": ip, "last_seen": last_seen})
+                        })
+                        .collect();
+                        let mut obj = serde_json::json!({"email": u.email, "ips": ips});
+                        if include_traffic {
+                            obj["traffic"] =
+                                serde_json::json!({"uplink": u.uplink, "downlink": u.downlink});
+                        }
+                        obj
+                    })
+                    .collect();
+            println!("{}", serde_json::json!({"users": users}));
             Ok(())
         }
         ApiCommands::Adduser {

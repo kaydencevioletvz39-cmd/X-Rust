@@ -1692,7 +1692,8 @@ async fn vless_vision_connection_is_counted_in_stats() -> Result<()> {
     let server_cfg: Config = serde_json::from_value(json!({
         "log": {"loglevel": "error"},
         "stats": {},
-        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
+                   "system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}},
         "inbounds": [{
             "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
             "settings": {"clients": [{"id": UUID, "email": "vision@example.com",
@@ -1782,8 +1783,8 @@ async fn vless_vision_connection_is_counted_in_stats() -> Result<()> {
 /// SHA-256 (hex) of the DER leaf certificate behind a PEM fixture.
 fn pem_cert_sha256_hex(path: &str) -> String {
     let pem = std::fs::read_to_string(path).expect("read certificate fixture");
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    let der = rustls_pemfile::certs(&mut reader)
+    use rustls::pki_types::pem::PemObject;
+    let der = rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
         .expect("fixture contains a certificate")
         .expect("fixture certificate parses");

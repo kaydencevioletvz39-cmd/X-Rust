@@ -281,7 +281,13 @@ def server_config(api_port, node_port, access_log, error_log):
                     "statsUserUplink": True,
                     "statsUserDownlink": True,
                 }
-            }
+            },
+            "system": {
+                "statsInboundUplink": True,
+                "statsInboundDownlink": True,
+                "statsOutboundUplink": True,
+                "statsOutboundDownlink": True,
+            },
         },
         "inbounds": [
             {

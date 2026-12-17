@@ -1,0 +1,34 @@
+# X-Rust 开发团队（Agent Teams）
+
+本项目由 root agent `lead`（架构/技术负责人）与 5 名长期协作者（子代理）组成，职责对齐 [ROADMAP.md](ROADMAP.md) §6。
+所有成员共享同一工作目录 `D:\xingneihe` 与文件系统；写作用域按目录/文件划分，跨域修改必须先与 `lead` 协调。
+
+## 成员与写作用域
+
+| 成员 | 角色 | 默认写作用域 | 关注点 |
+|---|---|---|---|
+| `lead` | 架构 / 技术负责人 | 集成、`Cargo.toml`、`Cargo.lock`、`docs/TEAM.md`、git 历史 | 架构、任务拆分、代码评审、合并与提交、对外交付 |
+| `proto-stream` | 协议工程师 A（流式协议） | `src/protocol/vless.rs`、`vmess.rs`、`legacy_vmess.rs`、`trojan.rs`、`mux.rs`、`users.rs` | VLESS（含 Vision flow、fallback、UDP）、VMess、Trojan、Mux.Cool/XUDP、动态用户 |
+| `proto-data` | 协议工程师 B（数据报/本地代理/出站） | `src/protocol/shadowsocks.rs`、`socks.rs`、`http.rs`、`ss_plugin.rs`，`src/address.rs`，出站部分（freedom/blackhole/loopback/selector/fallback/load-balance） | Shadowsocks（AEAD/2022/relay/SIP003）、SOCKS、HTTP、出站实现 |
+| `netsec` | 网络与安全工程师 | `src/transport/**`、`src/protocol/vless_enc.rs` | TLS/uTLS 指纹、REALITY、Vision、VLESS Encryption、WS/HTTPUpgrade/gRPC/h2/XHTTP/mKCP/QUIC/DS/finalmask |
+| `core` | 核心/控制面工程师 | `src/router.rs`、`src/sniff.rs`、`src/geodata.rs`、`src/config.rs`、`src/stats.rs`、`src/accesslog.rs`、`src/api/**`、`src/main.rs`、`src/core.rs`（经协调） | 路由/均衡、Sniffing、geo、Policy、Stats/Metrics、gRPC API、CLI、配置校验 |
+| `platform` | 平台 / 测试 / 发布工程师 | `tests/**`、`scripts/**`、`.github/**`、`README.md`、`docs/ROADMAP.md`、`examples/**` | 互通矩阵、单测/鲁棒性测试、CI、基准、发布、文档 |
+
+`src/lib.rs`、`src/core.rs` 是多人共用的核心文件：改动前先在共享任务里声明，由 `lead` 协调顺序，避免并行覆盖。
+
+## 工作流程
+
+1. 任务在共享任务板（team task board）上创建，带 `write_scopes`（相对工作区根的路径前缀）与验收标准。
+2. 成员先 `list`/`get`，用最新 revision `claim`，完成工作后 `complete`；阻塞或范围变化时通知 `lead`。
+3. 写代码前先 `read` 目标文件；跨文件改动优先 `apply_patch`；不格式化、不重命名自己作用域之外的文件。
+4. 构建/测试使用 `C:\Users\15793\.cargo\bin\cargo.exe`（`cargo` 不在默认 PATH 中，必要时把该目录加入 `$env:PATH`）。
+   共享 `target/` 目录，cargo 会自行加锁；测试请使用脚本里的随机端口，避免固定端口冲突。
+5. 约定：任何协议/传输改动同时提交实现、测试与文档更新；不能静默降级，配置不支持要在 `check` 阶段明确报错。
+6. 提交由 `lead` 统一执行（或经 `lead` 明确授权后由任务负责人提交），提交信息沿用仓库风格（`Area: summary`）。
+7. 完成后向 `lead` 汇报：改动文件、测试命令与结果、未决问题。独立评审由不负责该改动的成员执行。
+
+## 当前状态速览
+
+- v0.1.1 已发布；主线 `main` 已合并 P1–P4 与多轮审计修复（见 `git log` 与 `README.md`）。
+- 已知缺口见 `README.md`「未实现与已知限制」与 `docs/ROADMAP.md` §10 未勾选项：
+  依赖审计（cargo-deny/audit）、fuzz 目标、Metrics 导出、`policy` 其余超时、DNS/FakeDNS/observatory/reverse/WireGuard/ECH 等。

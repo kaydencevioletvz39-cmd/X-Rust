@@ -13,6 +13,11 @@ use tokio::net::TcpStream;
 pub const PATH_STATS_GET: &str = "/xray.app.stats.command.StatsService/GetStats";
 pub const PATH_STATS_QUERY: &str = "/xray.app.stats.command.StatsService/QueryStats";
 pub const PATH_STATS_SYS: &str = "/xray.app.stats.command.StatsService/GetSysStats";
+pub const PATH_STATS_ONLINE: &str = "/xray.app.stats.command.StatsService/GetStatsOnline";
+pub const PATH_STATS_ONLINE_IP_LIST: &str =
+    "/xray.app.stats.command.StatsService/GetStatsOnlineIpList";
+pub const PATH_ALL_ONLINE_USERS: &str = "/xray.app.stats.command.StatsService/GetAllOnlineUsers";
+pub const PATH_USERS_STATS: &str = "/xray.app.stats.command.StatsService/GetUsersStats";
 pub const PATH_ALTER_INBOUND: &str = "/xray.app.proxyman.command.HandlerService/AlterInbound";
 pub const PATH_RESTART_LOGGER: &str = "/xray.app.log.command.LoggerService/RestartLogger";
 
@@ -173,6 +178,99 @@ pub async fn stats_sys(server: &str) -> Result<u32> {
         bail!("GetSysStats returned no message");
     };
     proto::decode_sys_stats_uptime(message).context("decode SysStatsResponse")
+}
+
+/// `x-rust api statsonline <email>`: number of unique online IPs for a user.
+pub async fn stats_online(server: &str, email: &str) -> Result<u64> {
+    let name = crate::stats::user_online(email);
+    let request = proto::encode_get_stats_request(&name, false);
+    let reply = call(server, PATH_STATS_ONLINE, &request).await?;
+    reply.ensure_ok()?;
+    let Some(message) = reply.messages.first() else {
+        bail!("GetStatsOnline returned no message");
+    };
+    let stats = proto::decode_stat_response(message).context("decode GetStatsOnline response")?;
+    Ok(stats.first().map(|(_, value)| *value).unwrap_or(0))
+}
+
+/// `x-rust api statsonlineiplist <email>`: online IPs with last-seen times.
+pub async fn stats_online_ip_list(server: &str, email: &str) -> Result<Vec<(String, i64)>> {
+    let name = crate::stats::user_online(email);
+    let request = proto::encode_get_stats_request(&name, false);
+    let reply = call(server, PATH_STATS_ONLINE_IP_LIST, &request).await?;
+    reply.ensure_ok()?;
+    let Some(message) = reply.messages.first() else {
+        bail!("GetStatsOnlineIpList returned no message");
+    };
+    let mut reader = proto::Reader::new(message);
+    let mut ips = Vec::new();
+    while let Some((field, wire)) = reader.next_field().context("decode online IP list")? {
+        if field != 2 {
+            continue;
+        }
+        let proto::WireValue::Bytes(entry) = wire else {
+            continue;
+        };
+        let mut ip = String::new();
+        let mut last_seen = 0i64;
+        let mut inner = proto::Reader::new(entry);
+        while let Some((field, wire)) = inner.next_field().context("decode online IP entry")? {
+            match (field, wire) {
+                (1, proto::WireValue::Bytes(bytes)) => {
+                    ip = String::from_utf8_lossy(bytes).into_owned();
+                }
+                (2, proto::WireValue::Varint(v)) => last_seen = v as i64,
+                _ => {}
+            }
+        }
+        ips.push((ip, last_seen));
+    }
+    ips.sort();
+    Ok(ips)
+}
+
+/// `x-rust api onlineusers`: users with at least one online IP.
+pub async fn all_online_users(server: &str) -> Result<Vec<String>> {
+    let reply = call(server, PATH_ALL_ONLINE_USERS, &[]).await?;
+    reply.ensure_ok()?;
+    let Some(message) = reply.messages.first() else {
+        bail!("GetAllOnlineUsers returned no message");
+    };
+    let mut users = Vec::new();
+    let mut reader = proto::Reader::new(message);
+    while let Some((field, wire)) = reader.next_field().context("decode online users")? {
+        if field == 1 {
+            if let proto::WireValue::Bytes(bytes) = wire {
+                users.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+    }
+    users.sort();
+    Ok(users)
+}
+
+/// `x-rust api usersstats [--include-traffic] [--reset]`: online users with
+/// their IPs and (optionally) traffic counters.
+pub async fn users_stats(
+    server: &str,
+    include_traffic: bool,
+    reset: bool,
+) -> Result<Vec<proto::UserStatEntry>> {
+    let mut request = Vec::new();
+    if include_traffic {
+        proto::write_varint_field(1, 1, &mut request);
+    }
+    if reset {
+        proto::write_varint_field(2, 1, &mut request);
+    }
+    let reply = call(server, PATH_USERS_STATS, &request).await?;
+    reply.ensure_ok()?;
+    let Some(message) = reply.messages.first() else {
+        bail!("GetUsersStats returned no message");
+    };
+    let mut users = proto::decode_users_stats_response(message).context("decode GetUsersStats")?;
+    users.sort_by(|a, b| a.email.cmp(&b.email));
+    Ok(users)
 }
 
 /// `x-rust api restartlogger`

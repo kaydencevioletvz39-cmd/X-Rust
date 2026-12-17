@@ -5,6 +5,7 @@ use crate::stream::BoxStream;
 use crate::transport::{ech, fingerprint};
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -14,8 +15,6 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -433,21 +432,18 @@ fn load_cert_material(
             cert: cert_path,
             key: key_path,
         } => {
-            let cert_file =
-                File::open(cert_path).with_context(|| format!("open certificate {cert_path}"))?;
-            let certs: Vec<CertificateDer<'static>> =
-                rustls_pemfile::certs(&mut BufReader::new(cert_file))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .context("parse certificate PEM")?;
+            let cert_pem = std::fs::read(cert_path)
+                .with_context(|| format!("open certificate {cert_path}"))?;
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("parse certificate PEM")?;
             if certs.is_empty() {
                 bail!("no certificates found in {cert_path}");
             }
-            let key_file =
-                File::open(key_path).with_context(|| format!("open private key {key_path}"))?;
-            let key: PrivateKeyDer<'static> =
-                rustls_pemfile::private_key(&mut BufReader::new(key_file))
-                    .context("parse private key PEM")?
-                    .context("no private key found in keyFile")?;
+            let key_pem =
+                std::fs::read(key_path).with_context(|| format!("open private key {key_path}"))?;
+            let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_pem)
+                .context("no private key found in keyFile")?;
             Ok((certs, key))
         }
         CertMaterial::Inline {
@@ -456,17 +452,15 @@ fn load_cert_material(
         } => {
             let cert_text = cert_pem.join("\n");
             let certs: Vec<CertificateDer<'static>> =
-                rustls_pemfile::certs(&mut BufReader::new(cert_text.as_bytes()))
+                CertificateDer::pem_slice_iter(cert_text.as_bytes())
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .context("parse inline certificate PEM")?;
             if certs.is_empty() {
                 bail!("no certificates found in tlsSettings.certificates[].certificate");
             }
             let key_text = key_pem.join("\n");
-            let key: PrivateKeyDer<'static> =
-                rustls_pemfile::private_key(&mut BufReader::new(key_text.as_bytes()))
-                    .context("parse inline private key PEM")?
-                    .context("no private key found in tlsSettings.certificates[].key")?;
+            let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(key_text.as_bytes())
+                .context("no private key found in tlsSettings.certificates[].key")?;
             Ok((certs, key))
         }
     }
@@ -1120,10 +1114,9 @@ mod tests {
     fn reject_unknown_sni_matches_certificate_dns_names() {
         let dir = fixture_dir();
         let pem = std::fs::read(dir.join("localhost.crt")).unwrap();
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(&pem[..]))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap();
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
         let names = fingerprint::certificate_dns_names(certs[0].as_ref());
         assert!(names.iter().any(|n| n == "localhost"), "{names:?}");
         assert!(fingerprint::sni_matches(&names, "localhost"));
@@ -1196,10 +1189,9 @@ mod tests {
         // With a matching pin the handshake succeeds.
         let dir = fixture_dir();
         let pem = std::fs::read(dir.join("localhost.crt")).unwrap();
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(&pem[..]))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap();
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
         let pin = hex::encode(Sha256::digest(certs[0].as_ref()));
         let pinned = build_client_config(
             &TlsSettings {

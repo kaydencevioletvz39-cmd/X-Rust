@@ -116,7 +116,17 @@ async fn start(cfg: Value) -> Result<(Arc<Instance>, x_rust::core::Running)> {
 async fn access_log_and_traffic_counters_on_a_real_connection() -> Result<()> {
     let dir = temp_dir("accesslog-e2e");
     let access = dir.join("access.log");
-    let (instance, running) = start(config_with_logs(Some(&access), None, None)).await?;
+    // Xray's zero-valued stats switches: inbound/outbound tag counters are
+    // only maintained when policy.system enables them.
+    let (instance, running) = start(config_with_logs(
+        Some(&access),
+        None,
+        Some(json!({"system": {
+            "statsInboundUplink": true, "statsInboundDownlink": true,
+            "statsOutboundUplink": true, "statsOutboundDownlink": true
+        }})),
+    ))
+    .await?;
     let proxy = running.addrs[0];
     let echo = echo_server().await?;
 
@@ -266,7 +276,8 @@ async fn api_inbound_serves_stats_and_restarts_logs() -> Result<()> {
             "services": ["HandlerService", "LoggerService", "StatsService"]
         },
         "stats": {},
-        "policy": {"levels": {"0": {"connIdle": 60, "statsUserUplink": true, "statsUserDownlink": true}}},
+        "policy": {"levels": {"0": {"connIdle": 60, "statsUserUplink": true, "statsUserDownlink": true}},
+                   "system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}},
         "inbounds": [
             {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1"}},
             {"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}
@@ -776,7 +787,8 @@ async fn start_user_rig(
     let server_cfg: x_rust::Config = serde_json::from_value(json!({
         "log": {"loglevel": "warning", "access": access.to_string_lossy()},
         "stats": {},
-        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+        "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
+                   "system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}},
         "inbounds": [inbounds],
         "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
     }))?;
@@ -2161,4 +2173,526 @@ async fn udp_traffic_is_attributed_to_the_user() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P5: statsUserOnline (online IP maps + StatsService online RPCs) and the
+// metrics expvar exporter.
+// ---------------------------------------------------------------------------
+
+/// A non-loopback local IPv4 address usable as a server bind address. The
+/// online map ignores loopback sources (like Xray), so the online tests bind
+/// a VLESS inbound on this address and connect to it from the same machine.
+fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Sends a minimal HTTP/1.1 request to the metrics listener and returns the
+/// raw response bytes.
+async fn metrics_get(addr: std::net::SocketAddr, path: &str) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: metrics\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await??;
+    Ok(response)
+}
+
+#[test]
+fn metrics_configuration_is_validated() -> Result<()> {
+    fn cfg(metrics: Value) -> Value {
+        json!({
+            "log": {"loglevel": "warning"},
+            "metrics": metrics,
+            "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        })
+    }
+    fn build(value: Value) -> Result<Instance> {
+        let parsed: x_rust::Config = serde_json::from_value(value)?;
+        Instance::from_config(parsed)
+    }
+    // Both tag and listen empty -> rejected like Xray's "Metrics must have a
+    // tag or listen address."
+    let err = build(cfg(json!({})))
+        .err()
+        .context("empty metrics section must be rejected")?;
+    assert!(format!("{err:#}").contains("tag or listen"), "{err:#}");
+    // listen only: the tag defaults to "Metrics" and becomes an outbound tag.
+    let instance = build(cfg(json!({"listen": "127.0.0.1:0"})))?;
+    assert_eq!(instance.metrics_tag(), Some("Metrics"));
+    assert!(instance.metrics_listen_enabled());
+    assert!(instance.outbound_tags().contains(&"Metrics"));
+    // tag only: accepted, no listener.
+    let instance = build(cfg(json!({"tag": "metrics-tag"})))?;
+    assert_eq!(instance.metrics_tag(), Some("metrics-tag"));
+    assert!(!instance.metrics_listen_enabled());
+    // A tag colliding with an existing outbound or inbound is rejected.
+    assert!(build(cfg(json!({"tag": "direct"}))).is_err());
+    assert!(build(cfg(json!({"tag": "local"}))).is_err());
+    // A malformed listen address is rejected at load time.
+    assert!(build(cfg(json!({"listen": "not-an-address"}))).is_err());
+    assert!(build(cfg(json!({"listen": "127.0.0.1"}))).is_err());
+
+    // A routing rule can target the metrics tag (it is a registered outbound).
+    let instance = build(json!({
+        "log": {"loglevel": "warning"},
+        "metrics": {"tag": "Metrics"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["local"], "outboundTag": "Metrics"}]}
+    }))?;
+    assert!(instance.outbound_tags().contains(&"Metrics"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_listener_serves_expvar_stats() -> Result<()> {
+    let echo = echo_server().await?;
+    let cfg = json!({
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "policy": {
+            "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
+            "system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}
+        },
+        "metrics": {"tag": "metrics-out", "listen": "127.0.0.1:0"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    });
+    let (_, running) = start(cfg).await?;
+    let metrics_addr = running.metrics_addr.context("metrics listener address")?;
+    let proxy = running.addrs[0];
+
+    // Before any traffic the three stats groups exist and are empty.
+    let response = metrics_get(metrics_addr, "/debug/vars").await?;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{text}"
+    );
+    let body = text
+        .split("\r\n\r\n")
+        .nth(1)
+        .context("metrics response body")?
+        .to_owned();
+    let json: Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        json["stats"],
+        json!({"inbound": {}, "outbound": {}, "user": {}})
+    );
+    assert!(json["cmdline"].is_array());
+    assert!(json["observatory"].is_null());
+
+    // Drive one connection, then the counters appear under the same groups
+    // as Xray's /debug/vars.
+    let payload = vec![9u8; 4096];
+    let mut stream = socks_connect(proxy, echo).await?;
+    stream.write_all(&payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).await?;
+    drop(stream);
+    // Poll briefly: the relay tasks finish asynchronously.
+    let mut json = Value::Null;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = metrics_get(metrics_addr, "/debug/vars").await?;
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+        json = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if json["stats"]["inbound"]["local"]["uplink"]
+            .as_u64()
+            .unwrap_or(0)
+            >= payload.len() as u64
+        {
+            break;
+        }
+    }
+    assert_eq!(json["stats"]["inbound"]["local"]["uplink"], payload.len());
+    assert_eq!(json["stats"]["inbound"]["local"]["downlink"], payload.len());
+    assert_eq!(json["stats"]["outbound"]["direct"]["uplink"], payload.len());
+    assert_eq!(
+        json["stats"]["outbound"]["direct"]["downlink"],
+        payload.len()
+    );
+    // SOCKS inbound has no email: the user group stays empty.
+    assert_eq!(json["stats"]["user"], json!({}));
+
+    // Unknown paths are 404; non-GET is 405.
+    let missing = String::from_utf8_lossy(&metrics_get(metrics_addr, "/nope").await?).into_owned();
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    let post = tokio::net::TcpStream::connect(metrics_addr).await?;
+    let (mut reader, mut writer) = post.into_split();
+    writer
+        .write_all(b"POST /debug/vars HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut response)).await??;
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 405"));
+
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_outbound_tag_serves_expvar_over_routed_stream() -> Result<()> {
+    // A SOCKS inbound whose connections are routed to the `metrics` tag gets
+    // the expvar JSON back over the proxied TCP stream (Xray's tag outbound
+    // semantics), without any listener.
+    let cfg = json!({
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "policy": {"system": {"statsInboundUplink": true, "statsInboundDownlink": true}},
+        "metrics": {"tag": "metrics-tag"},
+        "inbounds": [{"tag": "local", "listen": "127.0.0.1", "port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["local"], "outboundTag": "metrics-tag"}]}
+    });
+    let (_, running) = start(cfg).await?;
+    assert!(running.metrics_addr.is_none());
+    let proxy = running.addrs[0];
+    // The target is routed to the metrics tag regardless of its address.
+    let echo = echo_server().await?;
+    let mut stream = socks_connect(proxy, echo).await?;
+    stream
+        .write_all(b"GET /debug/vars HTTP/1.1\r\nHost: Metrics\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await??;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    let body = text.split("\r\n\r\n").nth(1).context("expvar body")?;
+    let json: Value = serde_json::from_str(body)?;
+    assert!(json["stats"]["inbound"].is_object());
+    // The metrics connection itself is counted as inbound traffic (uplink
+    // bytes of the request), like Xray counts the in-tag's own traffic.
+    assert!(
+        json["stats"]["inbound"]["local"]["uplink"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    running.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stats_user_online_tracks_active_sessions_per_ip() -> Result<()> {
+    let Some(local_ip) = non_loopback_local_ip() else {
+        eprintln!("skipping stats_user_online test: no non-loopback local IPv4 address");
+        return Ok(());
+    };
+    let echo = echo_server().await?;
+    let cfg = json!({
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "api": {"tag": "api", "services": ["StatsService"]},
+        "policy": {"levels": {"0": {"statsUserOnline": true}}},
+        "inbounds": [
+            {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {}},
+            {"tag": "vless-in", "listen": local_ip.to_string(), "port": 0, "protocol": "vless",
+             "settings": {"clients": [{"id": USER_A_UUID, "email": USER_A}], "decryption": "none"},
+             "streamSettings": {"network": "tcp"}}
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    });
+    let (_, server) = start(cfg).await?;
+    let api_port = server.addrs[0].port();
+    let vless_port = server.addrs[1].port();
+    let name = x_rust::stats::user_online(USER_A);
+    let get_online = |name: String| async move {
+        grpc_call(
+            api_port,
+            "/xray.app.stats.command.StatsService/GetStatsOnline",
+            &proto_string(1, &name),
+        )
+        .await
+    };
+
+    // Before any session the online map does not exist -> NOT_FOUND.
+    let (status, _) = get_online(name.clone()).await?;
+    assert_eq!(status, 5, "unknown online map must be NOT_FOUND");
+
+    // Open two VLESS sessions from the non-loopback source IP. Each session is
+    // one TCP connection to the VLESS inbound carrying real proxy traffic.
+    let target = x_rust::address::Target::new(x_rust::address::Address::Ip(echo.ip()), echo.port());
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(std::net::SocketAddr::new(local_ip, 0))?;
+        let tcp = socket
+            .connect(std::net::SocketAddr::new(local_ip, vless_port))
+            .await?;
+        let mut stream = x_rust::protocol::vless::connect(
+            x_rust::stream::boxed(tcp),
+            user_a_uuid_bytes(),
+            &target,
+        )
+        .await?;
+        stream.write_all(b"hello-online").await?;
+        let mut got = [0u8; 12];
+        stream.read_exact(&mut got).await?;
+        sessions.push(stream);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let count = loop {
+        let (status, replies) = get_online(name.clone()).await?;
+        if status == 0 {
+            let reply = replies.first().context("GetStatsOnline reply")?;
+            if let Some(value) = decode_single_stat(reply) {
+                break value;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("online count never reached 2 (last status {status})");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Two sessions from the same IP are one unique online IP (refcount 2),
+    // exactly like Xray's OnlineMap.
+    assert_eq!(
+        count, 1,
+        "two sessions from one IP must count as one unique online IP"
+    );
+
+    // Online IP list reports the source IP with a last-seen timestamp.
+    let (status, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetStatsOnlineIpList",
+        &proto_string(1, &name),
+    )
+    .await?;
+    assert_eq!(status, 0);
+    let reply = replies.first().context("GetStatsOnlineIpList reply")?;
+    let listed = decode_online_ip_list(reply);
+    assert_eq!(listed.len(), 1, "one unique online IP expected: {listed:?}");
+    assert_eq!(listed[0].0, local_ip.to_string());
+    assert!(listed[0].1 > 0, "last_seen timestamp must be set");
+
+    // GetAllOnlineUsers lists the user while sessions are active.
+    let (status, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetAllOnlineUsers",
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 0);
+    let users = decode_string_list(replies.first().context("GetAllOnlineUsers reply")?);
+    // Xray's GetAllOnlineUsers returns the online-map names, i.e.
+    // `user>>>{email}>>>online` (app/stats/stats.go GetAllOnlineUsers).
+    assert_eq!(users, vec![name.clone()]);
+
+    // GetUsersStats reports the user's IPs, with traffic when requested.
+    let mut stats_request = Vec::new();
+    stats_request.extend_from_slice(&proto_varint(1, 1)); // include_traffic
+    let (status, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetUsersStats",
+        &stats_request,
+    )
+    .await?;
+    assert_eq!(status, 0);
+    let users = x_rust::api::proto::decode_users_stats_response(
+        replies.first().context("GetUsersStats reply")?,
+    )?;
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert_eq!(users[0].email, USER_A);
+    assert_eq!(users[0].ips.len(), 1);
+    assert_eq!(users[0].ips[0].0, local_ip.to_string());
+
+    // Close every session: the online map empties and the user disappears.
+    for stream in sessions {
+        drop(stream);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, replies) = get_online(name.clone()).await?;
+        let count = if status == 0 {
+            replies
+                .first()
+                .and_then(|r| decode_single_stat(r))
+                .unwrap_or(99)
+        } else {
+            99
+        };
+        if count == 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("online count never returned to 0 (last {count})");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetAllOnlineUsers",
+        &[],
+    )
+    .await?;
+    assert!(decode_string_list(replies.first().context("GetAllOnlineUsers reply")?).is_empty());
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_user_online_ignores_loopback_sources_and_is_off_by_default() -> Result<()> {
+    // statsUserOnline enabled: loopback sources are ignored, like Xray.
+    let cfg = json!({
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "api": {"tag": "api", "services": ["StatsService"]},
+        "policy": {"levels": {"0": {"statsUserOnline": true}}},
+        "inbounds": [
+            {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {}},
+            {"tag": "vless-in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+             "settings": {"clients": [{"id": USER_A_UUID, "email": USER_A}], "decryption": "none"},
+             "streamSettings": {"network": "tcp"}}
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    });
+    let (_, server) = start(cfg).await?;
+    let api_port = server.addrs[0].port();
+    let vless_port = server.addrs[1].port();
+    let name = x_rust::stats::user_online(USER_A);
+    let target = x_rust::address::Target::new(
+        x_rust::address::Address::Ip("127.0.0.1".parse()?),
+        vless_port,
+    );
+    // A loopback session is active...
+    let tcp = TcpStream::connect(("127.0.0.1", vless_port)).await?;
+    let mut stream =
+        x_rust::protocol::vless::connect(x_rust::stream::boxed(tcp), user_a_uuid_bytes(), &target)
+            .await?;
+    stream.write_all(b"loopback").await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // ...but loopback never shows up as an online IP: the map is registered
+    // (Xray's GetOrRegisterOnlineMap) with a count of zero, and the user is
+    // absent from GetAllOnlineUsers.
+    let (status, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetStatsOnline",
+        &proto_string(1, &name),
+    )
+    .await?;
+    assert_eq!(status, 0, "loopback sources must not be tracked");
+    assert_eq!(
+        replies.first().and_then(|r| decode_single_stat(r)),
+        Some(0),
+        "loopback source must not increase the online count"
+    );
+    let (status, replies) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetAllOnlineUsers",
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 0);
+    assert!(decode_string_list(replies.first().context("GetAllOnlineUsers reply")?).is_empty());
+    drop(stream);
+    server.shutdown().await;
+
+    // Without policy.statsUserOnline the built-in Xray default applies: no
+    // online tracking at all even for a non-loopback source.
+    let Some(local_ip) = non_loopback_local_ip() else {
+        return Ok(());
+    };
+    let cfg = json!({
+        "log": {"loglevel": "warning"},
+        "stats": {},
+        "api": {"tag": "api", "services": ["StatsService"]},
+        "inbounds": [
+            {"tag": "api", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door", "settings": {}},
+            {"tag": "vless-in", "listen": local_ip.to_string(), "port": 0, "protocol": "vless",
+             "settings": {"clients": [{"id": USER_A_UUID, "email": USER_A}], "decryption": "none"},
+             "streamSettings": {"network": "tcp"}}
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+    });
+    let (_, server) = start(cfg).await?;
+    let api_port = server.addrs[0].port();
+    let vless_port = server.addrs[1].port();
+    let echo = echo_server().await?;
+    let target = x_rust::address::Target::new(x_rust::address::Address::Ip(echo.ip()), echo.port());
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(std::net::SocketAddr::new(local_ip, 0))?;
+    let tcp = socket
+        .connect(std::net::SocketAddr::new(local_ip, vless_port))
+        .await?;
+    let mut stream =
+        x_rust::protocol::vless::connect(x_rust::stream::boxed(tcp), user_a_uuid_bytes(), &target)
+            .await?;
+    stream.write_all(b"disabled").await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, _) = grpc_call(
+        api_port,
+        "/xray.app.stats.command.StatsService/GetStatsOnline",
+        &proto_string(1, &name),
+    )
+    .await?;
+    assert_eq!(status, 5, "statsUserOnline defaults to false like Xray");
+    drop(stream);
+    server.shutdown().await;
+    Ok(())
+}
+
+/// The UUID bytes of the `USER_A` test account.
+fn user_a_uuid_bytes() -> [u8; 16] {
+    x_rust::protocol::vless::parse_uuid(USER_A_UUID).expect("USER_A_UUID is a valid UUID")
+}
+
+/// Decodes a `GetStatsResponse`/`GetStatsOnline` reply into its counter value.
+fn decode_single_stat(message: &[u8]) -> Option<u64> {
+    let stats = x_rust::api::proto::decode_stat_response(message).ok()?;
+    let (_, value) = stats.first()?;
+    Some(*value)
+}
+
+/// Decodes a `GetStatsOnlineIpListResponse` into `(ip, last_seen)` pairs.
+fn decode_online_ip_list(message: &[u8]) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    let mut reader = x_rust::api::proto::Reader::new(message);
+    while let Ok(Some((field, wire))) = reader.next_field() {
+        if field != 2 {
+            continue;
+        }
+        let x_rust::api::proto::WireValue::Bytes(entry) = wire else {
+            continue;
+        };
+        let mut ip = String::new();
+        let mut last_seen = 0i64;
+        let mut inner = x_rust::api::proto::Reader::new(entry);
+        while let Ok(Some((field, wire))) = inner.next_field() {
+            match (field, wire) {
+                (1, x_rust::api::proto::WireValue::Bytes(bytes)) => {
+                    ip = String::from_utf8_lossy(bytes).into_owned();
+                }
+                (2, x_rust::api::proto::WireValue::Varint(v)) => last_seen = v as i64,
+                _ => {}
+            }
+        }
+        out.push((ip, last_seen));
+    }
+    out
+}
+
+/// Decodes a repeated `string` field 1 message into a list.
+fn decode_string_list(message: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut reader = x_rust::api::proto::Reader::new(message);
+    while let Ok(Some((field, wire))) = reader.next_field() {
+        if field == 1 {
+            if let x_rust::api::proto::WireValue::Bytes(bytes) = wire {
+                out.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+    }
+    out
 }

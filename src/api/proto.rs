@@ -244,6 +244,151 @@ pub fn encode_sys_stats_response(uptime_seconds: u32) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Online-user StatsService extensions (Xray-core v26 command.proto)
+// ---------------------------------------------------------------------------
+
+/// `GetStatsOnlineIpListResponse { string name = 1; map<string, int64> ips = 2; }`
+///
+/// The `ips` map is encoded as repeated map entries `{ key = 1, value = 2 }`
+/// (protobuf map wire format). Entries are emitted sorted by IP for a
+/// deterministic reply.
+pub fn encode_online_ip_list_response(name: &str, ips: &[(String, i64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_string_field(1, name, &mut out);
+    let mut sorted: Vec<&(String, i64)> = ips.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    for (ip, last_seen) in sorted {
+        let mut entry = Vec::new();
+        write_string_field(1, ip, &mut entry);
+        if *last_seen != 0 {
+            write_varint_field(2, *last_seen as u64, &mut entry);
+        }
+        write_bytes_field(2, &entry, &mut out);
+    }
+    out
+}
+
+/// `GetAllOnlineUsersResponse { repeated string users = 1; }`
+pub fn encode_all_online_users_response(users: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for user in users {
+        write_string_field(1, user, &mut out);
+    }
+    out
+}
+
+/// `GetUsersStatsRequest { bool include_traffic = 1; bool reset = 2; }`
+pub fn decode_get_users_stats_request(data: &[u8]) -> Result<(bool, bool)> {
+    let mut include_traffic = false;
+    let mut reset = false;
+    let mut reader = Reader::new(data);
+    while let Some((field, value)) = reader.next_field()? {
+        match (field, value) {
+            (1, WireValue::Varint(v)) => include_traffic = v != 0,
+            (2, WireValue::Varint(v)) => reset = v != 0,
+            _ => {}
+        }
+    }
+    Ok((include_traffic, reset))
+}
+
+/// One `UserStat { string email = 1; repeated OnlineIPEntry ips = 2;
+/// TrafficUserStat traffic = 3; }` decoded from a reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserStatEntry {
+    pub email: String,
+    pub ips: Vec<(String, i64)>,
+    pub uplink: u64,
+    pub downlink: u64,
+}
+
+/// `GetUsersStatsResponse { repeated UserStat users = 1; }`
+pub fn decode_users_stats_response(data: &[u8]) -> Result<Vec<UserStatEntry>> {
+    let mut users = Vec::new();
+    let mut reader = Reader::new(data);
+    while let Some((field, wire)) = reader.next_field()? {
+        if field != 1 {
+            continue;
+        }
+        let WireValue::Bytes(user) = wire else {
+            continue;
+        };
+        let mut entry = UserStatEntry::default();
+        let mut inner = Reader::new(user);
+        while let Some((field, wire)) = inner.next_field()? {
+            match (field, wire) {
+                (1, WireValue::Bytes(bytes)) => {
+                    entry.email = String::from_utf8_lossy(bytes).into_owned();
+                }
+                (2, WireValue::Bytes(ip_bytes)) => {
+                    let mut ip = String::new();
+                    let mut last_seen = 0i64;
+                    let mut ip_reader = Reader::new(ip_bytes);
+                    while let Some((field, wire)) = ip_reader.next_field()? {
+                        match (field, wire) {
+                            (1, WireValue::Bytes(bytes)) => {
+                                ip = String::from_utf8_lossy(bytes).into_owned();
+                            }
+                            (2, WireValue::Varint(v)) => last_seen = v as i64,
+                            _ => {}
+                        }
+                    }
+                    entry.ips.push((ip, last_seen));
+                }
+                (3, WireValue::Bytes(traffic)) => {
+                    let mut traffic_reader = Reader::new(traffic);
+                    while let Some((field, wire)) = traffic_reader.next_field()? {
+                        match (field, wire) {
+                            (1, WireValue::Varint(v)) => entry.uplink = v,
+                            (2, WireValue::Varint(v)) => entry.downlink = v,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        users.push(entry);
+    }
+    Ok(users)
+}
+
+/// Encodes `GetUsersStatsResponse`. `Traffic` is only present when
+/// `include_traffic` is true (Xray's `GetUsersStatsRequest.include_traffic`).
+pub fn encode_users_stats_response(
+    users: &[crate::stats::UserOnlineStat],
+    include_traffic: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for user in users {
+        let mut body = Vec::new();
+        write_string_field(1, &user.email, &mut body);
+        for ip in &user.ips {
+            let mut entry = Vec::new();
+            write_string_field(1, &ip.ip, &mut entry);
+            if ip.last_seen != 0 {
+                write_varint_field(2, ip.last_seen as u64, &mut entry);
+            }
+            write_bytes_field(2, &entry, &mut body);
+        }
+        if include_traffic {
+            let mut traffic = Vec::new();
+            if user.uplink != 0 {
+                write_varint_field(1, user.uplink, &mut traffic);
+            }
+            if user.downlink != 0 {
+                write_varint_field(2, user.downlink, &mut traffic);
+            }
+            // Xray always sets Traffic when include_traffic is true, even
+            // when both counters are zero (an empty TrafficUserStat).
+            write_bytes_field(3, &traffic, &mut body);
+        }
+        write_bytes_field(1, &body, &mut out);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Request encoders and response decoders used by the `x-rust api` CLI
 // ---------------------------------------------------------------------------
 

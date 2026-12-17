@@ -1,0 +1,83 @@
+# cargo-fuzz harness for the pure parser entry points of X-Rust.
+#
+# This is an independent workspace on purpose: the main `x-rust` package (and
+# its CI build / `cargo deny` graph) never builds `fuzz/`. The fuzz targets
+# depend on the library under test by path, through the shared harness crate
+# in `harness/` that contains every target body (and the deterministic
+# `fuzz_smoke` binary). Keeping the bodies in that dependency-free crate is
+# what lets the same code run under libFuzzer here and under a plain stable
+# toolchain (including Windows, where libFuzzer's sanitizer runtimes are not
+# available) without touching `src/`.
+#
+#   cargo +nightly fuzz list
+#   cargo +nightly fuzz run sniff -- -max_total_time=20
+#
+# On Linux/macOS the first `cargo fuzz build` needs a C++11 compiler and a
+# nightly toolchain (`rustup toolchain install nightly`).
+
+[package]
+name = "x-rust-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+# `harness/` is a member of this (fuzz-only) workspace: it is a path
+# dependency of the libFuzzer binaries and carries the `fuzz_smoke` binary.
+# Neither this workspace nor its lockfile is reachable from the main package.
+members = [".", "harness"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+x-rust-fuzz-harness = { path = "harness" }
+
+[[bin]]
+name = "sniff"
+path = "fuzz_targets/sniff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_framing"
+path = "fuzz_targets/http_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_authority"
+path = "fuzz_targets/http_authority.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "address_targets"
+path = "fuzz_targets/address_targets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_read_frame"
+path = "fuzz_targets/mux_read_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vless_enc_parse"
+path = "fuzz_targets/vless_enc_parse.rs"
+test = false
+doc = false
+bench = false
+
+# cargo-fuzz builds with debug assertions and overflow checks on; keep a plain
+# release build of this crate equally strict.
+[profile.release]
+debug-assertions = true
+overflow-checks = true

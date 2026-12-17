@@ -127,3 +127,109 @@ jobs:
           name: xray-interop-report
           path: target/xray-interop.json
           if-no-files-found: ignore
+
+  # Dependency policy gate: RustSec advisories (vulnerabilities, unmaintained,
+  # unsound, yanked), licence allow-list, bans and registry sources as defined
+  # in the repository-root deny.toml, plus an independent cargo-audit pass.
+  # Both tools are pinned to the versions the policy was validated with locally
+  # (cargo-deny 0.22.3, cargo-audit 0.23.0) and installed from their GitHub
+  # release assets. Both read the committed Cargo.lock as-is.
+  audit:
+    name: Dependency audit (cargo-deny + cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+          fallback: none
+      - name: Tool versions
+        run: |
+          cargo deny --version
+          cargo audit --version
+      - name: cargo deny check (advisories, bans, licenses, sources)
+        run: cargo deny --color never check
+      # cargo-audit 0.23 exits non-zero on vulnerabilities by default; --deny
+      # warnings additionally fails on unmaintained/unsound/yanked warnings,
+      # matching the fail-closed `[advisories]` section of deny.toml.
+      - name: cargo audit (RustSec advisory database)
+        run: cargo audit --color never --deny warnings
+
+  # Portable, deterministic parser smoke: the same harness bodies the libFuzzer
+  # targets call, driven by a fixed-seed PRNG (50 000 inputs per target, six
+  # targets). Stable Rust, every platform, no sanitizer runtimes; takes a few
+  # seconds. `--locked` pins the dependency resolution committed as
+  # fuzz/Cargo.lock.
+  fuzz-smoke:
+    name: Parser fuzz smoke (deterministic, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The harness is a member of the `fuzz/` workspace, so its artifacts are
+      # written to fuzz/target (not to the repository-root target/).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+      - name: Build smoke harness (debug assertions and overflow checks on)
+        run: cargo build --locked --release --manifest-path fuzz/harness/Cargo.toml --bin fuzz_smoke
+      - name: Run 50 000 inputs per target
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="fuzz-smoke-${{ runner.os }}"
+          mkdir -p "$out"
+          bin="fuzz/target/release/fuzz_smoke"
+          if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
+          "$bin" --runs 50000 --seed 0x5852555354000001 --json "$out/summary.json" --verbose
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-smoke-${{ runner.os }}
+          path: fuzz-smoke-${{ runner.os }}/summary.json
+          if-no-files-found: ignore
+
+  # Coverage-guided libFuzzer smoke of the same six targets. Nightly is
+  # required for the sanitizer coverage flags cargo-fuzz passes. Each target
+  # gets a short wall-clock budget (-max_total_time=20 seconds, -runs=200000
+  # cap) so the job stays bounded; crashing inputs are uploaded as artifacts.
+  fuzz:
+    name: cargo-fuzz smoke (libFuzzer, ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+      # cargo-fuzz is not in taiki-e/install-action's prebuilt manifest, so
+      # build the pinned wrapper from crates.io with the stable toolchain.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-fuzz 0.13.2
+        run: cargo install --locked cargo-fuzz --version 0.13.2
+      - name: List fuzz targets
+        run: cargo +nightly fuzz list
+      - name: Fuzz every target (20 seconds each, 200 000 runs cap)
+        run: |
+          set -euo pipefail
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::cargo fuzz run $target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=20 -runs=200000 -max_len=8192 -timeout=10 -print_final_stats=1
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cargo-fuzz-artifacts
+          path: |
+            fuzz/artifacts/
+            fuzz/corpus/
+          if-no-files-found: ignore

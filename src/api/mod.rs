@@ -283,6 +283,12 @@ pub fn dispatch(
         ("StatsService", "GetSysStats") => Ok(vec![proto::encode_sys_stats_response(
             instance.uptime_seconds(),
         )]),
+        ("StatsService", "GetStatsOnline") => stats_online(instance, message),
+        ("StatsService", "GetStatsOnlineIpList") => stats_online_ip_list(instance, message),
+        ("StatsService", "GetAllOnlineUsers") => Ok(vec![proto::encode_all_online_users_response(
+            &instance.stats().online_users(),
+        )]),
+        ("StatsService", "GetUsersStats") => stats_users_stats(instance, message),
         ("HandlerService", "AlterInbound") => handler_alter(instance, message),
         ("LoggerService", "RestartLogger") => {
             instance.logs().reopen();
@@ -318,6 +324,65 @@ fn stats_query(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, Grpc
         .map_err(|e| GrpcError::invalid_argument(format!("{e:#}")))?;
     let values = instance.stats().query(&request.pattern, request.reset);
     Ok(vec![proto::encode_query_stats_response(&values)])
+}
+
+/// `StatsService.GetStatsOnline`: number of unique online IPs for one user
+/// (`user>>>{email}>>>online`), like Xray's `GetOnlineMap(name).Count()`.
+fn stats_online(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, GrpcError> {
+    let request = proto::decode_get_stats_request(message)
+        .map_err(|e| GrpcError::invalid_argument(format!("{e:#}")))?;
+    if request.name.is_empty() {
+        return Err(GrpcError::invalid_argument(
+            "GetStatsOnline requires an online map name",
+        ));
+    }
+    match instance.stats().online_count(&request.name) {
+        Some(count) => Ok(vec![proto::encode_get_stats_response(
+            &request.name,
+            count as u64,
+        )]),
+        None => Err(GrpcError::new(
+            GRPC_NOT_FOUND,
+            format!("online map \"{}\" not found", request.name),
+        )),
+    }
+}
+
+/// `StatsService.GetStatsOnlineIpList`: IP list with last-seen timestamps.
+fn stats_online_ip_list(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, GrpcError> {
+    let request = proto::decode_get_stats_request(message)
+        .map_err(|e| GrpcError::invalid_argument(format!("{e:#}")))?;
+    if request.name.is_empty() {
+        return Err(GrpcError::invalid_argument(
+            "GetStatsOnlineIpList requires an online map name",
+        ));
+    }
+    match instance.stats().online_ip_list(&request.name) {
+        Some(entries) => {
+            let ips: Vec<(String, i64)> =
+                entries.into_iter().map(|e| (e.ip, e.last_seen)).collect();
+            Ok(vec![proto::encode_online_ip_list_response(
+                &request.name,
+                &ips,
+            )])
+        }
+        None => Err(GrpcError::new(
+            GRPC_NOT_FOUND,
+            format!("online map \"{}\" not found", request.name),
+        )),
+    }
+}
+
+/// `StatsService.GetUsersStats`: online users with their IPs and, when
+/// requested, current traffic counters (reset clears them).
+fn stats_users_stats(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, GrpcError> {
+    let (include_traffic, reset) = proto::decode_get_users_stats_request(message)
+        .map_err(|e| GrpcError::invalid_argument(format!("{e:#}")))?;
+    let users = instance.stats().users_stats(include_traffic, reset);
+    Ok(vec![proto::encode_users_stats_response(
+        &users,
+        include_traffic,
+    )])
 }
 
 fn handler_alter(instance: &Instance, message: &[u8]) -> Result<Vec<Vec<u8>>, GrpcError> {
