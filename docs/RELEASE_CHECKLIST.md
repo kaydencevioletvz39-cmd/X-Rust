@@ -4,41 +4,40 @@
 >
 > **图例**：✅ 已完成并可在仓库内/本机复核；⚠️ 部分完成（有证据但未闭环）；⬜ 未完成 / 未验证；➖ 不适用（N/A）或需外部决定。
 >
-> **怎么用**：每次准备发版（预发布 `v0.x` 或正式 `1.0.0`）都从「状态」一列重新核对；✅ 必须有可复现的命令或文件证据，不接受“应该可以”。标「本机」的项只在本次开发机（Windows 11 x64 + Rust 1.100.1）验证过，尚未在 GitHub Actions 上跑过。
+> **怎么用**：每次准备发版（预发布 `v0.x` 或正式 `1.0.0`）都从「状态」一列重新核对；✅ 必须有可复现的命令或文件证据，不接受“应该可以”。标「本机」的项在本次开发机（Windows 11 x64 + Rust 1.100.1）验证过；标「CI」的项在 GitHub Actions 真实 runner（run 49987247616）通过。
 
 ## 0. 当前状态一页纸
 
-**检查单基线**：2026-12-17（Asia/Hong_Kong），`main` @ `74dbec2` + 未提交的 P5 工作树；`Cargo.toml` 版本仍是 `0.1.1`。原始证据在 `tmp/p5/`（未跟踪）。
+**检查单基线**：2026-12-17 15:10（Asia/Hong_Kong）。**v0.2.0 预览版**：P5 硬化改动已提交为 `301d4db`（分支 `feat/p5-hardening`，已推送 `origin/feat/p5-hardening`；`main` 仍为 `v0.1.1` 的 `74dbec2`，尚未合入），版本号 `0.2.0`；发布说明 `docs/release-notes/v0.2.0.md`。原始证据在未跟踪的 `tmp/p5/`、`tmp/review/`。
 
-**两个最终构建**：12:51:43 的 `20B0FA9E…`（12,833,792 字节）含全部 P5 功能改动，性能 / 稳定性 / 互通数字取自它（`tmp/p5/perf-report.md` §9）；13:14:39 的 `00B15A8A…`（12,835,328 字节）仅在此基础上多出 `vless_enc` padding 溢出修复与 2 个回归单测，最终测试计数（lib 226）与重建后的 fuzz 冒烟以它为准，但**未在它上面重跑 bench / interop / stability**。
+**两个本机 release 构建**：12:51:43 的 `20B0FA9E…`（12,833,792 字节）含全部 P5 功能改动，稳定性、本机互通、`bench.py` 与 12:52 那轮基准取自它（`tmp/p5/perf-report.md` §9）；13:14:39 的 `00B15A8A…`（12,835,328 字节）仅多出 `vless_enc` padding 溢出修复与 2 个回归单测，最终测试计数（lib 226）、重建后的 fuzz 冒烟、**新的两轮对等基准、内存/体积与单流诊断**（`tmp/review/perf.md`）取自它；13:14 构建**未重跑稳定性与本机互通**。
 
 | 结论 | 说明 |
 | --- | --- |
-| **1.0 是否可发布** | **否。** 仓库内可完成的 P5 工程项已落地并有本机证据：代码门禁本机全过、依赖审计全绿、fuzz 目标与确定性冒烟完成、对等基准与稳定性冒烟完成、控制面补齐；fuzz 定向探针发现的 `vless_enc` padding 解析整数溢出已由 lead 修复并有回归单测（§5.7）。但 DoD 第 4 条（单流吞吐）未达标、第 5 条的持续 fuzz 与外部评审未完成、第 6 条跨平台 release 未真实构建、第 7 条流程未建立；另有 VLESS 服务端低频卡住的未定位风险。`0.1.x` 可继续作为预览版，P5 改动应作为新的预发布版本（建议 `0.2.0`，因含 `policy` 统计默认值的行为变化）提交并打 tag，而不是 1.0。 |
-| 版本号 | `Cargo.toml` = `0.1.1`；`CHANGELOG.md` 的 `[Unreleased]` 已记录 P5 变更；尚无 `0.2.0` / `1.0.0` 版本条目与 tag。历史 tag：`v0.1.0`、`v0.1.1` |
-| P5 改动是否已提交 | ⬜ 未提交：`src/`（含新增 `src/metrics.rs`）、`tests/`、`scripts/verify_control_plane.py`、`Cargo.toml` / `Cargo.lock`、`.github/workflows/ci.yml` 为工作树修改；`deny.toml`、`fuzz/`、`scripts/bench_compare.py`、`CHANGELOG.md`、`docs/P5_REPORT.md`、`docs/RELEASE_CHECKLIST.md`、`docs/TEAM.md` 未跟踪。由 `lead` 统一提交 |
-| 最低 Rust 版本 | **1.85**（`Cargo.toml` `rust-version`，因 `x25519-dalek 3.0.0` / `curve25519-dalek 5.1.0`）；本机 stable 1.100.1 |
+| **1.0 是否可发布** | **否。** 仓库内可完成的 P5 工程项已落地并提交，CI 10/10 在真实 runner 通过，依赖审计全绿，libFuzzer 已在 CI 真实运行，13:14 构建两轮对等基准确三项全过且内存/体积显著优于 Xray。但 DoD 第 4 条跨时刻不稳定（12:51 同代码单流 0.664x / 0.622x FAIL）不能宣布稳定通过；第 5 条的持续 fuzz 与外部独立评审未完成；第 6 条的七资产发布在 P5 提交上仍待实跑确认且从未做运行冒烟；第 7 条流程未建立；VLESS 服务端低频卡死根因未定位。**v0.2.0 作为预览版发布（明确标注已知限制），不是 1.0。** |
+| 版本号 | `Cargo.toml` = **`0.2.0`**（本地已改，待 lead 提交）；`CHANGELOG.md` 已含 `[0.2.0] - 2026-12-17`（并新增 `[0.1.2]` 条目）；`docs/release-notes/v0.2.0.md` 已写。GitHub 远程已有 tag：`v0.1.0`（`2580818`）、`v0.1.1`（`c133e60`）、`v0.1.2`（`d876954`）；`v0.2.0` 的 tag 待 lead 打 |
+| P5 改动是否已提交 | ✅ 已提交 `301d4db` 并推送 `origin/feat/p5-hardening`；CI run **49987247616**（该提交）**10/10 job success**。`main` 尚未合入 P5（仍 `74dbec2`）——按分支预览版发布，合入 `main` 由 lead 决策 |
+| 最低 Rust 版本 | **1.85**（`Cargo.toml` `rust-version`，因 `x25519-dalek 3.0.0` / `curve25519-dalek 5.1.0`）；本机 stable 1.100.1 验证；未在 1.85 工具链实测 |
 
 ## 1. 版本、变更记录与分支
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 1.1 | `Cargo.toml` 版本号与即将打的 tag 一致 | ⬜ | 仍为 `0.1.1`；P5 含行为变化（`policy` 统计默认关闭），发版时需升版（建议 `0.2.0`） |
-| 1.2 | `CHANGELOG.md` 含该版本条目（新增 / 变更 / 修复 / 安全） | ⚠️ | `[0.1.0]`、`[0.1.1]` 已按 git 历史整理；P5 变更在 `[Unreleased]`，发版时需改为具体版本号与日期并更新 compare 链接 |
-| 1.3 | P5 改动经评审后由 `lead` 合入 `main` 并打 tag | ⬜ | 本次任务约束不提交；P5 改动尚未入库 |
-| 1.4 | `Cargo.lock` 与 `Cargo.toml` 同步、`--locked` 构建通过 | ✅（本机） | 重锁为 188 个包；`cargo build --locked --release` 成功（`tmp/p5/logs/build-release-final2.log`，12,833,792 字节，SHA-256 `20B0FA9E…`）；padding 修复后 `--locked --release` 再次构建成功（`tmp/p5/logs/build-release-final3.log`，12,835,328 字节，SHA-256 `00B15A8A…`） |
-| 1.5 | 稳定分支、发布节奏（如 `release/x.y` 或 `v*` 维护分支） | ⬜ | 只有 `main` 与若干 `feat/*`；`v0.1.x` 未建维护分支 |
-| 1.6 | 上游同步流程（锁定 Xray-core 基线并定期对照 diff） | ⬜ | 对照版本为 v1.8.20 / v26.11.9，但仓库没有书面的同步节奏 / 负责人 / checklist |
+| 1.1 | `Cargo.toml` 版本号与即将打的 tag 一致 | ✅（本地待提交）/ ⬜（tag 待打） | `Cargo.toml` 已升 `0.2.0`（`Cargo.lock`、`fuzz/Cargo.lock` 同步），目标 tag `v0.2.0`；`release.yml` 新增 `validate` job 校验 Cargo 版本与 tag / 发布说明一致。是否实际打 tag、以何提交为准由 lead 执行后确认 |
+| 1.2 | `CHANGELOG.md` 含该版本条目（新增 / 变更 / 修复 / 安全） | ✅ | `[0.2.0] - 2026-12-17`（含验证结果与未完成项）、新增 `[0.1.2] - 2026-12-16`、`[0.1.1]`、`[0.1.0]`；另有手写 `docs/release-notes/v0.2.0.md`（升级前必读：`policy` 统计默认关闭、handshake 60 s、Rust ≥ 1.85） |
+| 1.3 | P5 改动经评审后由 `lead` 提交并打 tag | ✅（提交）/ ⬜（tag） | 代码已提交 `301d4db`（`feat/p5-hardening`，已推送）；版本号 / CHANGELOG / release-notes / release.yml 的提交与 `v0.2.0` tag 由 lead 完成；合入 `main` 未做 |
+| 1.4 | `Cargo.lock` 与 `Cargo.toml` 同步、`--locked` 构建通过 | ✅（本机） | 重锁为 188 个包；`cargo build --locked --release` 成功（`tmp/p5/logs/build-release-final2.log`，12,833,792 字节，SHA-256 `20B0FA9E…`）；padding 修复后 `--locked --release` 再次构建成功（`tmp/p5/logs/build-release-final3.log`，12,835,328 字节，SHA-256 `00B15A8A…`）；升 `0.2.0` 只改版本号，发版构建需重新确认 `--locked` |
+| 1.5 | 稳定分支、发布节奏（如 `release/x.y` 或 `v*` 维护分支） | ⬜ | 只有 `main`、`feat/*`；v0.2.0 将发布自 `feat/p5-hardening`，尚未合入 `main`；`v0.1.x` 未建维护分支；尚无书面发布节奏 |
+| 1.6 | 上游同步流程（锁定 Xray-core 基线并定期对照 diff） | ⬜ | 对照版本为 v1.8.20 / v26.11.9（CI `interop` job 固定下载这两个版本），但仓库没有书面的同步节奏 / 负责人 / checklist |
 | 1.7 | 问题响应流程（issue 分级、SLA、安全报告渠道 `SECURITY.md`） | ⬜ | 仓库没有 `SECURITY.md` / `CONTRIBUTING.md` / issue 模板 |
-
 ## 2. 代码质量门禁
 
-本机最终结果（Windows 11 + Rust 1.100.1，2026-12-17 12:43–12:55；日志在 `tmp/p5/logs/`）：
+结果：本机（Windows 11 + Rust 1.100.1，2026-12-17 12:43–13:14；日志在 `tmp/p5/logs/`）＋ **CI run 49987247616（GitHub Actions，`feat/p5-hardening` @ `301d4db`）10/10 job success**（`tmp/review/docs-gh-run-49987247616.json`）：`rustfmt`、`clippy`、`Test and build (ubuntu-latest)`、`Test and build (macos-latest)`、`Test and build (windows-latest)`、`Dependency audit (cargo-deny + cargo-audit)`、`Parser fuzz smoke (deterministic, ubuntu-latest)`、`Parser fuzz smoke (deterministic, windows-latest)`、`Xray-core interop (v1.8.20 and v26.11.9)`、`cargo-fuzz smoke (libFuzzer, ubuntu-latest)`，均 `completed/success`（05:53Z–05:58Z）。
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 2.1 | `cargo fmt --all --check` | ✅（本机）/ ⬜（CI 待跑） | `tmp/p5/logs/fmt-check.log` 为空（通过）；CI `fmt` job 存在，但 P5 改动尚未推送验证 |
-| 2.2 | `cargo clippy --locked --all-targets -- -D warnings` 零告警、无 `-A` 放行 | ✅（本机）/ ⬜（CI 待跑） | 首次在 P5 工作树运行时报 `src/transport/kcp.rs` 两处 `manual_repeat_n`（`tmp/p5/logs/clippy.log`），修复后复跑通过（`tmp/p5/logs/clippy2.log`）；padding 修复后再次复跑通过（`tmp/p5/logs/clippy3.log`：`Finished dev profile`，无告警） |
+| 2.1 | `cargo fmt --all --check` | ✅（本机 + CI） | `tmp/p5/logs/fmt-check.log` 为空（通过）；CI `rustfmt` job success |
+| 2.2 | `cargo clippy --locked --all-targets -- -D warnings` 零告警、无 `-A` 放行 | ✅（本机 + CI） | CI `clippy` job success。首次在 P5 工作树运行时报 `src/transport/kcp.rs` 两处 `manual_repeat_n`（`tmp/p5/logs/clippy.log`），修复后复跑通过（`tmp/p5/logs/clippy2.log`）；padding 修复后再次复跑通过（`tmp/p5/logs/clippy3.log`：`Finished dev profile`，无告警） |
 | 2.3 | `cargo test --locked --lib` | ✅（本机） | **226 passed**, 0 failed（修复后最终工作树，`tmp/p5/logs/test-all-locked-2.log`；修复前 12:55 为 224，README 旧基线为 217；新增 2 个为 `vless_enc` padding 溢出回归单测） |
 | 2.4 | `cargo test --locked --test integration` | ✅（本机） | **39 passed** |
 | 2.5 | `cargo test --locked --test control_plane` | ✅（本机） | **23 passed**（旧 18；新增 `metrics_configuration_is_validated`、`metrics_listener_serves_expvar_stats`、`metrics_outbound_tag_serves_expvar_over_routed_stream`、`stats_user_online_tracks_active_sessions_per_ip`、`stats_user_online_ignores_loopback_sources_and_is_off_by_default` 及在线统计 RPC 端到端用例） |
@@ -47,14 +46,14 @@
 | 2.8 | `scripts/verify_control_plane.py` 端到端自检 | ✅（本机） | **16/16**（`tmp/p5/control-plane-final.json`、`tmp/p5/logs/verify-control-plane-final.log`）；脚本测试配置已补 `policy.system` 四开关以适配新的默认关闭语义 |
 | 2.9 | 在线统计 / metrics 端到端脚本 | ✅（本机） | `tmp/p5/e2e_online_metrics.py` 实测：`statsonline` = 1、`onlineiplist` 返回 `{"email", "ips": {"<非回环 IP>": ts}}`、`onlineusers` 返回 `["user>>>alice@example.com>>>online"]`、`usersstats --include-traffic` 返回含 `ips` 与 `traffic` 的 JSON；`/debug/vars` 返回 `{"cmdline", "observatory": null, "stats": {"inbound", "outbound", "user"}}`；会话关闭后 `onlineusers` 为 `[]`、`statsonline` 为 0。该脚本用回环例外测试，非回环 IP 用本机局域网地址 |
 | 2.10 | `cargo build --locked --release` | ✅（本机 Windows x64） | 12:51:43 完成，耗时 53.86 s（`tmp/p5/logs/build-release-final2.log`），`20B0FA9E…`；修复后 13:14:39 重建成功，耗时 47.78 s（`tmp/p5/logs/build-release-final3.log`），`00B15A8A…` |
-| 2.11 | `fmt` / `clippy` / `test`（ubuntu、macos、windows）在 P5 改动后的 CI 上全绿 | ⬜ | **未推送、未在 GitHub Actions 上运行**；本机只有 Windows 结果，不能替代 Linux/macOS 实跑 |
+| 2.11 | `fmt` / `clippy` / `test`（ubuntu、macos、windows）在 P5 改动后的 CI 上全绿 | ✅ | **run 49987247616 全部 success**（`feat/p5-hardening` @ `301d4db`）：rustfmt、clippy、三平台 Test and build、audit、fuzz-smoke ×2、interop、libFuzzer fuzz 共 10 个 job。注：这是 `301d4db` 的结果；lead 后续的版本号/发布说明/release.yml 提交需再跑一次 CI 确认 |
 
 ## 3. 互操作矩阵
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 3.1 | 主矩阵 `tests/xray_interop.py --version both` 通过 | ⚠️ | 最终 release（`20B0FA9E…`）单独整跑 **144/144**（`tmp/p5/xray-interop-final.json`，12:55，1.8.20 72/72、26.11.9 72/72，exit 0，正常方向 0.47–0.64 s）。但这是间歇性结果：同日 5 个 release 构建共 8 次完整整跑只有 2 次 144/144（09:44 构建 Run A、最终构建），其余 6 次为 141–143/144，合计 **1143/1152** 方向通过，**9 个失败全部是 Xray 作客户端 → x-rust 作 VLESS 服务端方向的 15.5 s 超时**（`vless-tls` ×2、`vless-ws` ×4、`vless-ws-tls` ×3；按内核 1.8.20 5 次、26.11.9 4 次；另有首轮定向复测 95/96）。**不能记为稳定通过**；最终构建只有一次整跑记录，不能据此宣称问题已修复 |
-| 3.2 | P1/P2/P3 追加块（离线 REALITY、XHTTP `stream-up`/`stream-one`、VLESS Encryption、Mux、SS2022 relay） | ✅（本机最终构建 144/144 那次全部通过）/ ⬜（CI `interop` job 待跑） | `ci.yml` 的 `interop` job 未改动、未在 P5 改动后运行；本机无 Go，离线 REALITY 走 Python fallback（只跑 x-rust-server 方向，另一方向 SKIP）。x25519-dalek 3 / curve25519-dalek 5.1 升级后的 VLESS Encryption 与 REALITY 由该次整跑和本地单测覆盖 |
+| 3.1 | 主矩阵 `tests/xray_interop.py --version both` 通过 | ⚠️（CI ✅ / 本机间歇） | **CI `interop` job（run 49987247616，ubuntu-latest，构建自 `301d4db`）success**：真实 Xray v1.8.20 与 v26.11.9 主矩阵 + 追加块在 Linux 上通过。**本机 Windows release**：12:51 构建 `20B0FA9E…` 单独整跑 **144/144**（`tmp/p5/xray-interop-final.json`，12:55，1.8.20 72/72、26.11.9 72/72，exit 0，正常方向 0.47–0.64 s）；但这是间歇性结果：同日 5 个 release 构建共 8 次完整整跑只有 2 次 144/144，其余 6 次为 141–143/144，合计 1143/1152 方向通过，9 个失败全部是 Xray 作客户端 → x-rust 作 VLESS 服务端方向的 15.5 s 超时（`vless-tls` ×2、`vless-ws` ×4、`vless-ws-tls` ×3；另有首轮定向复测 95/96）。**13:14 构建 `00B15A8A…` 未在本机重跑互通**。不能记为稳定通过 |
+| 3.2 | P1/P2/P3 追加块（离线 REALITY、XHTTP `stream-up`/`stream-one`、VLESS Encryption、Mux、SS2022 relay） | ✅（CI `interop` job 真实通过；本机 12:51 构建 144/144 那次全部通过） | `ci.yml` 的 `interop` job 未改动，在 run 49987247616 上 success（含 `setup-go` 提供的 Go 离线 REALITY dest、26.11.9 的 P1 与 XHTTP 块）。本机无 Go 时离线 REALITY 走 Python fallback（只跑 x-rust-server 方向，另一方向 SKIP）。x25519-dalek 3 / curve25519-dalek 5.1 升级后的 VLESS Encryption 与 REALITY 由 CI 互通与本机单测覆盖 |
 | 3.3 | 仅单版本支持的传输在兼容矩阵中标注版本与替代建议 | ✅ | README：h2 / QUIC 仅 v1.8.x（v26 已移除）；XHTTP `stream-up`/`stream-one` 仅 v26；DS 仅本地测试；legacy SS/VMess 仅本地测试或仅 v1.8.20 |
 | 3.4 | 外部 `dest` 的 REALITY（如 `www.apple.com:443`）实测 | ⬜ | 默认跳过（需 `XRUST_INTEROP_REALITY=1` 与外网）；只验证了离线本地 TLS 1.3 dest |
 | 3.5 | 真机 CDN 前置下的 XHTTP / WS / gRPC 实测 | ⬜ | 本环境没有真实 CDN；仅回环互通 |
@@ -68,11 +67,11 @@
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
 | 4.1 | 仓库根有 `deny.toml`（`advisories` / `bans` / `sources` / `licenses`） | ✅ | `advisories`：`unmaintained = "all"`、`unsound = "all"`、`yanked = "deny"`、`ignore = []`；`bans`：禁止 `openssl` / `openssl-sys` / `native-tls`、`wildcards = "deny"`、`multiple-versions = "warn"`；`sources`：仅 crates.io、无 git；`licenses`：13 种 SPDX 白名单、`exceptions = []` |
-| 4.2 | `cargo deny check` 本地通过 | ✅ | exit 0：`advisories ok, bans ok, licenses ok, sources ok`；advisories 0 errors / 0 warnings；bans 0 errors / **10 warnings**（重复大版本：chacha20、cpufeatures、getrandom、rand、rand_core、syn、thiserror、thiserror-impl、windows-link、windows-sys）；licenses 0 errors / 166 notes；sources 0 errors |
-| 4.3 | `cargo audit` 本地通过 | ✅（advisory 扫描） | `--deny warnings` exit 0；188 个 lock 依赖，`vulnerabilities.count = 0`，`warnings = {}`。本机 `~/.cargo` 只读，使用本地克隆的 RustSec/advisory-db（提交 `34c4348`，1654 条）离线读取；**yanked 校验未由 cargo-audit 在本机独立执行**，由 `cargo deny` 的 `yanked = "deny"` 覆盖 |
+| 4.2 | `cargo deny check` 本地通过 | ✅（本机 + CI） | CI `audit` job 日志 `advisories ok, bans ok, licenses ok, sources ok`（在线 advisory-db，run 49987247616）；本机 exit 0：`advisories ok, bans ok, licenses ok, sources ok`；advisories 0 errors / 0 warnings；bans 0 errors / **10 warnings**（重复大版本：chacha20、cpufeatures、getrandom、rand、rand_core、syn、thiserror、thiserror-impl、windows-link、windows-sys）；licenses 0 errors / 166 notes；sources 0 errors |
+| 4.3 | `cargo audit` 本地与 CI 通过 | ✅（本机 advisory 扫描；CI 在线 job success） | `--deny warnings` exit 0；188 个 lock 依赖，`vulnerabilities.count = 0`，`warnings = {}`。本机 `~/.cargo` 只读，使用本地克隆的 RustSec/advisory-db（提交 `34c4348`，1654 条）离线读取；**yanked 校验未由 cargo-audit 在本机独立执行**，由 `cargo deny` 的 `yanked = "deny"` 覆盖 |
 | 4.4 | 初次审计的 2 条 advisory 已根治（非 ignore） | ✅ | RUSTSEC-2026-0620（`curve25519-dalek 4.1.3` vulnerability）→ `x25519-dalek 3.0.0` / `curve25519-dalek 5.1.0`；RUSTSEC-2025-0134（`rustls-pemfile 2.2.0` unmaintained）→ 移除依赖，改用 `rustls::pki_types::pem::PemObject`。`rust-version` 1.80 → 1.85 |
 | 4.5 | 新增/变更依赖许可证仍在白名单内 | ✅ | 最终图 13 种 SPDX 全部在 `licenses.allow`；无 GPL/AGPL/LGPL |
-| 4.6 | CI 有 `audit` job 并在 `push` / `pull_request` 上运行 | ✅（配置）/ ⬜（未实跑） | `.github/workflows/ci.yml` `audit` job：`taiki-e/install-action@v2` 安装 `cargo-deny@0.22.3,cargo-audit@0.23.0`（`fallback: none`），运行 `cargo deny --color never check` 与 `cargo audit --color never --deny warnings`；YAML 经 PyYAML `safe_load` 校验；**未在 GitHub Actions 上真实运行**，其中 cargo-audit 在线拉取 advisory-db 与 crates.io 索引的行为属推断 |
+| 4.6 | CI 有 `audit` job 并在 `push` / `pull_request` 上运行 | ✅（配置 + 真实运行通过） | `.github/workflows/ci.yml` `audit` job：`taiki-e/install-action@v2` 安装 `cargo-deny@0.22.3,cargo-audit@0.23.0`（`fallback: none`），运行 `cargo deny --color never check` 与 `cargo audit --color never --deny warnings`；YAML 经 PyYAML `safe_load` 校验；**已在 GitHub Actions 真实运行通过**（run 49987247616：`Dependency audit (cargo-deny + cargo-audit)` success；该 job 本地无法执行的在线拉取与 cargo-audit yanked 校验由 CI 覆盖） |
 | 4.7 | 无未解决的严重/高危，且审计为机器检查 | ✅（机器审计）/ ⬜（人工评审） | 见 §8 外部安全评审；10 条 duplicate warning 与未来新 advisory 属持续维护项 |
 
 ## 5. 模糊测试（fuzz）
@@ -84,55 +83,55 @@
 | 5.1 | `fuzz/` 独立 workspace，含 `fuzz_targets/*.rs` 与 `.gitignore`（忽略 `target/`、`corpus/`、`artifacts/`、`coverage/`） | ✅ | `fuzz/Cargo.toml`（`[workspace] members = [".", "harness"]`、`cargo-fuzz = true`、6 个 `[[bin]]`）、`fuzz/Cargo.lock`（提交以支持 `--locked`）、`fuzz/harness/`（`x-rust-fuzz-harness` + `fuzz_smoke` 二进制）。主包与 `cargo deny` 图不包含它 |
 | 5.2 | 覆盖公共纯解析入口 | ✅ | 6 个目标：`sniff`（`sniff::sniff` / `sniff_attrs`）、`http_framing`（`request_framing` / `response_framing` / `request_wants_keep_alive` / `response_allows_keep_alive`）、`http_authority`（`parse_authority`、`Address::parse`）、`address_targets`（`parse_target_socks` / `parse_target_vmess` + 重编码 oracle）、`mux_read_frame`（`mux::read_frame` + 构造器 oracle）、`vless_enc_parse`（`ClientInstance::parse` / `ServerInstance::parse` / `derive_key`） |
 | 5.3 | 本机确定性冒烟：固定种子 + 伪随机变异，每目标 ≥ 50,000 输入，无 panic | ✅ | 主种子 `0x5852555354000001`：6 × 50,000 = **300,000 输入，0 panic**，exit 0（`tmp/p5/fuzz-smoke.json`，lead 复跑 2,476 ms，accepted 80,748）；另两个种子 `…0002`、`0xDEADBEEFCAFEBABE` 各 300,000 输入 0 panic（`tmp/p5/fuzz-smoke-{alt,deadbeef}.json`）。release + `debug-assertions` / `overflow-checks` |
-| 5.4 | libFuzzer 风格 `cargo +nightly fuzz build` / `run` | ⬜（本机未完成） | `cargo +nightly fuzz list` exit 0 列出 6 个目标；`cargo +nightly fuzz build sniff` 在本机 Windows GNU 失败（ASan 不受支持；`-s none` 时 libfuzzer-sys 的 C++ 运行时无法被 MinGW g++ 编译）。仅完成 `cargo +nightly check --manifest-path fuzz/Cargo.toml --bins --locked`（空归档桩，类型检查，不是运行）。**本机没有任何覆盖率引导 fuzz 记录** |
-| 5.5 | CI `fuzz-smoke`（ubuntu + windows）与 `fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2）job | ✅（配置）/ ⬜（未实跑） | `ci.yml` 末尾追加；`fuzz-smoke` 稳定版每目标 50,000 输入并上传 JSON；`fuzz` 每目标 `-max_total_time=20 -runs=200000 -max_len=8192 -timeout=10`，失败上传 `fuzz/artifacts/`、`fuzz/corpus/`；YAML 校验通过；**未在真实 runner 运行**，libFuzzer job 首次可构建性属推断 |
-| 5.6 | **持续时长**：DoD-5 要求“完成 fuzz 持续运行”；P5 计划 ≥ 72 小时或持续 fuzz 基础设施 | ⬜ | 只有秒级确定性冒烟（2.5–3 s）与 CI 规划中的每目标 20 s；没有持久语料库、没有夜间/定时长时间 fuzz、没有覆盖率报告 |
-| 5.7 | 已知崩溃/挂起已修复并加入回归语料 | ✅ **已修复（lead 落地，待独立复核）** | 三个种子下确定性冒烟无 panic / 断言违例。fuzz 报告 §3.1 第 5 条（13:05 版，记录**修复前**状态）的人工定向探针动态复现了真实缺陷：约 249 KB 的配置串（合法 X25519 key + `100-35-35` + 9224 条 `.50-0-0.1-0-999999999999999`）在开启 overflow-checks 的构建（debug / `cargo test` / fuzz harness）下使 `ClientInstance::parse` 与 `ServerInstance::parse` **panic：`attempt to add with overflow`**（修复前日志 `tmp/p5/logs/probe-vless-padding-overflowchecked.log`）；普通 release 构建下 `max_len` 回绕为负，绕过 65553 上限，超限配置被接受（`tmp/p5/logs/probe-vless-padding.log`）。输入来自本地配置（入站 `decryption` / 出站 `encryption`），本地配置可控、非远程未认证输入。**修复（lead，13:11–13:14 落地于 `src/protocol/vless_enc.rs`，尚未提交）**：`max_len` 改用 `i128` 累加；新增 `MAX_PADDING_VALUE = 1 << 30`，拒绝负的 `from`/`to` 与超过上限的单个数值（`chance > 100`、`from > to` 仍按 Xray 语义接受）；`rand_between` 改用 `checked_sub` / `saturating_add`；`ServerInstance::parse` 把票证秒数限制在 `0..=65535`。新增两个回归单测 `padding_spec_rejects_overflowing_and_invalid_numbers`、`server_spec_rejects_out_of_range_seconds_and_padding_overflow`（1 万条大规则、边界 65518/65519、负数、超大秒数等）；`cargo test --locked --lib vless_enc` 5/5（`tmp/p5/logs/test-vless-enc-fix.log`），全量 lib 226 等全过（`tmp/p5/logs/test-all-locked-2.log`），release 重建为 `00B15A8A…`，重建的 `fuzz_smoke` 6 × 50,000 再次 0 panic（`tmp/p5/fuzz-smoke-after-fix.json`）。**差距**：该修复尚未经 lead 之外成员独立复核；修复后的输入目前只在 Rust 单测中，未加入 `fuzz/harness` 的回归种子（冒烟 8192 字节变异上限不会生成它）；13:14 构建未重跑 bench / interop。其它非崩溃类宽松观察：`mux::read_frame` 接受未知 `status`（调用方会关闭该 mux 连接）、`parse_authority` 对 `[::1]junk` 尾部宽松、`Address::parse` 纯语法分类、`chance > 100` 被接受 |
+| 5.4 | libFuzzer 风格 `cargo +nightly fuzz build` / `run` | ✅（CI ubuntu）/ ⬜（本机 Windows 不能构建） | **CI `cargo-fuzz smoke (libFuzzer, ubuntu-latest)` job success**（run 49987247616）：6 个目标共 **1,152,077 次输入、0 崩溃、0 超时**，新增覆盖语料 **1,876 个单元**；`mux_read_frame` 152,077 次达 `-max_total_time=20` 时限，其余 5 个各 200,000 次达 `-runs` 上限。本机 Windows GNU 不能构建 libFuzzer（ASan 不受支持；`-s none` 时 libfuzzer-sys 的 C++ 运行时无法被 MinGW g++ 编译），本机仅 `cargo +nightly check --bins --locked` 与确定性冒烟 |
+| 5.5 | CI `fuzz-smoke`（ubuntu + windows）与 `fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2）job | ✅（真实运行通过） | `ci.yml` 末尾追加；`fuzz-smoke` ubuntu 日志 `total_runs=300000 total_panics=0`、windows 亦 success；`fuzz` 每目标 `-max_total_time=20 -runs=200000 -max_len=8192 -timeout=10` 真实运行 6 目标共 1,152,077 次输入 0 崩溃（见 5.4）。**注意**：`-max_len=8192` 不会生成约 249 KB 的 padding 溢出复现输入；该缺陷由人工定向探针发现 |
+| 5.6 | **持续时长**：DoD-5 要求“完成 fuzz 持续运行”；P5 计划 ≥ 72 小时或持续 fuzz 基础设施 | ⬜ | CI libFuzzer 已真实运行，但只是每目标 20 s / 上限 200,000 runs 的短时冒烟（实际 6 个目标合计约 1–21 s/目标）；没有持久语料库、没有夜间/定时长时间 fuzz、没有覆盖率报告 |
+| 5.7 | 已知崩溃/挂起已修复并加入回归语料 | ✅ **已修复并随 `301d4db` 提交、经 CI 验证（待独立复核；fuzz 语料回归未加）** | 三个种子下确定性冒烟无 panic / 断言违例。fuzz 报告 §3.1 第 5 条（13:05 版，记录**修复前**状态）的人工定向探针动态复现了真实缺陷：约 249 KB 的配置串（合法 X25519 key + `100-35-35` + 9224 条 `.50-0-0.1-0-999999999999999`）在开启 overflow-checks 的构建（debug / `cargo test` / fuzz harness）下使 `ClientInstance::parse` 与 `ServerInstance::parse` **panic：`attempt to add with overflow`**（修复前日志 `tmp/p5/logs/probe-vless-padding-overflowchecked.log`）；普通 release 构建下 `max_len` 回绕为负，绕过 65553 上限，超限配置被接受（`tmp/p5/logs/probe-vless-padding.log`）。输入来自本地配置（入站 `decryption` / 出站 `encryption`），本地配置可控、非远程未认证输入。**修复（lead，2026-12-17 13:11–13:14 落地于 `src/protocol/vless_enc.rs`，已随 `301d4db` 提交）**：`max_len` 改用 `i128` 累加；新增 `MAX_PADDING_VALUE = 1 << 30`，拒绝负的 `from`/`to` 与超过上限的单个数值（`chance > 100`、`from > to` 仍按 Xray 语义接受）；`rand_between` 改用 `checked_sub` / `saturating_add`；`ServerInstance::parse` 把票证秒数限制在 `0..=65535`。新增两个回归单测 `padding_spec_rejects_overflowing_and_invalid_numbers`、`server_spec_rejects_out_of_range_seconds_and_padding_overflow`（1 万条大规则、边界 65518/65519、负数、超大秒数等）；`cargo test --locked --lib vless_enc` 5/5（`tmp/p5/logs/test-vless-enc-fix.log`），全量 lib 226 等全过（`tmp/p5/logs/test-all-locked-2.log`），release 重建为 `00B15A8A…`，重建的 `fuzz_smoke` 6 × 50,000 再次 0 panic（`tmp/p5/fuzz-smoke-after-fix.json`）。**差距**：该修复尚未经 lead 之外成员独立复核；修复后的输入目前只在 Rust 单测 `padding_spec_rejects_overflowing_and_invalid_numbers` / `server_spec_rejects_out_of_range_seconds_and_padding_overflow` 中，未加入 `fuzz/harness` 的回归种子（冒烟与 CI `-max_len=8192` 不会生成它）；13:14 构建已重跑基准（§6）但未重跑本机互通/稳定性。其它非崩溃类宽松观察：`mux::read_frame` 接受未知 `status`（调用方会关闭该 mux 连接）、`parse_authority` 对 `[::1]junk` 尾部宽松、`Address::parse` 纯语法分类、`chance > 100` 被接受 |
 | 5.8 | fuzz 仅覆盖 parse 级入口 | ⚠️ | `vless_enc` 握手、Mux 状态机、TLS/REALITY 解析器不在目标内 |
 
 ## 6. 性能与稳定性（与 Xray 同机对比）
 
-来源：`tmp/p5/perf-report.md` §9（最终二进制复验）、`tmp/p5/bench-compare-final.{json,log}`、`tmp/p5/stability-*-final.json`、`tmp/p5/final-20b0/bench-*.json`。**以下数字均取自 12:51:43 的 `20B0FA9E…`**；13:14:39 的 `00B15A8A…` 只多出 `vless_enc` padding 修复与 2 个单测，未重跑本节任何基准/稳定性/互通命令。
+来源：`tmp/review/perf.md`（13:14 构建 `00B15A8A…` 的性能/内存/诊断，v0.2.0 新实测）、`tmp/review/{bench-compare-00B15A8A,bench-compare-00B15A8A-run2,memory-footprint,single-stream-diag}.json`；以及 `tmp/p5/perf-report.md` §9、`tmp/p5/bench-compare-final.{json,log}`、`tmp/p5/stability-*-final.json`（12:51 构建 `20B0FA9E…`）。**性能/内存取自 13:14 构建 `00B15A8A…`；稳定性与 `bench.py` 自基准取自 12:51 构建 `20B0FA9E…`**（两者只差 `vless_enc` padding 解析加固与 2 个单测，relay 数据面代码相同）。
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 6.1 | 可复现的对等基准脚本 `scripts/bench_compare.py` | ✅ | 纯标准库；同一份 `SOCKS5 入站 → freedom 出站` 配置（去端口 SHA-256 相同）、同一个 echo 与压测逻辑；7 轮交替引擎顺序取中位；监听与 echo 端口分配到 Windows 临时端口范围（1024–15000）之外；输出 `BENCH_COMPARE_RESULT <json>` 与逐基线 DoD 判定；已内置失败轮次不崩溃 |
-| 6.2 | **DoD-4 单流吞吐** ≥ 基线的 90% | ❌ **FAIL** | 最终 release 主运行（12:52，7 轮 × 4 s，`tmp/p5/bench-compare-final.json`，`ok=true`、0 错误）：x-rust 112.74 MiB/s vs Xray 26.11.9 169.79 = **0.664x**；vs Xray 1.8.20 181.29 = **0.622x**。历史运行：首轮构建 0.911x / 1.329x；09:44 构建主运行 0.577x / 0.710x、复核 0.746x / 0.946x。单流比值在 0.577–1.329x 间大幅波动，**不能稳定达标** |
-| 6.3 | **DoD-4 32 并发吞吐** ≥ 基线的 90% | ✅ | 最终 release：481.19 vs 446.81 = **1.077x**；vs 460.66 = **1.045x**。全部有效运行均在 1.038–1.160x，稳定达标 |
-| 6.4 | **DoD-4 p50 连接建立延迟** ≤ 基线的 1.1 倍 | ✅ | 最终 release：0.906 ms vs 1.007 ms = **0.900x**；vs 1.018 ms = **0.890x**。全部有效运行在 0.857–0.972x，稳定达标 |
-| 6.5 | 基准覆盖“核心场景” | ⚠️ | 只覆盖明文 SOCKS5→freedom 回环 TCP；TLS / REALITY / Vision / XHTTP 等没有对比数据。汇总全部 5 个 release 构建的 12 个有效判定：并发 12/12 达标（0.986–1.209x）、p50 12/12 达标（0.857–1.011x）、单流仅 3/12 达标（0.9111×2 来自最早的首轮构建、0.9460×1；其余 9 次 0.5774–0.8533），最终构建 0/2。单流为 4 MiB 冷启动单次计时，受 Python 压测器与共享主机调度噪声影响大（无代理直连上限在中位 156–268 MiB/s 间摆动，本轮 245 MiB/s），x-rust 慢回合比快回合多约 20–55 ms/条。建议空载专用机 + 更长单流（64–512 MiB）+ 原生压测器复测并 profile 单流路径（`tmp/p5/perf-report.md` §9.3、§9.6） |
-| 6.6 | 稳定性冒烟（未修改的 `scripts/stability_smoke.py`，最终 release，60 s，`--interval 0.1`） | ✅ | socks：582 请求 / **0 失败**，RSS 8356 → 8440 KiB（+84）；vless：575 请求 / **0 失败**，RSS 8392 → 8624 KiB（+232，client + server 两进程）。`tmp/p5/stability-{socks,vless}-final.json` |
-| 6.7 | 150 s 长跑（25 req/s，包装器仅把监听端口移出临时范围） | ✅（短时）/ ⚠️（高频失败留证） | 最终 release：socks 3439 请求 / **0 失败**，RSS 8396 → 8684 KiB（+288，100 s 后平台化）`stability-socks-long-final.json`；vless 3497 请求 / **0 失败**，RSS 8424 → 8856 KiB（+432，两进程合计）`stability-vless-long-final.json`。09:44 构建：socks 50 req/s 0 失败；vless 25 req/s 0 失败；**vless 50 req/s 出现 84 次失败**（`stability-vless-long-rate50-failed.json`），根因是测试机 Windows 临时端口池（13,977 个）TIME_WAIT 耗尽，属压测客户端/OS 侧资源耗尽，非 x-rust 报错；但 `stability_smoke.py` / `bench.py` 用 `bind(0)` 选端口的缺陷仍在（未修改脚本），且最终 release 的 50 req/s vless 长跑未重跑 |
-| 6.8 | **72 小时连续稳定性实跑**（含长连接、UDP、mux、内存/句柄采样） | ⬜ | 最长仅 150 s；无长期泄漏结论；需专用/常驻机器与时间 |
-| 6.9 | 基准曲线随版本保留（每次发布留档） | ⬜ | 目前只有 `tmp/p5/` 下的本次产物，未纳入发布资产或 CI artifact |
-| 6.10 | 在修复后的最终构建 `00B15A8A…` 上重跑基准/互通/稳定性 | ⬜ | 13:14:39 重建只跑了测试、fmt、clippy 与 fuzz_smoke（`tmp/p5/logs/build-release-final3.log`、`tmp/p5/fuzz-smoke-after-fix.json`）；§6、§3 的数字来自 `20B0FA9E…`。发版前在最终二进制上复跑一次即可闭环 |
-
+| 6.1 | 可复现的对等基准脚本 `scripts/bench_compare.py` | ✅ | 纯标准库；同一份 `SOCKS5 入站 → freedom 出站` 配置（去端口 SHA-256 相同）、同一个 echo 与压测逻辑；7 轮交替引擎顺序取中位；监听与 echo 端口分配到 Windows 临时端口范围（1024–15000）之外；输出 `BENCH_COMPARE_RESULT <json>` 与逐基线 DoD 判定；失败轮次不崩溃 |
+| 6.2 | **DoD-4 单流吞吐** ≥ 基线的 90% | ⚠️ **跨时刻不稳定，不宣布稳定通过** | **13:14 构建 `00B15A8A…` 两轮独立运行全部 PASS**：主运行（14:00）x-rust 152.735 MiB/s vs Xray 26.11.9 150.160 = **1.0171x**、vs 1.8.20 100.433 = **1.5208x**；复核（14:05）125.521 vs 94.805 = **1.3240x**、vs 85.800 = **1.4629x**。**但同一 relay 代码的 12:51 构建 `20B0FA9E…` 当轮为 0.6640x / 0.6219x FAIL**（112.74 vs 169.79 / 181.29），更早构建 0.577–1.329x；单流 4 MiB 冷流 7 轮在 x-rust 80.7–234.8 MiB/s、基线 55–252 MiB/s 间摆动（无代理直连 127–284 MiB/s）。**可验证主因：默认 32 KiB relay 缓冲**——诊断仅把 `policy.levels."0".bufferSize` 设为 `128`（KiB）即令 4 MiB 冷流中位 100.31→138.77 MiB/s（+38%）、64 MiB 单连接 104.15→135.69（+30%）；回退 8 KiB `copy_bidirectional` 更慢（55.27 / 99.91）。调默认缓冲属候选优化，本次未改代码 |
+| 6.3 | **DoD-4 32 并发吞吐** ≥ 基线的 90% | ✅ | 13:14 构建两轮：450.658/486.907 vs 26.11.9 423.129/459.549 = **1.0651x / 1.0595x**；vs 1.8.20 431.187/468.008 = **1.0452x / 1.0404x**。全部有效运行（含 12:51 构建 1.077x / 1.045x）在 1.038–1.160x，稳定达标 |
+| 6.4 | **DoD-4 p50 连接建立延迟** ≤ 基线的 1.1 倍 | ✅ | 13:14 构建两轮：0.862/0.935 ms vs 26.11.9 0.999/0.938 = **0.8629x / 0.9968x**；vs 1.8.20 1.029/1.031 = **0.8377x / 0.9069x**（x-rust 快 0–17%，绝对差 0.003–0.167 ms）。全部有效运行在 0.8377–1.011x，稳定达标；p95/p99 在两档间跳动且与无代理直连同量级，不作 DoD 指标 |
+| 6.5 | 基准覆盖“核心场景” | ⚠️ | 只覆盖明文 SOCKS5→freedom 回环 TCP；TLS / REALITY / Vision / XHTTP / WS / gRPC / mKCP / QUIC、VLESS 端到端对等吞吐、真实网络（RTT/丢包/高 BDP）、UDP/mux、开启 `stats`/`metrics` 后开销、>32 并发、CPU/能耗、跨平台均未测。汇总：截至 12:51 构建的 12 个判定 + 13:14 构建两轮 4 个判定 = 16 个有效判定中并发 16/16、p50 16/16 达标，单流 7/16 达标（12:51 构建 0/2，13:14 构建 4/4）。结论口径：「13:14 最终构建两轮三项全过；跨时刻不稳定；默认 32 KiB relay 缓冲是可验证主因」；需空载专用机 + 原生压测器 + ≥64 MiB 长单流复核，并评估默认缓冲调优 |
+| 6.5a | 内存足迹与二进制体积（v0.2.0 新增；同配置单进程 socks→freedom，`tmp/review/memory-footprint.json`） | ✅（x-rust 优势） | idle 工作集 **7.80** vs Xray 26.11.9 **21.90** / 1.8.20 **19.30** MiB；32 并发回显 8 s 期间峰值工作集 **11.43** vs **33.11 / 33.35** MiB；负载后私有提交 **5.09** vs **66.64 / 36.10** MiB；二进制 **12.24 MiB**（12,835,328 B）vs **33.25 / 26.43** MiB（小 54–63%）。仅 8 s 负载的稳态驻留，不是泄漏结论 |
+| 6.6 | 稳定性冒烟（未修改的 `scripts/stability_smoke.py`，12:51 构建 `20B0FA9E…`，60 s，`--interval 0.1`） | ✅ | socks：582 请求 / **0 失败**，RSS 8356 → 8440 KiB（+84）；vless：575 请求 / **0 失败**，RSS 8392 → 8624 KiB（+232，client + server 两进程）。`tmp/p5/stability-{socks,vless}-final.json`。13:14 构建未重跑 |
+| 6.7 | 150 s 长跑（25 req/s，包装器仅把监听端口移出临时范围；12:51 构建） | ✅（短时）/ ⚠️（高频失败留证） | socks 3439 请求 / **0 失败**，RSS 8396 → 8684 KiB（+288，100 s 后平台化）`stability-socks-long-final.json`；vless 3497 请求 / **0 失败**，RSS 8424 → 8856 KiB（+432，两进程合计）`stability-vless-long-final.json`。更早 09:44 构建上 vless 在 50 req/s 下出现 84 次失败（`stability-vless-long-rate50-failed.json`），根因是测试机 Windows 临时端口池（13,977 个）TIME_WAIT 耗尽，属压测客户端/OS 侧资源耗尽，非 x-rust 报错；`stability_smoke.py` / `bench.py` 用 `bind(0)` 选端口的缺陷仍在（未修改脚本），最终构建的 50 req/s vless 长跑未重跑。13:14 构建未重跑稳定性 |
+| 6.8 | **72 小时连续稳定性实跑**（含长连接、UDP、mux、内存/句柄采样） | ⬜ | 最长仅 150 s；内存探针只 8 s 负载 + 2 s 回落；无长期泄漏结论；需专用/常驻机器与时间 |
+| 6.9 | 基准曲线随版本保留（每次发布留档） | ⚠️ | `tmp/review/` 与 `tmp/p5/` 有本次全部 JSON/日志，`docs/P5_REPORT.md` 与 `docs/release-notes/v0.2.0.md` 有摘要；原始 JSON 仍未纳入发布资产或 CI artifact |
+| 6.10 | 在 13:14 构建 `00B15A8A…` 上重跑基准/互通/稳定性 | ⚠️ | 基准（两轮 `bench_compare`）、内存/体积、单流诊断已重跑（本表 6.2–6.5a）；**互通与稳定性未在 13:14 构建上重跑**——互通证据为 CI `interop` job（构建自同一提交的 debug 二进制）与 12:51 构建的本机 144/144；稳定性为 12:51 构建的结果 |
 ## 7. 发布构建与分发
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 7.1 | `.github/workflows/release.yml` 存在：`v*` tag 或 `workflow_dispatch`（`dry_run` 默认 true）触发 | ✅（配置存在） | `.github/workflows/release.yml`（未改动） |
-| 7.2 | 7 个固定命名资产与 Rust target 一一对应 | ✅（配置存在） | `x-rust-linux-amd64` / `linux-arm64` / `linux-armv7`（musl，`cross`）；`x-rust-windows-amd64.exe` / `windows-arm64.exe`；`x-rust-darwin-amd64` / `darwin-arm64`；`verify` job 检查恰好这 7 个名字 |
-| 7.3 | **真跑** `release.yml` 产出 7 个资产并验证 | ⬜ | 本环境无法运行 GitHub Actions 或交叉编译 macOS/arm；只人工核对了 YAML。`v0.1.0` / `v0.1.1` 的实际 Release 附件是否齐全需在 GitHub 上确认。依赖升级后 MSRV 1.85 对各目标工具链的影响未验证 |
-| 7.4 | 各平台产物冒烟（`--version`、`check -c examples/client.json`、最小 echo） | ⬜ | 仅 Windows x64 本机有构建与测试记录；Linux/macOS/arm 二进制未运行验证 |
-| 7.5 | Release 说明写明已支持 / 未支持项、已知限制、Rust ≥ 1.85 与行为变化 | ⬜ | `release.yml` 用 `generate_release_notes: true` 自动生成，不会带入兼容矩阵与 `policy` 默认值变化说明；发版前应手写说明 |
-| 7.6 | 校验和 / 签名（SHA-256 `checksums.txt`、Sigstore/cosign、GPG 或 GitHub build provenance 任选其一并写入文档） | ⬜ | `release.yml` 目前只上传裸二进制，无 checksum / 签名 / provenance 步骤，README 也未说明如何校验 |
-| 7.7 | 安装与升级说明（含 XrayR-rs `install.sh` 使用的 `x-rust-linux-<arch>` 命名） | ✅（README）/ ⬜（1.0 发布页） | README 记录命名映射；发版时 Release Notes 需重复并说明从 `0.1.x` 升级时 `policy` 统计开关需显式打开 |
+| 7.1 | `.github/workflows/release.yml`：`v*` tag 或 `workflow_dispatch`（`dry_run` 默认 true）触发；版本号/发布说明一致校验；失败/取消时硬门禁 | ✅（已加固，v0.2.0 待实跑） | v0.2.0 前 lead 加固：新增 `validate` job（校验 `Cargo.toml` 版本与 tag / `docs/release-notes/v<version>.md` 存在并一致，输出 `prerelease` / `make_latest`）；`verify` 以 `if: always()` 即使上游构建失败/取消也运行并因缺资产失败；`release` job 仅在 tag push 且 `verify` success 时运行、发布前再次校验恰好 7 个非空资产，优先用 `docs/release-notes/<tag>.md` 作为说明并支持 `prerelease` / `make_latest`。**这些改动尚未在 P5 提交上实跑** |
+| 7.2 | 7 个固定命名资产与 Rust target 一一对应 | ✅（配置；v0.1.1 实物佐证） | `x-rust-linux-amd64` / `linux-arm64` / `linux-armv7`（musl，`cross`）；`x-rust-windows-amd64.exe` / `windows-arm64.exe`；`x-rust-darwin-amd64` / `darwin-arm64`；`verify` job 检查恰好这 7 个名字且非空。GitHub 上 `v0.1.1` Release 确有这 7 个上传资产（大小 8.5–11.4 MB，`tmp/review/docs-gh-release-v0.1.1.json`）；`v0.1.0` 为旧命名 6 个；`v0.1.2` 只有 5 个（见 7.3） |
+| 7.3 | **真跑** `release.yml` 产出 7 个资产并验证 | ⚠️（历史：v0.1.1 成功、v0.1.2 失败；v0.2.0 待实跑） | **发布历史**（`tmp/review/docs-gh-release-*.json`）：`v0.1.1` → run 49733920496 success，7 资产；**`v0.1.2` → run 49808261139 failure**：5 个构建（Linux ×3、Windows ×2）success，两个 macOS job 在 13:46:29Z 启动后约 15 分钟未分配到 runner（`runnerName` 空、无 step 执行记录）于 14:01:31Z 被 cancelled，`Verify the 7 release assets` / `Publish GitHub Release` skipped；Release 仅 5 个资产，由维护者手动补发（说明：GitHub macOS runner 排队超时，已按维护者要求跳过）。后续 `workflow_dispatch` run 49814731578（`ci/macos-v0.1.2`，sha `12e12e6`）中 **`darwin-amd64` 构建 success**、`darwin-arm64` 再次无 runner 被 cancelled → **macOS 代码可编译，问题是 GitHub 托管 macOS runner 的排队/可用性，不是编译失败**。**v0.2.0**：`301d4db` 上尚未触发；lead 的 dry-run / tag 实跑结果出来前记为待实跑（届时补 run id、7 个资产名与大小、verify/release job 结论） |
+| 7.4 | 各平台产物冒烟（`--version`、`check -c examples/client.json`、最小 echo） | ⬜ | 仅 Windows x64 本机有构建与测试记录；Linux/macOS/arm 发布二进制从未运行验证（CI 的 ubuntu/macos/windows `Test and build` job 只证明源码在这三个 OS 上能构建与测试，不等于 release 资产可运行；`v0.1.2` 的 macOS 资产从未构建） |
+| 7.5 | Release 说明写明已支持 / 未支持项、已知限制、Rust ≥ 1.85 与行为变化 | ✅（v0.2.0 预览版） | `docs/release-notes/v0.2.0.md` 已手写（13 KB）：升级前必读（`policy` 统计开关缺省 `false` 且 access 日志 `email:` 归属随之需要开关、`handshake` 4 s→60 s、Rust 1.80→1.85）、已知限制与验证结果；`release.yml` 改为优先取 `docs/release-notes/<tag>.md`。旧版 `v0.1.2` 说明为人工补写且不含完整兼容矩阵 |
+| 7.6 | 校验和 / 签名（SHA-256 `checksums.txt`、Sigstore/cosign、GPG 或 GitHub build provenance 任选其一并写入文档） | ⬜ | `release.yml` 的发布资产仍是 7 个裸二进制，无 checksum / 签名 / provenance 步骤，README 也未说明如何校验；v0.2.0 的加固只涉及门禁与说明，不含签名 |
+| 7.7 | 安装与升级说明（含 XrayR-rs `install.sh` 使用的 `x-rust-linux-<arch>` 命名） | ✅（README + v0.2.0 Release Notes）/ ⚠️（macOS 资产历史缺失需在发布页说明） | README 记录命名映射与资产表；`docs/release-notes/v0.2.0.md` 写明 `policy` 统计开关需显式打开等升级事项；v0.2.0 要求补齐 darwin 两个资产以取代 v0.1.2 |
 
 ## 8. 文档、安全评审与发布后
 
 | # | 检查项 | 状态 | 证据 / 差距 |
 | --- | --- | :---: | --- |
-| 8.1 | README：能力表、配置参考、控制面、互通矩阵、未实现与已知限制与实际一致 | ✅ | 已按 P5 实际落地更新：`metrics`、`statsUserOnline`、`policy` 默认值（handshake 60 s、统计开关默认 false）、CLI、最低 Rust 1.85、CI / 审计 / fuzz / 基准 / P5 状态 |
+| 8.1 | README：能力表、配置参考、控制面、互通矩阵、未实现与已知限制与实际一致 | ✅ | 已更新为 v0.2.0：状态行、`metrics` / `statsUserOnline` / `policy` 默认值、CLI、最低 Rust 1.85、CI 10/10 与 libFuzzer 实测、13:14 构建基准与内存/体积、发布历史指向；架构清单加入 `src/metrics.rs` |
 | 8.2 | 架构说明与协议实现说明 | ✅ | README「架构」「设计要点」 |
 | 8.3 | 部署与故障排查文档（配置排错、日志含义、常见错误、systemd/服务化示例） | ⬜ | README 有 `check` 校验规则与 access 日志格式，但没有独立部署/故障排查章节或 `docs/DEPLOY.md` |
-| 8.4 | `docs/P5_REPORT.md` 交付报告（DoD 对照、审计/fuzz/性能证据、剩余风险） | ✅ | 本次新增 |
+| 8.4 | `docs/P5_REPORT.md` 交付报告（DoD 对照、审计/fuzz/性能证据、剩余风险） | ✅ | 已更新为 v0.2.0 定稿：13:14 构建 §4.1a、CI 结果、发布历史 §9 |
 | 8.5 | `docs/ROADMAP.md` §10 勾选与 §10.1 P5 进度与实际一致 | ✅ | 本次更新 |
-| 8.5a | `CHANGELOG.md` 的 `[Unreleased]` 与 `docs/P5_REPORT.md`、`README.md` 反映最终事实（含 padding 溢出已修复、两版最终构建的差异） | ✅ | 本次更新；`tmp/p5/fuzz-report.md` 13:05 版与 `audit-report.md` 属 p5-audit-fuzz 的过程报告，其中“未修复”表述为修复前状态，未改动 |
+| 8.5a | `CHANGELOG.md` 与 `docs/P5_REPORT.md`、`README.md`、`docs/ROADMAP.md`、`docs/TEAM.md` 反映最终事实 | ✅ | `CHANGELOG.md` 由 lead 改写为 `[0.2.0] - 2026-12-17` 并新增 `[0.1.2]`；文档由 p5-docs 更新（已提交 `301d4db`、CI 10/10、libFuzzer 实测、13:14 构建两轮 PASS 但跨时刻不稳定、内存/体积、发布历史）。`tmp/p5/fuzz-report.md` 13:05 版与 `audit-report.md` 属过程报告，其中“未修复”表述为修复前状态，未改动 |
 | 8.6 | **外部独立安全评审**（密码学使用、TLS/REALITY、解析器与内存安全） | ⬜ | DoD-5 明确要求“一次外部评审”；目前只有团队内部审计与自动化检查，无第三方评审报告或问题关闭记录。**无法在本环境完成** |
 | 8.7 | 安全披露渠道（`SECURITY.md`）与发布后回滚预案 | ⬜ | 均无 |
-| 8.8 | 发布后：tag 对应的 GitHub Release 已发布、附件可下载、CI badge 绿 | ⬜ | 发版后人工核对 |
-| 8.9 | 已知功能缺口写入发布说明 | ⚠️ | README「未实现与已知限制」已列；1.0 Release Notes 需重复 |
+| 8.8 | 发布后：tag 对应的 GitHub Release 已发布、附件可下载、CI badge 绿 | ⬜ | v0.2.0 待发：需确认 tag `v0.2.0`、release run success、恰好 7 个非空资产（含 `x-rust-darwin-amd64` / `x-rust-darwin-arm64`）、显示为 Pre-release 且为 Latest，并替换掉仅 5 资产的 `v0.1.2` 为最新正式版 |
+| 8.9 | 已知功能缺口写入发布说明 | ✅（v0.2.0 预览版）/ ⬜（1.0） | `docs/release-notes/v0.2.0.md` 写明预览版、非 1.0、未经独立安全审计、功能范围与 Xray 不等价；1.0 发布时仍需按最终范围更新 |
 
 ## 9. 发布前命令清单（本机复核用）
 
@@ -170,17 +169,19 @@ python tests\xray_interop.py --version both --json tmp\release\xray-interop.json
 
 ## 10. 发版步骤
 
-### 10.1 下一个预发布（建议 `v0.2.0`，包含 P5 改动）
+### 10.1 当前预发布：`v0.2.0` 预览版（状态：代码已提交 `301d4db`、CI 通过；版本号 / 发布说明 / `release.yml` 加固已由 lead 改在本地，待提交与实跑）
 
-1. `lead` 评审并提交 P5 工作树：`src/`（含 `src/metrics.rs`）、`tests/`、`scripts/verify_control_plane.py`、`scripts/bench_compare.py`、`Cargo.toml` / `Cargo.lock`、`deny.toml`、`fuzz/`（含 `fuzz/Cargo.lock`）、`.github/workflows/ci.yml`、`CHANGELOG.md`、`docs/P5_REPORT.md`、`docs/RELEASE_CHECKLIST.md`、`docs/ROADMAP.md`、`README.md`。
-2. 把 `Cargo.toml` 版本升到 `0.2.0`（或 lead 决定只发 `0.1.2` 并说明为何不需要 minor 升级）；`CHANGELOG.md` 的 `[Unreleased]` 改为 `[0.2.0] - YYYY-MM-DD`。
-3. 推送后确认 GitHub Actions 上 `fmt` / `clippy` / `test`（三平台）/ `interop` / `audit` / `fuzz-smoke` / `fuzz` 全部首次真实跑通——**这七个 job 中只有前四个曾经存在，三个新 job 尚未运行过**。
-4. `lead` 打 `v0.2.0` tag，确认 `release.yml` 产出 7 个资产并在 Release Notes 中写明：`policy` 统计开关默认关闭的行为变化、Rust ≥ 1.85、已知限制与失败项（单流吞吐未达标、VLESS 服务端间歇性超时、metrics 无 memstats/pprof 等）。
-
+1. ✅ `lead` 已提交 P5 硬化改动为 `301d4db`（`src/` 含 `src/metrics.rs`、`tests/`、`scripts/verify_control_plane.py`、`scripts/bench_compare.py`、`deny.toml`、`fuzz/` 含 `fuzz/Cargo.lock`、`.github/workflows/ci.yml`、`CHANGELOG.md`、`docs/P5_REPORT.md`、`docs/RELEASE_CHECKLIST.md`、`docs/ROADMAP.md`、`docs/TEAM.md`、`README.md` 等），推送 `origin/feat/p5-hardening`；CI run 49987247616 **10/10 success**。
+2. ✅（本地）`Cargo.toml` / `Cargo.lock` / `fuzz/Cargo.lock` 升至 `0.2.0`；`CHANGELOG.md` 的 `[Unreleased]` 改为 `[0.2.0] - 2026-12-17` 并新增 `[0.1.2] - 2026-12-16`；新增手写 `docs/release-notes/v0.2.0.md`。
+3. ⬜ 提交上述版本号/发布说明/`release.yml` 加固并推送后，确认新一轮 CI 仍全绿（`validate` 等 release.yml 改动只影响 Release workflow；CI 的 10 个 job 应保持通过）。**当前 10/10 的结果对应 `301d4db`，不对应尚含未提交改动的版本号提交。**
+4. ⬜ 在 macOS runner 可用时执行 `release.yml`（`workflow_dispatch` dry-run 或 `v0.2.0` tag）：确认 `validate` success（Cargo 版本 = tag、Release Notes 存在、`prerelease=true` / `make_latest=false` 等按规则输出）、7 个构建 job 全部 success（**特别是 `x-rust-darwin-amd64` 与 `x-rust-darwin-arm64`**）、`verify` success（恰好 7 个非空资产）、tag 时 `release` 发布并附 `docs/release-notes/v0.2.0.md`。若 macOS runner 仍不可用 → `verify` 按设计失败、不发布；**不要**绕过门禁手动补发残缺版（这正是 `v0.1.2` 的教训）；等待 runner 恢复后重跑，或在 Release Notes 与 README 资产表明确标注例外并取得维护者书面决定。
+5. ⬜ 发布后：确认 `v0.2.0` 为 Pre-release、`make_latest` 规则符合预期、取代仅 5 资产的 `v0.1.2`；下载 7 个资产核对大小/哈希（当前无官方 checksums，至少记录 `tmp/review/` 中构建产物 SHA-256），并在 Linux/Windows/macOS 至少各冒烟一个资产（`--version`、`check -c examples/client.json`、最小 echo）。
+6. ⬜ 发布后公告中写明：预览版、非 1.0、未经独立安全审计、`policy` 统计开关默认关闭的行为变化、Rust ≥ 1.85、已知限制（VLESS 服务端间歇超时、单流吞吐跨时刻不稳定、metrics 无 memstats/pprof 等）与不完整的 `v0.1.2` 已被取代。
+7. 待办（lead）：把 `v0.2.0` 的 release run 结果（run id、job 结论、7 个资产名与大小）补入本文件 §7.3、§8.8 与 `docs/P5_REPORT.md` §9；决定是否 / 何时把 `feat/p5-hardening` 合入 `main`（`main` 目前仍 `74dbec2`、版本 `0.1.1`）。
 ### 10.2 正式 `1.0.0`（在预发布之后）
 
 1. 确认 §1–§8 全部 ✅ 或经 `lead` 书面接受的 ➖；任何 ⬜ 都必须有明确处置（补齐，或由 lead 修订 1.0 范围并以书面缺口清单写入 Release Notes），否则不发 1.0。
-2. 特别地，以下硬性缺口必须闭环：单流吞吐在空载机可复现达标（或修订 DoD 数值并记录理由）；VLESS 服务端超时根因定位并修复、互通连续多次整跑全绿；覆盖率引导 fuzz 真实运行并有持续时长记录；外部独立安全评审完成且问题关闭；`release.yml` 七资产真实产出并冒烟；`SECURITY.md`、部署/故障排查、校验和/签名、稳定分支与发布/响应/上游同步流程建立。此外：对 lead 的 `vless_enc` padding 溢出修复做独立复核（已修复，§5.7），并在修复后的 `00B15A8A…`（或更新的）二进制上重跑 §9 的 bench / interop / stability（§6.10）。
+2. 特别地，以下硬性缺口必须闭环：单流吞吐在空载专用机上可复现达标（或修订 DoD 数值与「核心场景」口径并记录理由；13:14 构建两轮 PASS 但 12:51 同代码 FAIL，且默认 32 KiB relay 缓冲是可验证主因，见 §6.2/§6.5）；VLESS 服务端超时根因定位并修复、互通连续多次整跑全绿；持续时长 / 覆盖率引导 fuzz 与握手级 target（短时 libFuzzer 已在 CI 跑通，§5.4–5.6）；外部独立安全评审完成且问题关闭（§8.6）；`release.yml` 在 P5 提交上七资产真实产出并做各资产冒烟（§7.3–7.4）；`SECURITY.md`、部署/故障排查、校验和/签名、稳定分支与发布/响应/上游同步流程建立；对 `vless_enc` padding 溢出修复做独立复核并将复现输入加入 fuzz 回归语料（§5.7）；在最终发布二进制上重跑互通与稳定性（§6.10）。
 3. 重跑 §9 全部门禁并把原始输出（测试计数、审计报告、fuzz 报告、基准 JSON、稳定性 JSON）归档为发布资产或附在 Release 说明中。
 4. `lead` 打带签名的 `v1.0.0` tag；人工下载复核 `--version` 与校验和。
 5. 发布 Release Notes（已支持 / 未支持 / 已知风险 / 升级说明 / 安全披露渠道），更新 README 状态行与 `docs/ROADMAP.md` §10。

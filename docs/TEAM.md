@@ -29,6 +29,9 @@
 
 ## 当前状态速览
 
-- v0.1.1 已发布；主线 `main` 已合并 P1–P4 与多轮审计修复（见 `git log` 与 `README.md`）。
-- 已知缺口见 `README.md`「未实现与已知限制」与 `docs/ROADMAP.md` §10 未勾选项：
-  依赖审计（cargo-deny/audit）、fuzz 目标、Metrics 导出、`policy` 其余超时、DNS/FakeDNS/observatory/reverse/WireGuard/ECH 等。
+- **v0.1.1** 曾发布在 `main`（`c133e60`，7 个预编译资产）；`main` 已合并 P1–P4 与多轮审计修复（见 `git log` 与 `README.md`），当前 `main` = `74dbec2`，尚未合入 P5。
+- **v0.1.2**（2026-12-16）由维护者基于 `d876954` 手动发布，只含 Linux ×3 + Windows ×2 共 5 个资产（缺 macOS 两个）：其 `release.yml` run 的两个 macOS job 因 GitHub 托管 macOS runner 排队超时被取消；一次试验性 `workflow_dispatch` 中 `darwin-amd64` 构建成功，证明代码可编译，问题在 runner 可用性。
+- **v0.2.0 预览版（2026-12-17）**：P5 硬化改动已提交于分支 `feat/p5-hardening` @ `301d4db` 并推送；版本号 `0.2.0`。CI run **49987247616** 10/10 job success（rustfmt、clippy、三平台 test、依赖审计、确定性 fuzz-smoke ×2、Xray 互通、libFuzzer 短跑）。内容：metrics 导出、statsUserOnline、policy 默认值对齐 Xray、`deny.toml` 依赖审计（两条 advisory 升级根治，MSRV 升至 1.85）、6 个 fuzz 目标、`scripts/bench_compare.py`。v0.2.0 取代 `v0.1.2`，要求完整 7 个资产（含 darwin）。
+- P5 已补齐的控制面：`metrics`（`/debug/vars` expvar 形状）、`statsUserOnline` 与 4 个在线统计 RPC / CLI 子命令、`policy` 的 `handshake`（默认 60 s）等其余超时；统计开关缺省为 `false`（行为变化，配置需显式打开）。
+- 仍缺（1.0 阻断或剩余项，详见 `docs/P5_REPORT.md`、`docs/RELEASE_CHECKLIST.md`、`README.md`「未实现与已知限制」）：DNS / FakeDNS、TUN / tproxy、WireGuard、ECH、observatory / URLTest、reverse、Dokodemo 端口转发、mixed 入站、Vision splice、xmux / HTTP3、finalmask UDP、xorpub / random / xdrive、Routing / Commander / Reflection gRPC；VLESS 服务端间歇性超时根因；单流吞吐跨时刻不稳定；外部独立安全评审、持续 fuzz、72 小时稳定性实跑、各资产运行冒烟、`SECURITY.md`、部署/排查文档、校验和/签名与发布/响应流程。
+- 协作提醒：过程证据在未跟踪的 `tmp/p5/`、`tmp/review/`（不随仓库分发）；提交由 `lead` 统一执行。

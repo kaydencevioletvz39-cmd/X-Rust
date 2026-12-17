@@ -8,10 +8,10 @@
 - 示例配置：[examples/client.json](examples/client.json)、[examples/server.json](examples/server.json)、[examples/xrayr-xray-core.json](examples/xrayr-xray-core.json)
 - 协议兼容性与缺口以本 README 为准
 
-> **状态：v0.1.1 已发布；`main` 工作树包含尚未提交的 P5 硬化改动（控制面补齐、依赖审计、fuzz、基准验证；尚未发新版本、尚未升版号）—— 能用，但不是 Xray 的功能超集，也还不是 1.0。**
+> **状态：v0.2.0 预览版（2026-12-17，分支 `feat/p5-hardening` @ `301d4db`，含控制面补齐、依赖审计、fuzz 与基准验证）—— 能用，但不是 Xray 的功能超集，也不是 1.0，且未经独立安全审计。**
 > 核心代理协议（VLESS、VMess、Trojan、Shadowsocks，含 Mux.Cool/XUDP、VLESS Encryption `mlkem768x25519plus` native 模式、Shadowsocks 2022 relay 与 SIP003 插件）、常用传输（RAW/TCP、WS、HTTPUpgrade、gRPC、h2、XHTTP、mKCP、QUIC、DomainSocket、finalmask 的 TCP 子集）、安全层（TLS + uTLS 风格指纹、REALITY、XTLS Vision padding 模式）以及控制面（Xray 兼容的 access/error 日志、流量统计与按用户在线 IP、`/debug/vars` metrics 导出、gRPC API）已与真实 Xray-core **v1.8.20 / v26.11.9** 双向互通；互通矩阵存在低频间歇性超时（见[已知限制](#已知限制与注意事项)）。Hysteria2、WireGuard、TUN、ECH 等尚未实现，详见[未实现与已知限制](#未实现与已知限制)。把当前版本称为“支持 Xray 所有协议”是不准确的。
 >
-> P5 交付内容、DoD 对照与剩余项见 [docs/P5_REPORT.md](docs/P5_REPORT.md)，发布门禁见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+> P5 交付内容、DoD 对照与剩余项见 [docs/P5_REPORT.md](docs/P5_REPORT.md)，发布门禁见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。v0.2.0 取代 2026-12-16 的 `v0.1.2`（该版 Release 仅 5/7 资产，缺 macOS 两个，详见 [docs/P5_REPORT.md](docs/P5_REPORT.md)「发布历史」）；`main` 仍停在 `v0.1.1` 的 `74dbec2`，尚未合入 P5。
 
 ## 目录
 
@@ -397,26 +397,29 @@ Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_
 
 ### 最近一次验证结果
 
-**P5 验证结果（2026-12-17，`main` 工作树 = `74dbec2` + P5 未提交改动，Windows 11 + Rust 1.100.1；原始证据在 `tmp/p5/`，不入版本库）**
+**v0.2.0 验证结果（2026-12-17）**
 
-> 两个最终构建：12:51:43 的 `20B0FA9E…`（12,833,792 字节）含全部 P5 功能改动，性能 / 稳定性 / 互通数字取自它；13:14:39 的 `00B15A8A…`（12,835,328 字节）只在此基础上多出 `vless_enc` padding 溢出修复与 2 个回归单测，测试计数与 fuzz 冒烟以它为准，但**未在它上面重跑 bench / interop / stability**。
+- 代码：`feat/p5-hardening` @ `301d4db`（已推送）＋ 版本号升至 `0.2.0`；`main` 仍 `74dbec2`。
+- CI（GitHub Actions，真实托管 runner）：run **49987247616**（push `feat/p5-hardening`）**10/10 个 job 全部 success**：`rustfmt`、`clippy`、`Test and build`（ubuntu / macos / windows）、`Dependency audit (cargo-deny + cargo-audit)`、`Parser fuzz smoke`（ubuntu + windows）、`Xray-core interop (v1.8.20 and v26.11.9)`、`cargo-fuzz smoke (libFuzzer, ubuntu-latest)`。
+- 本机（Windows 11 + Rust 1.100.1）release 二进制：12:51:43 的 `20B0FA9E…`（12,833,792 字节，全部 P5 功能改动）与 13:14:39 的 `00B15A8A…`（12,835,328 字节，仅多出 `vless_enc` padding 溢出修复 + 2 个回归单测）。性能/内存/稳定性取自 13:14 构建（与 12:51 同一份 relay 数据面代码）；`cargo test --locked` 的 lib **226** / integration 39 / control_plane 23 / p1_security 6 / robustness 13 在 13:14 修复后全过，fmt、clippy `-D warnings` 通过。
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --locked --lib` | **226 passed**（修复后最终工作树；原 224 + `vless_enc` 的 2 个 padding 溢出回归单测） |
-| `cargo test --locked --test integration` | **39 passed** |
-| `cargo test --locked --test control_plane` | **23 passed**（新增 `metrics` 配置校验 / 监听 `/debug/vars` / 伪出站 tag、`statsUserOnline` 按活跃会话与 IP 计数、忽略回环来源且默认关闭、以及 4 个在线统计 RPC 的端到端用例） |
-| `cargo test --locked --test p1_security` | **6 passed** |
-| `cargo test --locked --test robustness` | **13 passed** |
-| `cargo fmt --all --check` / `cargo clippy --locked --all-targets -- -D warnings` | 通过（clippy 曾报 `src/transport/kcp.rs` 两处 `manual_repeat_n`，已修复后复跑通过；padding 修复后再次复跑通过） |
-| `cargo build --locked --release` | 通过：12:51:43 构建 `20B0FA9E…`（12,833,792 字节）；修复后 13:14:39 重建 `00B15A8A…`（12,835,328 字节） |
-| `scripts/verify_control_plane.py` | **16/16** 检查通过（脚本的测试配置补上了 `policy.system` 四个开关——开关缺省为 false 后不再自动计数） |
-| `tests/xray_interop.py --version both`（release `20B0FA9E…`，12:55 单独整跑） | **144/144**（1.8.20 72/72、26.11.9 72/72，exit 0，正常方向约 0.47–0.64 s）。但这是间歇性结果：同一天 5 个 release 构建共 8 次完整整跑只有 2 次 144/144，其余 6 次为 141–143/144（合计 1143/1152 方向通过），9 个失败全部是「Xray 作客户端 → x-rust 作 VLESS 服务端」方向在 `tls` / `ws` / `ws-tls` 传输上的约 15.5 s 探针超时，详见[已知限制](#已知限制与注意事项)与 [docs/P5_REPORT.md](docs/P5_REPORT.md) |
-| 依赖审计 | `cargo deny check`：advisories / bans / licenses / sources 全 ok（bans 10 条重复大版本 warning）；`cargo audit`：188 个依赖 0 漏洞 0 告警 |
-| fuzz | 6 个目标 × 每目标 50,000 输入（主种子，release + debug assertions）= 300,000 输入 0 panic；另两个附加种子各 300,000 输入同样 0 panic。本机 Windows 未能构建 libFuzzer 二进制，只做了 `cargo +nightly check` 与确定性冒烟。人工定向探针另复现了 1 个确定性冒烟未命中的真实缺陷：VLESS Encryption 的 padding 规则解析整数溢出（debug 构建 panic、release 构建回绕后接受超限配置）——**已在本轮修复**并补 2 个回归单测（修复后 lib 226，重建的 `fuzz_smoke` 6 × 50,000 再次 0 panic，`tmp/p5/fuzz-smoke-after-fix.json`），详见[已知限制](#已知限制与注意事项) |
-| 对等基准 vs Xray（`bench_compare.py`，release `20B0FA9E…`，12:52 主运行，7 轮 × 4 s，`ok=true`、0 错误） | 32 并发吞吐 **1.0770x / 1.0446x**（对 26.11.9 / 1.8.20；481.19 vs 446.81 / 460.66 MiB/s）PASS；p50 连接建立 **0.8997x / 0.8900x**（0.906 vs 1.007 / 1.018 ms）PASS；**单流吞吐 0.6640x / 0.6219x FAIL（112.74 vs 169.79 / 181.29 MiB/s，要求 ≥ 0.90）**。汇总 5 个 release 构建的 12 个有效判定：并发 12/12、p50 12/12 达标，单流仅 3/12 达标（均在非最终构建上；首轮构建曾一轮两项均达标，09:44 构建为 0.5774x / 0.7096x）。**DoD 第 4 条判为未达标**（仅覆盖 SOCKS5→freedom 明文回环；TLS/REALITY/Vision 未测） |
-| 稳定性（`20B0FA9E…`） | 未修改的 `stability_smoke.py` 60 s（`--interval 0.1`）：socks 582 请求 0 失败，RSS 8356→8440 KiB（+84）；vless 575 请求 0 失败，RSS 8392→8624 KiB（+232，client+server 两进程）。150 s 长跑（25 req/s，包装器仅把监听端口移出 Windows 临时端口范围）：socks 3439 请求 0 失败，RSS 8396→8684 KiB（+288，100 s 后平台化）；vless 3497 请求 0 失败，RSS 8424→8856 KiB（+432，两进程合计）。更早 09:44 构建上 vless 在 50 req/s 下因测试机临时端口耗尽失败 84 次（客户端侧）。**未做 72 小时实跑** |
+| CI 全部门禁 | **10/10 success**（见上；日志核对：`audit` job 输出 `advisories ok, bans ok, licenses ok, sources ok`） |
+| `cargo test --locked`（本机，修复后） | lib **226**（含 `vless_enc` 2 个 padding 溢出回归单测）/ integration **39** / control_plane **23** / p1_security **6** / robustness **13**，0 failed |
+| `cargo fmt --all --check` / `cargo clippy --locked --all-targets -- -D warnings` | 本机通过；CI `rustfmt`、`clippy` job 亦通过 |
+| `cargo build --locked --release` | 本机通过：`20B0FA9E…`（12,833,792 字节）→ `00B15A8A…`（12,835,328 字节）；`--version` 随 0.2.0 升版 |
+| `scripts/verify_control_plane.py` | **16/16**（脚本的测试配置补上 `policy.system` 四开关——统计开关缺省为 false 后不再自动计数） |
+| 依赖审计（CI `audit` job + 本机） | `cargo deny check`：advisories / bans / licenses / sources 全 ok（bans 10 条重复大版本 warning）；`cargo audit --deny warnings`：188 个依赖 0 漏洞 0 告警。两条初检 advisory 已通过依赖升级根治 |
+| fuzz — 本机确定性冒烟 | `fuzz_smoke` 6 目标 × 50,000 输入 = 300,000 输入 0 panic（主种子，release + debug assertions；修复后重建再跑一次仍 0 panic）；另两个附加种子各 300,000 输入 0 panic |
+| fuzz — CI libFuzzer（ubuntu + nightly + cargo-fuzz 0.13.2） | **真实跑通**：6 个 target 共 **1,152,077 次输入、0 崩溃、0 超时**——`sniff`、`http_framing`、`http_authority`、`address_targets`、`vless_enc_parse` 各 200,000 次（达 `-runs` 上限），`mux_read_frame` 152,077 次（达 `-max_total_time=20` 时限）；新增覆盖语料 1,876 个单元。**仍是每目标 ≤20 s 的短时冒烟，不是持续 fuzz**；仅覆盖 6 个 parse 级入口 |
+| 互通 — CI `interop` job（ubuntu） | success：下载官方 Xray v1.8.20 与 v26.11.9，跑完整主矩阵 + 26.11.9 的 P1 与 XHTTP 块（含离线 REALITY，Go dest） |
+| 互通 — 本机（release，Windows） | 12:51 构建 `20B0FA9E…` 在 12:55 整跑 **144/144**（1.8.20 72/72、26.11.9 72/72），但同日 8 次完整整跑合计 1143/1152，9 个失败全部是「Xray 作客户端 → x-rust 作 VLESS 服务端」方向在 `tls`/`ws`/`ws-tls` 上的约 15.5 s 探针超时；**13:14 构建 `00B15A8A…` 未在本机重跑互通**（只差 padding 解析加固）。间歇性超时仍是未定位的已知风险 |
+| 对等基准 vs Xray（`bench_compare.py`，**13:14 构建 `00B15A8A…`**，本机回环 SOCKS5→freedom，7 轮 × 4 s × 32 并发，取中位；两轮 `ok=true`、0 错误） | **vs Xray 26.11.9**：单流 **1.0171x / 1.3240x**、并发 **1.0651x / 1.0595x**、p50 建连 **0.8629x / 0.9968x**；**vs Xray 1.8.20**：单流 **1.5208x / 1.4629x**、并发 **1.0452x / 1.0404x**、p50 **0.8377x / 0.9069x**——两轮三项全部 PASS（吞吐比 ≥0.90、p50 比 ≤1.10）。**但同一 relay 代码的 12:51 构建 `20B0FA9E…` 当轮单流为 0.6640x / 0.6219x FAIL**，更早构建 0.577–1.329x；单流 4 MiB 冷流在这台共享桌面上跨时刻高度不稳定。**DoD 第 4 条不能宣布稳定通过**：结论是「13:14 最终构建两轮全过、跨时刻不稳定；默认 32 KiB relay 缓冲是可验证的主因」——诊断中仅把 `policy.levels."0".bufferSize` 设为 128 KiB 即令 4 MiB 冷流中位 +38%、64 MiB 单连接 +30%（`tmp/review/single-stream-diag.json`）。仅覆盖明文 SOCKS→freedom TCP；TLS/REALITY/Vision/XHTTP、真实网络、UDP/mux、长连接稳态与 >32 并发未测 |
+| 内存足迹与体积（同配置单进程 socks→freedom；`tmp/review/memory-footprint.json`） | idle 工作集 x-rust **7.80 MiB** vs Xray 26.11.9 **21.90** / 1.8.20 **19.30** MiB；32 并发回显 8 s 期间峰值工作集 **11.43** vs **33.11 / 33.35** MiB；负载后私有提交 **5.09** vs **66.64 / 36.10** MiB（约 1/13、1/7）；二进制 **12.24 MiB**（12,835,328 B）vs **33.25 / 26.43** MiB（小 54–63%） |
+| 稳定性（`20B0FA9E…`；13:14 构建未重跑） | 未修改的 `stability_smoke.py` 60 s：socks 582 请求 / vless 575 请求均 0 失败，RSS +84 / +232 KiB；150 s 长跑（25 req/s，包装器仅把监听端口移出 Windows 临时端口范围）socks 3439 / vless 3497 请求均 0 失败，RSS +288 / +432 KiB、平台化；更早 09:44 构建上 vless 50 req/s 因测试机临时端口耗尽失败 84 次（客户端侧）。**未做 72 小时实跑，未测长期泄漏** |
 
+> 证据：CI 见 GitHub Actions run [49987247616](https://github.com/kaydencevioletvz39-cmd/X-Rust/actions/runs/49987247616)（复核快照在 `tmp/review/docs-gh-run-49987247616.json`）；本机原始数据在 `tmp/review/perf.md`、`memory-footprint.json`、`single-stream-diag.json` 与 `tmp/p5/perf-report.md` §9（均不入版本库）。
 更早一次基线（2026-12-16，v0.1.1 标签后的 `74dbec2`，clippy 清零、policy/传输加固、XHTTP `stream-up`/`stream-one` 双向互通与 TLS 兼容性字段后），Windows + Rust 1.100.1（此时 `control_plane` 为 18 passed、`lib` 为 217 passed，已被上表取代；互通同样记录为 144/144）：
 
 | 检查 | 结果 |
@@ -474,7 +477,8 @@ src/
 ├── geodata.rs         geosite.dat / geoip.dat 解析（手写 protobuf）与资源查找
 ├── core.rs            实例构建、监听、入站握手、出站调度、双向转发、计数与 access 日志
 ├── accesslog.rs       Xray 兼容的 access/error 日志文件、时间戳、重开与轮转检测
-├── stats.rs           计数器注册/查询/重置、policy 设置、转发路径的流量上报
+├── stats.rs           计数器注册/查询/重置、online map（statsUserOnline）、policy 设置、转发路径的流量上报
+├── metrics.rs         Xray expvar 兼容的 `/debug/vars` 导出（`metrics.listen` 监听与 `metrics.tag` 伪出站）
 ├── api/
 │   ├── mod.rs         API 入站上的 gRPC 分发（StatsService / HandlerService / LoggerService）
 │   ├── proto.rs       Xray proto 的手写编解码（Stats、User、AlterInbound 等消息）
@@ -583,6 +587,10 @@ scripts/
   - `clippy`：`cargo clippy --locked --all-targets -- -D warnings`（无 `-A` 放行，告警即失败）
   - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、`--test robustness`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
   - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块、用 `xhttp` 过滤跑一遍 XHTTP 块（含 `stream-up`/`stream-one` 双向）
+  - `audit`（ubuntu）：`cargo deny --color never check`（advisories / bans / licenses / sources，`deny.toml`、`ignore = []`）+ `cargo audit --color never --deny warnings`，工具钉在 cargo-deny 0.22.3 / cargo-audit 0.23.0
+  - `fuzz-smoke`（ubuntu + windows，稳定版）：构建 `fuzz_smoke` 并每目标 50,000 输入（确定性冒烟）
+  - `fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2）：对 `cargo +nightly fuzz list` 的 6 个目标逐个 `cargo fuzz run … -- -max_total_time=20 -runs=200000 -max_len=8192 -timeout=10`，失败时上传 `fuzz/artifacts/` 与 `fuzz/corpus/`
+  - 以上 7 个 job（含 `test` 的 3 个矩阵任务共 10 个）在 run 49987247616 上全部 success；v0.2.0 的最终提交（版本号/branch 变更）将再跑一遍 CI
 - `.github/workflows/release.yml`：推送 `v*` 标签（或 `workflow_dispatch` 的 dry-run）构建并发布 7 个预编译资产，文件名固定：
 
   | 资产 | Rust target |
@@ -599,11 +607,11 @@ scripts/
 - `scripts/verify_control_plane.py`：只用构建好的 `x-rust` 验证 XrayR-rs 风格配置的 `check`/`run`、access 日志（用 XrayR-rs 解析器的 Python 移植断言字段）、`x-rust api` 的统计读取/reset 与 `RestartLogger`、`AlterInbound` 的 `AddUser`/`RemoveUser`（对实现了 `UserStore` 的 VLESS 入站返回成功）以及 `--version`，共 16 项检查。
 - `scripts/bench.py`：回环吞吐（单流 + 并发）与连接建立延迟（p50/p95/p99），输出 `BENCH_RESULT <json>`。
 - `scripts/stability_smoke.py`：持续建连/回显并采样 RSS，默认 72 小时，可用 `--seconds` 缩短为冒烟。注意：在 Windows 默认动态端口范围较小（如 1024–15000）的机器上，脚本用 `bind(0)` 选的监听端口可能与客户端临时端口冲突，且高频短连接长跑会耗尽临时端口——这只影响压测客户端，不是 x-rust 报错；高频长跑请降低频率或使用非临时端口段。
-- **P5 新增的工程化产物**（2026-12-17，未提交工作树；详细结果见 [docs/P5_REPORT.md](docs/P5_REPORT.md)）：
+- **P5 新增的工程化产物**（2026-12-17，已随 v0.2.0 提交于 `feat/p5-hardening` @ `301d4db` 并在 CI run 49987247616 通过；详细结果见 [docs/P5_REPORT.md](docs/P5_REPORT.md)）：
   - `scripts/bench_compare.py`：x-rust 与真实 Xray-core 的对等回环基准（相同 SOCKS→freedom 配置、同一个 echo 与压测器、7 轮交替引擎顺序取中位），输出 `BENCH_COMPARE_RESULT <json>`，按 DoD 判定单流吞吐 / 32 并发吞吐 / p50 连接延迟；只覆盖明文 SOCKS→freedom，不代表 TLS/REALITY/Vision 场景。
   - `deny.toml` + CI `audit` job：`cargo-deny 0.22.3`（advisories / bans / licenses / sources，`ignore = []`，禁止 OpenSSL/native-tls）+ `cargo-audit 0.23.0 --deny warnings`。首次审计的 2 条 advisory（`curve25519-dalek 4.1.3` RUSTSEC-2026-0620、`rustls-pemfile 2.2.0` RUSTSEC-2025-0134）已通过依赖升级根治：`x25519-dalek 3.0.0 → curve25519-dalek 5.1.0`、移除 `rustls-pemfile` 改用 `rustls::pki_types::pem::PemObject`；`rust-version` 随之升到 1.85。
-  - `fuzz/` + CI `fuzz-smoke`（ubuntu + windows，稳定版确定性冒烟）与 `fuzz`（ubuntu + nightly + cargo-fuzz，每目标 20 秒）job：6 个 cargo-fuzz 目标（`sniff`、`http_framing`、`http_authority`、`address_targets`、`mux_read_frame`、`vless_enc_parse`）与共享 harness crate `x-rust-fuzz-harness`（含 `fuzz_smoke` 二进制）。本机只验证了确定性冒烟与 `cargo +nightly check`，libFuzzer 运行留给 CI，且 CI 尚未在真实 runner 上跑过。
-  - **P5 状态**：控制面补齐（metrics / statsUserOnline / policy 默认值）、依赖审计、fuzz 目标与 CI job、对等基准与短时稳定性冒烟已落地；单流吞吐未稳定达到 DoD 门槛、VLESS 服务端间歇性超时待排查；外部安全评审、72 小时稳定性实跑、跨平台 release 真实构建、真机 CDN/抗探测评估仍未完成，1.0 尚不具备发布条件。
+  - `fuzz/` + CI `fuzz-smoke`（ubuntu + windows，稳定版确定性冒烟，每目标 50,000 输入）与 `fuzz`（ubuntu + nightly + cargo-fuzz，每目标 20 秒 / 200,000 runs 上限）job：6 个 cargo-fuzz 目标（`sniff`、`http_framing`、`http_authority`、`address_targets`、`mux_read_frame`、`vless_enc_parse`）与共享 harness crate `x-rust-fuzz-harness`（含 `fuzz_smoke` 二进制）。本机 Windows 不能构建 libFuzzer，本机只做确定性冒烟与 `cargo +nightly check`；**libFuzzer 已在 CI（ubuntu）真实跑通：6 个目标共 1,152,077 次输入、0 崩溃，新增语料 1,876 个单元**（`mux_read_frame` 152,077 次达 20 s 时限，其余 5 个各 200,000 次达上限；`vless_enc` padding 溢出缺陷由人工定向探针发现并已修复，其复现输入目前只在 Rust 单测中，未加入 fuzz 语料）。
+  - **P5 状态 / v0.2.0 预览版**：控制面补齐（metrics / statsUserOnline / policy 默认值）、依赖审计、fuzz 目标与 CI 门禁、对等基准、内存/体积对比与短时稳定性冒烟已落地；CI 10/10 通过。**仍未解决 / 未完成**：VLESS 服务端（Xray 作客户端 → x-rust 作服务端）间歇性约 15.5 s 超时待排查；单流吞吐在 13:14 构建两轮全过但跨时刻不稳定（12:51 同代码 0.664x / 0.622x），DoD 第 4 条不作稳定通过结论；外部独立安全评审、72 小时稳定性实跑、真机 CDN 与抗主动探测评估未做；七资产发布流水线在 P5 提交上的最终构建结果见 [docs/P5_REPORT.md](docs/P5_REPORT.md)「发布历史」与 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) §7。**1.0 尚不具备发布条件。**
 
 ## License
 

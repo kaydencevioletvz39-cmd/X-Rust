@@ -31,9 +31,66 @@ env:
   ASSET_DARWIN_ARM64: x-rust-darwin-arm64
 
 jobs:
+  validate:
+    name: Validate version and release notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      make_latest: ${{ steps.check.outputs.make_latest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo.toml version matches the tag and release notes exist
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # First `version = "..."` line in Cargo.toml is the package version.
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read the package version from Cargo.toml"
+            exit 1
+          fi
+          notes="docs/release-notes/v${version}.md"
+          echo "Cargo.toml version: $version"
+          echo "Release notes: $notes"
+          if [ ! -s "$notes" ]; then
+            echo "::error::Missing or empty release notes file $notes (a hand-written release note is required for v${version})"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "v${version}" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo.toml version v${version}"
+              exit 1
+            fi
+            echo "Tag $GITHUB_REF_NAME matches Cargo.toml version."
+          else
+            echo "Not a tag push ($GITHUB_EVENT_NAME): checked version/release-notes consistency for v${version}."
+          fi
+          # 0.x (and any -rc/-beta suffixed) versions are previews: publish
+          # them as GitHub Pre-releases so they never become "Latest" over a
+          # stable release.
+          major="${version%%.*}"
+          prerelease=false
+          make_latest=true
+          if [ "$major" = "0" ] || [[ "$version" == *-* ]]; then
+            prerelease=true
+            make_latest=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
+          echo "Publish as prerelease=$prerelease make_latest=$make_latest"
+
   build:
     name: Build ${{ matrix.asset }} (${{ matrix.target }})
+    needs: validate
     runs-on: ${{ matrix.os }}
+    # Never let a queued runner hang the release for hours: a timed-out
+    # build fails the workflow, and `verify` below turns that into a hard
+    # "missing asset" failure instead of a silently partial release.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -108,13 +165,19 @@ jobs:
   verify:
     name: Verify the 7 release assets
     needs: build
+    # `always()` so a failed or cancelled build job (for example a macOS
+    # runner that never became available) still runs this check and fails
+    # the workflow because assets are missing. Without it GitHub would skip
+    # `verify` and `release` and leave a green-looking partial run.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Check asset names
+      - name: Check asset names (exactly 7, all non-empty)
         run: |
           set -euo pipefail
           expected=(
@@ -128,16 +191,23 @@ jobs:
           )
           fail=0
           for asset in "${expected[@]}"; do
-            if [ -f "dist/$asset" ]; then
+            if [ -s "dist/$asset" ]; then
               echo "ok: dist/$asset ($(stat -c%s "dist/$asset") bytes)"
             else
-              echo "MISSING: dist/$asset"
+              if [ -e "dist/$asset" ]; then
+                echo "::error::EMPTY: dist/$asset"
+              else
+                echo "::error::MISSING: dist/$asset"
+              fi
               fail=1
             fi
           done
           extra=$(ls dist | grep -v -x -F -f <(printf '%s\n' "${expected[@]}") || true)
           if [ -n "$extra" ]; then
-            echo "unexpected extra assets:"; echo "$extra"; fail=1
+            echo "::error::unexpected extra assets:"; echo "$extra"; fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::release assets are incomplete (need exactly 7); refusing to publish"
           fi
           exit $fail
       - uses: actions/upload-artifact@v4
@@ -147,14 +217,48 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
+    needs: [verify, validate]
+    # Only a tag push whose verify job passed (7 assets present) publishes.
+    # workflow_dispatch runs are dry runs; pull_request runs never publish.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true' && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: x-rust-release-assets
           path: dist
+      - name: Re-check the asset set before publishing
+        run: |
+          set -euo pipefail
+          expected=(
+            "$ASSET_LINUX_AMD64"
+            "$ASSET_LINUX_ARM64"
+            "$ASSET_LINUX_ARMV7"
+            "$ASSET_WINDOWS_AMD64"
+            "$ASSET_WINDOWS_ARM64"
+            "$ASSET_DARWIN_AMD64"
+            "$ASSET_DARWIN_ARM64"
+          )
+          fail=0
+          for asset in "${expected[@]}"; do
+            if [ -s "dist/$asset" ]; then
+              echo "ok: dist/$asset ($(stat -c%s "dist/$asset") bytes)"
+            else
+              echo "::error::missing or empty asset: $asset"
+              fail=1
+            fi
+          done
+          count=$(ls dist | wc -l)
+          if [ "$count" -ne 7 ]; then
+            echo "::error::expected exactly 7 assets, found $count"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::refusing to publish an incomplete release"
+          fi
+          exit $fail
       - name: Remove previous release for this tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -163,4 +267,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          # Hand-written notes are mandatory (validated by the `validate` job).
+          body_path: docs/release-notes/${{ github.ref_name }}.md
+          name: X-Rust ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.validate.outputs.make_latest }}
+          fail_on_unmatched_files: true
