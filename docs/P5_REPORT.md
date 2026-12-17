@@ -1,10 +1,10 @@
 # X-Rust P5（硬化与发布）交付报告
 
 > 日期：2026-12-17（Asia/Hong_Kong）　角色：p5-docs（技术文档与发布工程师，task-8）
-> 代码基线：**v0.2.0 预览版** —— P5 硬化改动已提交为 `301d4db`（分支 `feat/p5-hardening`，已推送 `origin/feat/p5-hardening`；`main` 仍为 `v0.1.1` 的 `74dbec2`，尚未合入），版本号升至 `0.2.0`（2026-12-17）。本报告最初基于 `74dbec2` + 未提交工作树写成，v0.2.0 定稿时已把「未提交 / CI 未跑 / 13:14 构建未复测」等状态更新为最终事实。
+> 代码基线：**v0.2.0 预览版（仅 Linux ×3 + Windows ×2 共 5 个资产；自 v0.2.0 起放弃 macOS）** —— P5 硬化 `301d4db` → 版本号/发布说明/发布门禁 `134b792`（`release: v0.2.0 (preview)`），均在分支 `feat/p5-hardening`（已推送；`main` 仍为 `v0.1.1` 之后的 `74dbec2`，尚未合入）；之后追加「放弃 macOS、改为 5 资产」的发布调整（`release.yml`、`ci.yml`、CHANGELOG、Release Notes 由 lead 改）。本报告最初基于 `74dbec2` + 未提交工作树写成，v0.2.0 定稿时已把「未提交 / CI 未跑 / 13:14 构建未复测」等状态更新为事实；16:48 再按「放弃 macOS」的决定更新平台范围与发布历史。**最终发布提交 `af364ed`（放弃 macOS、改为 5 资产）→ annotated tag `v0.2.0`（`432c170` → `af364ed`）；CI run `50014687815`（分支 push）与 `50014723151`（tag push）均 9/9 job success；release run `50014723025` success（validate → 5 个构建 → `Verify the 5 release assets` → `Publish GitHub Release`），`v0.2.0` 于 2026-12-17T08:57:20Z 以 Pre-release 发布、5/5 资产齐全（大小与 SHA-256 见 §9.1 / §9.6）。此后仅有一个 docs-only 同步提交（本报告所在提交），只改文档，不改变 tag、代码或已发布资产。**
 > 原始证据位于未跟踪的 `tmp/p5/`、`tmp/review/`（不随版本库分发）；本报告只引用其中实际存在的内容，未完成的项一律标为未完成。
 > 配套文档：[ROADMAP.md](ROADMAP.md) §10、[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)、[CHANGELOG.md](../CHANGELOG.md)、[README.md](../README.md)。
-> **定稿说明（v0.2.0，2026-12-17 15:05 更新）**：① CI：run **49987247616**（`feat/p5-hardening` @ `301d4db`）**10/10 job success**，其中 `audit`、`fuzz-smoke`（ubuntu + windows）、`fuzz`（ubuntu + nightly + libFuzzer）、`interop` 均为首次在真实托管 runner 上运行并通过；libFuzzer 6 个 target 共 **1,152,077 次输入、0 崩溃**（`mux_read_frame` 152,077 次达 20 s 时限，其余 5 个各 200,000 次达上限），新增语料 1,876 个单元。② 修复 `vless_enc` padding 解析整数溢出的改动已随 `301d4db` 提交（不再是"工作树"），修复后 lib **226** / integration 39 / control_plane 23 / p1_security 6 / robustness 13 全过。③ 性能、内存与单流诊断更新为 **13:14:39 构建 `00B15A8A…`** 的新实测（`tmp/review/perf.md`）：两轮 `bench_compare` 三项全 PASS（单流 1.0171x/1.3240x 与 1.5208x/1.4629x），但 12:51 的 `20B0FA9E…` 同代码单流 0.664x/0.622x FAIL，DoD 第 4 条仍**不宣布稳定通过**；内存/体积显著优于 Xray。④ 稳定性数字仍取自 12:51 构建 `20B0FA9E…`（13:14 构建未重跑稳定性）；本机互通取自 12:51 构建（13:14 构建未在本机重跑互通，CI `interop` job 通过）。⑤ 新增「发布历史」一节：`v0.1.2` 只有 5/7 资产的原因与 `release.yml` 的新硬门禁；v0.2.0 七资产的最终实跑结果见 §9。
+> **定稿说明（v0.2.0，2026-12-17 19:50 终稿更新）**：① CI：run **49987247616**（`feat/p5-hardening` @ `301d4db`）**10/10 job success**，其中 `audit`、`fuzz-smoke`（ubuntu + windows）、`fuzz`（ubuntu + nightly + libFuzzer）、`interop` 均为首次在真实托管 runner 上运行并通过；libFuzzer 6 个 target 共 **1,152,077 次输入、0 崩溃**（`mux_read_frame` 152,077 次达 20 s 时限，其余 5 个各 200,000 次达上限），新增语料 1,876 个单元。② 修复 `vless_enc` padding 解析整数溢出的改动已随 `301d4db` 提交（不再是"工作树"），修复后 lib **226** / integration 39 / control_plane 23 / p1_security 6 / robustness 13 全过。③ 性能、内存与单流诊断更新为 **13:14:39 构建 `00B15A8A…`** 的新实测（`tmp/review/perf.md`）：两轮 `bench_compare` 三项全 PASS（单流 1.0171x/1.3240x 与 1.5208x/1.4629x），但 12:51 的 `20B0FA9E…` 同代码单流 0.664x/0.622x FAIL，DoD 第 4 条仍**不宣布稳定通过**；内存/体积显著优于 Xray。④ 稳定性数字仍取自 12:51 构建 `20B0FA9E…`（13:14 构建未重跑稳定性）；本机互通取自 12:51 构建（13:14 构建未在本机重跑互通，CI `interop` job 通过）。⑤ 新增「发布历史」一节（§9，16:48 按放弃 macOS 的决定重写）：`v0.1.2` 只有 5/7 资产的原因、`v0.2.0` 首次 tag（`134b792`）的 2 次 attempt 均因 darwin job 无 runner 被取消而失败、同期 dry-run `49999879115` 7/7 构建成功证明代码可编译；**决定：自 v0.2.0 起放弃 macOS，发布资产为 5 个（Linux musl ×3 + Windows ×2），`release.yml` 校验恰好 5 个非空资产；`v0.1.1` 是最后一个带 darwin 的版本**。最终发布提交 `af364ed` 的 CI 9/9 通过、`v0.2.0` 发布 run `50014723025` success，结果见 §9。
 
 ## 0. 结论摘要
 
@@ -16,7 +16,7 @@
 | 性能 DoD（第 4 条） | ⚠️ **跨时刻不稳定，不宣布稳定通过**：12:51 构建 `20B0FA9E…` 对 Xray 26.11.9 / 1.8.20 并发 1.077x / 1.045x、p50 0.900x / 0.890x PASS，但**单流 0.664x / 0.622x FAIL**；**13:14 构建 `00B15A8A…` 两轮复测三项全 PASS**——单流 1.0171x/1.3240x 与 1.5208x/1.4629x，并发 1.0651x/1.0595x 与 1.0452x/1.0404x，p50 0.8629x/0.9968x 与 0.8377x/0.9069x。同一 relay 代码在不同时刻翻转 → 仅能说并发与 p50 稳定不劣于 Xray、单流本次两轮不低于 Xray；默认 32 KiB relay 缓冲是可验证主因（`bufferSize=128` 诊断 +30–38%）。仅覆盖 SOCKS5→freedom 明文回环场景。另：内存 idle 7.80 vs 21.90/19.30 MiB、二进制 12.24 vs 33.25/26.43 MiB，x-rust 明显更省 |
 | 稳定性 | ⚠️ 部分：12:51 构建上，未修改的冒烟脚本 60 s：socks 582 请求、vless 575 请求，均 0 失败，RSS +84 / +232 KiB；150 s 长跑（25 req/s，包装器仅调整端口）socks 3439 请求、vless 3497 请求也均 0 失败，RSS +288 / +432 KiB、平台化。更早 09:44 构建的 vless 50 req/s 高频长跑因测试机 Windows 临时端口耗尽出现 84 次失败（客户端侧，非 x-rust 报错），降速 25 req/s 后 0 失败。**72 小时实跑未做** |
 | 互通 | ⚠️ 不稳定：**CI `interop` job（run 49987247616，ubuntu，构建自 `301d4db`）success**——真实 Xray 1.8.20 / 26.11.9 主矩阵与追加块在 Linux 上通过。本机 Windows：12:51 构建 `20B0FA9E…` 单独整跑一次 **144/144**（1.8.20 72/72、26.11.9 72/72）；但同日 5 个 release 构建共 8 次完整整跑中只有 2 次 144/144，其余 6 次为 141–143/144，合计 1143/1152 方向通过，**9 个失败方向全部是「Xray 作客户端 → x-rust 作 VLESS 服务端」的 15.5 s 探针超时**（另有定向复测 95/96），根因未定位。**13:14 构建未在本机重跑互通** |
-| 1.0 是否可发布 | **否。** DoD 七条中 0 条完全满足、5 条部分满足、2 条未满足（详见 §2）。仓库内可完成的 P5 工程项已落地，fuzz 发现的 padding 溢出也已修复；但外部安全评审、72 小时稳定性、跨平台 release 真实构建、真机 CDN/抗探测评估、VLESS 服务端间歇性超时与单流吞吐均未闭环 |
+| 1.0 是否可发布 | **否。** DoD 七条中 0 条完全满足、5 条部分满足、2 条未满足（详见 §2）。仓库内可完成的 P5 工程项已落地，fuzz 发现的 padding 溢出也已修复；但外部安全评审、72 小时稳定性、各发布资产的运行冒烟（`v0.2.0` 已成功发布、5 资产齐全，但仅核对名称/大小/摘要，未在真机运行；macOS 已放弃）、真机 CDN/抗探测评估、VLESS 服务端间歇性超时与单流吞吐均未闭环 |
 
 ## 1. 交付清单（本次 P5 改动）
 
@@ -45,7 +45,7 @@
 
 ### 1.4 文档（p5-docs 产出）
 
-- 更新 [README.md](../README.md)：状态行、控制面表格（`metrics`、`StatsService`、`policy`、CLI）、配置参考（`policy` 默认值、`metrics` 示例与语义）、未实现与已知限制（删除 `statsUserOnline` 不生效 / Metrics 未实现的旧表述，补充在线 map、metrics 与握手默认值的准确限制）、最近一次验证结果、工程化（audit / fuzz / 基准 / P5 状态）、最低 Rust 版本 1.85。
+- 更新 [README.md](../README.md)（2026-12-17 16:48 追加放弃 macOS 的平台范围：新增「支持平台」节——Linux ×3 + Windows ×2 为支持平台，macOS 自 v0.2.0 起放弃，`v0.1.1` 为最后带 darwin 的版本，含原因与证据；release.yml 改为 5 资产；CI test 矩阵改为 ubuntu + windows）：状态行、控制面表格（`metrics`、`StatsService`、`policy`、CLI）、配置参考（`policy` 默认值、`metrics` 示例与语义）、未实现与已知限制（删除 `statsUserOnline` 不生效 / Metrics 未实现的旧表述，补充在线 map、metrics 与握手默认值的准确限制）、最近一次验证结果、工程化（audit / fuzz / 基准 / P5 状态）、最低 Rust 版本 1.85。
 - 更新 [docs/ROADMAP.md](ROADMAP.md)：L4/L5 实现状态行、§10 勾选四项、新增 §10.1 P5 进度。
 - 新增本报告、[docs/RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)、[CHANGELOG.md](../CHANGELOG.md)。
 
@@ -60,7 +60,7 @@
 | 3 | 路由、DNS、FakeDNS、Sniffing、Mux/XUDP、均衡器、Observatory、Policy、stats/metrics/API、reverse 等 P4 范围通过对照测试 | ⚠️ | 已实现并通过本地测试：路由（domain/ip/port/source/sourcePort/localIP/localPort/protocol/user/attrs、geosite/geoip、domainStrategy）、Sniffing（HTTP/TLS，destOverride、排除规则、routeOnly、attrs）、Mux.Cool/XUDP、均衡器（random/roundRobin/leastLoad/leastPing，无 observatory 时按 Xray 语义回退）、Policy（超时、bufferSize、全部统计开关含 `statsUserOnline`）、stats/metrics/API（含 4 个新 RPC 与 CLI）、动态用户。测试（修复后的最终代码，即 `301d4db`）：lib **226**、integration 39、control_plane 23、p1_security 6、robustness 13 全过；`verify_control_plane.py` 16/16；新增的在线统计与 metrics 端到端脚本实测通过（§3.3）。**未实现**：DNS、FakeDNS、Observatory、reverse、Routing/Commander/Observatory gRPC 服务——这些 P4 条目不在“通过对照测试”之列 |
 | 4 | 与 Xray 同机对比：核心场景吞吐不低于基线的 90%，p50 连接建立延迟不高于 1.1 倍 | ⚠️ **不能宣布稳定通过** | 见 §4.1（12:51 构建 `20B0FA9E…`：并发 1.077x / 1.045x PASS、p50 0.900x / 0.890x PASS，**单流 0.664x / 0.622x FAIL**，多轮单流 0.577–1.329x 波动）与 §4.1a（**13:14 最终构建 `00B15A8A…` 两轮三项全 PASS**：单流 1.0171x/1.3240x 与 1.5208x/1.4629x，并发 1.0651x/1.0595x 与 1.0452x/1.0404x，p50 0.8629x/0.9968x 与 0.8377x/0.9069x）。同一 relay 代码在两个构建、不同时刻结果相反 → 只测了 SOCKS5→freedom 明文回环一个场景，单流受共享主机噪声与默认 32 KiB relay 缓冲影响，DoD 第 4 条不作稳定通过结论 |
 | 5 | 完成 fuzz 持续运行、依赖安全审计与一次外部评审，无未解决的严重/高危问题 | ⚠️（实质未满足） | 依赖审计 ✅ 全绿（§3，CI `audit` job 真实通过）。fuzz：本机确定性冒烟 300,000 输入 × 3 种子 0 panic，且 **CI 的 libFuzzer job 已在真实 runner 跑通**（6 目标共 1,152,077 次输入 0 崩溃，新增语料 1,876 单元）；但仍是每目标 ≤20 s 的短时运行，**没有持续时长 fuzz，只有 6 个 parse 级目标**；外部独立安全评审**完全未做**。`vless_enc` padding 解析整数溢出缺陷（本地配置可控，非远程未认证输入）已修复并随 `301d4db` 提交、带回归单测（§3.2）；修复尚未经独立复核 |
-| 6 | 发布 Linux（首选）、Windows、macOS 构建；文档包含架构、协议实现说明、兼容矩阵、部署与故障排查 | ⚠️ | `.github/workflows/release.yml` 配置了 7 个资产（Linux musl ×3、Windows ×2、macOS ×2）并有 `verify` job 检查命名，已核对 GitHub Release 历史：`v0.1.0`（旧命名 6 资产，workflow success）、`v0.1.1`（7 资产，workflow success）；**`v0.1.2` 的 release run 失败且只有 5/7 资产（缺两个 macOS）**，macOS job 因托管 runner 排队被取消（后续试验 run 中 darwin-amd64 构建成功，代码可编译）——见「发布历史」。`release.yml` 已加硬门禁；v0.2.0 的七资产实跑结果见「发布历史」；**从未对已发布二进制做跨平台运行冒烟**。文档：架构、设计要点、协议/传输/安全能力表、互通矩阵、未实现与已知限制已有（README）；**没有独立的部署与故障排查文档**，没有校验和/签名说明 |
+| 6 | 发布 Linux（首选）、Windows、macOS 构建；文档包含架构、协议实现说明、兼容矩阵、部署与故障排查 | ⚠️ | **发布范围 2026-12-17 修订：自 v0.2.0 起放弃 macOS，只发布 Linux（首选，musl ×3）+ Windows（×2）共 5 个资产**——`release.yml` 的 `build` 矩阵、`verify`/`release` 的资产校验均为恰好 5 个非空资产，`ci.yml` 测试矩阵去掉 macOS。已核对 GitHub Release 历史：`v0.1.0`（旧命名 6 资产）、`v0.1.1`（**7 资产，最后一个带 darwin 的版本**，workflow success）、`v0.1.2`（run 失败，仅 5/7 资产）；`v0.2.0` 首次 tag run `50000928580` 因两个 darwin job 无 runner 被取消而失败，同期 dry-run `49999879115` 7/7 构建成功（含两个 darwin，证明代码可编译）→ 见「发布历史」§9。**`v0.2.0` 最终发布成功**：run `50014723025`（08:54:05Z–08:57:26Z）validate success → 5 个构建 success → `Verify the 5 release assets` success → `Publish GitHub Release` success；Release `v0.2.0`（Pre-release，`github-actions[bot]`，2026-12-17T08:57:20Z）恰好 5 个资产（大小与 SHA-256 见 §9.1 / §9.6）。**从未对已发布二进制做各平台运行冒烟**。文档：架构、设计要点、协议/传输/安全能力表、互通矩阵、未实现与已知限制已有（README）；**没有独立的部署与故障排查文档**，没有校验和/签名说明 |
 | 7 | 建立稳定分支、发布节奏、问题响应流程和上游同步流程 | ❌ | 只有 `main` 与若干 `feat/*`；没有发布节奏文档、`SECURITY.md`、issue 模板或 SLA；上游 Xray-core 同步仅体现为对照 v1.8.20 / v26.11.9 两个固定版本，没有书面同步流程。`CHANGELOG.md` 与 `docs/RELEASE_CHECKLIST.md` 是本条的唯一新增基础工作 |
 
 **统计**：✅ 0 条；⚠️ 5 条（1、2、3、5、6）；❌ 2 条（4、7）。其中第 5 条虽标 ⚠️，但“外部评审”与“持续 fuzz”两项硬性要求均未满足，实质为未完成。
@@ -103,7 +103,7 @@
 
 - **本机实际运行**：主种子 `0x5852555354000001`：6 × 50,000 = **300,000 输入，0 panic，exit 0**（lead 复跑 2,476 ms，`tmp/p5/fuzz-smoke.json`；p5-audit-fuzz 首跑 3,107 ms，各目标 accepted 与最终 RNG 状态逐项一致）。附加种子 `0x5852555354000002` 与 `0xDEADBEEFCAFEBABE` 各 300,000 输入、0 panic（合计 900,000 输入）。输入由固定种子 SplitMix64 + 种子原文 / 单字节变异 / havoc / 全随机四阶段生成，确定性可复现。
 - **libFuzzer 本机未跑**：`cargo +nightly fuzz list` exit 0 列出 6 个目标；`cargo +nightly fuzz build sniff` 失败（`address sanitizer is not supported for this target`，Windows GNU）；`-s none` 时 `libfuzzer-sys 0.4.13` 的 C++ 运行时无法被 MinGW g++ 编译。仅用空归档桩完成 `cargo +nightly check --manifest-path fuzz/Cargo.toml --bins --locked`（exit 0，类型检查，不是链接/运行）。**本机没有产出或运行过任何 libFuzzer 二进制，没有覆盖率引导 fuzz。**
-- **CI**：`fuzz-smoke`（ubuntu + windows，稳定版，每目标 50,000 输入，上传 JSON）；`fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2，每目标 `-max_total_time=20 -runs=200000 -max_len=8192 -timeout=10`，失败时上传 artifacts/corpus）。YAML 用 PyYAML `safe_load` 校验通过。**三个新 job 已在 GitHub Actions（run 49987247616，`feat/p5-hardening` @ `301d4db`）全部真实运行并通过**：`audit` 日志 `advisories ok, bans ok, licenses ok, sources ok`；`fuzz-smoke` ubuntu 日志 `total_runs=300000 total_panics=0`（windows 亦 success）；`fuzz`（libFuzzer，ubuntu + nightly + cargo-fuzz 0.13.2）实际加载 6 个插桩模块并逐个运行：`mux_read_frame` 152,077 次输入（达 `-max_total_time=20` 时限），其余 5 个各 200,000 次（达 `-runs` 上限），合计 **1,152,077 次输入、0 崩溃、0 超时**，libFuzzer 新增覆盖语料 1,876 个单元。整个 run 10/10 job success（rustfmt、clippy、Test and build ubuntu/macos/windows、audit、fuzz-smoke ×2、interop、fuzz）。
+- **CI**：`fuzz-smoke`（ubuntu + windows，稳定版，每目标 50,000 输入，上传 JSON）；`fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2，每目标 `-max_total_time=20 -runs=200000 -max_len=8192 -timeout=10`，失败时上传 artifacts/corpus）。YAML 用 PyYAML `safe_load` 校验通过。**三个新 job 已在 GitHub Actions（run 49987247616，`feat/p5-hardening` @ `301d4db`）全部真实运行并通过**：`audit` 日志 `advisories ok, bans ok, licenses ok, sources ok`；`fuzz-smoke` ubuntu 日志 `total_runs=300000 total_panics=0`（windows 亦 success）；`fuzz`（libFuzzer，ubuntu + nightly + cargo-fuzz 0.13.2）实际加载 6 个插桩模块并逐个运行：`mux_read_frame` 152,077 次输入（达 `-max_total_time=20` 时限），其余 5 个各 200,000 次（达 `-runs` 上限），合计 **1,152,077 次输入、0 崩溃、0 超时**，libFuzzer 新增覆盖语料 1,876 个单元。整个 run 10/10 job success（rustfmt、clippy、Test and build ubuntu/macos/windows、audit、fuzz-smoke ×2、interop、fuzz）。同一提交 `134b792` 的 push CI run **49999808090** 同样 10/10 success（当时仍含 `Test and build (macos-latest)`）；`v0.2.0` 首次 tag 的 push CI run `50000928611` 为 failure——仅 `Test and build (macos-latest)` 无 runner 被取消，其余 9 个 job success。**追加「放弃 macOS」提交 `af364ed` 后 CI 测试矩阵为 ubuntu + windows（去掉 macOS 测试 job），该提交的两次 CI——分支 push run `50014687815`（4m23s）与 tag `v0.2.0` push run `50014723151`（4m1s）——均 9/9 job 全部 success**。
 - **已动态复现并已修复的真实缺陷（fuzz 报告 §3.1 第 5 条 / §8）**：`tmp/p5/fuzz-report.md`（13:05 版）记录的是**修复前状态**（其中“未修复/建议修复”的表述针对 p5-audit-fuzz 13:04 交稿时的代码）。lead 随后在 `src/protocol/vless_enc.rs` 落地修复并随 `301d4db` 提交（详见本节末尾「修复情况」）。修复前的复现与影响如下：`src/protocol/vless_enc.rs:430` 的 `max_len += std::cmp::max(rule.from, rule.to);` 使用未检查的 `i64` 加法。`PaddingSpec::parse` 允许任意有符号 64 位整数的 lens 规则，循环结束后才检查 `max_len > 65553`。p5-audit-fuzz 用人工定向构造的约 249 KB 配置串（合法 X25519 密钥 + 首段 `100-35-35` + 9224 条 `.50-0-0.1-0-999999999999999` 规则）复现：
   - **复现 A（panic）**：开启 `overflow-checks` 的构建（debug / `cargo test` / fuzz harness 的 release profile）下，`ServerInstance::parse` 与 `ClientInstance::parse` 均 panic：`attempt to add with overflow`（`tmp/p5/logs/probe-vless-padding-overflowchecked.log`）；9223 条同规则时被正常拒绝。
   - **复现 B（release 回绕绕过）**：关闭溢出检查的普通 release 构建下，同一输入使 `max_len` 回绕为负，`max_len > 65553` 不成立，超限配置被**接受**（`tmp/p5/logs/probe-vless-padding.log`：`ACCEPT Server/Client 9224 huge lens rules`）。
@@ -236,7 +236,7 @@
 - 传输：XHTTP `xmux` / `downloadSettings` / HTTP/3 / 自定义 `xPaddingObfsMode`；finalmask 的 `udp`、`transform` 与其它 mask 类型；VLESS Encryption `xorpub`/`random`/xdrive。
 - 安全层：ECH；REALITY 的 `xver`、unix `dest`、`mldsa65*`；TLS `verifyPeerCertByName` / `useSystemCA`；`ocspStapling` 等仅接受不执行。REALITY 已认证客户端使用自造 server flight，抗主动探测弱于 Xray 官方实现。
 - 控制面：`RoutingService`、`Commander`、`ObservatoryService`、gRPC Reflection；metrics 无 `memstats` / pprof，`observatory` 恒 `null`；gRPC API 仅明文 h2c，`HandlerService` 只支持用户增删；policy 仅 level 0；`-format` CLI 不存在。
-- 运维/工程：外部安全评审、72 小时稳定性实跑、跨平台 release 真实构建、真机 CDN/抗探测评估、校验和/签名、`SECURITY.md`、部署与故障排查文档、稳定分支与发布/响应/上游同步流程。
+- 运维/工程：外部安全评审、72 小时稳定性实跑、已发布 5 个资产的运行冒烟（`v0.2.0` 发布已由 run `50014723025` 确认；macOS 自 v0.2.0 起不再是支持平台）、真机 CDN/抗探测评估、项目自有的校验和/签名与发布文档、`SECURITY.md`、部署与故障排查文档、稳定分支与发布/响应/上游同步流程。
 
 ## 7. 已知风险与后续建议
 
@@ -245,10 +245,10 @@
 | P0 | Xray 作客户端 → x-rust 作 VLESS 服务端低频卡住至探针超时（8 次完整整跑 1152 个方向中 9 个失败，占全部 VLESS 方向约 4.8%；两版 Xray、`tls`/`ws`/`ws-tls` 均出现；定向复测 1/96） | 另立任务：debug 日志 + 抓包复现，检查服务端 TLS/WS 读路径、首包调度与握手超时；修复后把互通整跑连续多次纳入发布门禁 | 需要运行时间与后续开发，本次未做 |
 | P0 | 外部独立安全评审未做（DoD-5） | 由项目方聘请第三方评审密码学使用、TLS/REALITY、解析器与内存安全；预留问题修复与复审时间 | 否，需外部人员 |
 | P1 | 单流冷启动吞吐跨时刻不稳定：12:51 构建 0.664x/0.622x FAIL，13:14 构建两轮 1.017–1.521x PASS；诊断显示默认 32 KiB relay 缓冲是主因（`bufferSize=128` 使冷流 +38%、64 MiB 单连接 +30%） | 评估把默认 relay 缓冲提到 128 KiB（需评估每连接瞬时内存与 `bufferSize` 语义、完整回归与复测）；在空载专用机用原生压测器与更长单流（64–512 MiB、≥ 15 次）复测；降低每块 `elapsed()`/原子/定时器开销 | 部分（调优可在仓库内做；取证需专用机与时间） |
-| 已关闭（待独立复核） | **`vless_enc::PaddingSpec::parse` 整数溢出（已动态复现，已由 lead 修复并随 `301d4db` 提交）**：修复前 debug/overflow-checks 构建 panic、release 构建回绕后接受超限配置；超大 padding 在握手路径的后果为静态推断 | 已做：`max_len` 改 `i128` 累加；拒绝负值与超过 `1 << 30` 的单值；`rand_between` 改 `checked_sub` + `saturating_add`；票证秒数限制 `0..=65535`；新增两个回归单测（`cargo test --lib vless_enc` 5/5）；全量测试 lib 226 / 39 / 23 / 6 / 13、fmt、clippy 通过；release 重建为 `00B15A8A…`（13:14:39）并复跑 fuzz_smoke 0 panic。待做：独立复核、在最终二进制上复跑互通与基准、提交入库 | 已修复（lead 落地）；独立复核与最终二进制复跑未做 |
+| 已关闭（待独立复核） | **`vless_enc::PaddingSpec::parse` 整数溢出（已动态复现，已由 lead 修复并随 `301d4db` 提交）**：修复前 debug/overflow-checks 构建 panic、release 构建回绕后接受超限配置；超大 padding 在握手路径的后果为静态推断 | 已做：`max_len` 改 `i128` 累加；拒绝负值与超过 `1 << 30` 的单值；`rand_between` 改 `checked_sub` + `saturating_add`；票证秒数限制 `0..=65535`；新增两个回归单测（`cargo test --lib vless_enc` 5/5）；全量测试 lib 226 / 39 / 23 / 6 / 13、fmt、clippy 通过；release 重建为 `00B15A8A…`（13:14:39）并复跑 fuzz_smoke 0 panic。已提交入库（`301d4db`）；待做：独立动态复核、在 `00B15A8A` 构建上补跑互通与稳定性（对等基准已两轮复跑）、把复现输入加入 fuzz 语料 | 已修复（lead 落地）；独立复核与最终二进制复跑未做 |
 | P1 | fuzz 仅 6 个 parse 级目标、每目标 ≤20 s 的短时 libFuzzer（CI 已跑通），无持续 fuzz 与持久语料；padding 溢出复现输入只在单测中，未加入 fuzz 种子 | 设夜间/定时长跑并缓存语料；调大 `-max_len` 或加入结构化长输入；增加握手级 target（TLS/REALITY 解析器、mux 状态机）；把约 249 KB 复现输入纳入回归语料 | 短时已由 CI 覆盖；持续 fuzz 需 CI/专用机 |
 | P1 | 72 小时稳定性实跑未做；`stability_smoke.py` / `bench.py` 的端口选择在 Windows 默认动态端口范围下有缺陷 | 修复 `free_port()` 避开临时端口范围；在专用机跑 ≥ 72 h 并记录 RSS/句柄曲线 | 72 h 需常驻机器与时间 |
-| P1 | 发布流水线可靠性：`v0.1.2` 的 release run 失败、Release 仅 5/7 资产（macOS job 因 GitHub 托管 runner 排队被取消；后续试验 run 中 darwin-amd64 构建成功，代码可编译）；`release.yml` 已加硬门禁；v0.2.0 七资产实跑结果见「发布历史」；从未对已发布二进制做跨平台运行冒烟；MSRV 1.85 只声明未在 1.85 工具链实测 | macOS runner 可用时在发布提交上 `workflow_dispatch`/打 tag 实跑并确认 7 个非空资产；下载各资产做 `--version`、`check`、最小 echo 冒烟；Release Notes 写明 Rust ≥ 1.85、升级说明与已知限制；加 MSRV 1.85 CI job | 需 GitHub Actions（macOS runner 可用性非本仓库可控） |
+| P1 | 发布流水线可靠性：`v0.1.2` 与 `v0.2.0` 首次 tag（`134b792`）的 release run 均因 macOS job 长期无 runner 被取消而失败（`v0.1.2` 只手动补发 5/7 资产）；**已决定自 v0.2.0 起放弃 macOS、改为 5 个资产**并更新 `release.yml`（validate / 5×build / verify `always()` / release 再校验恰好 5 个非空资产 / 手写说明 / `0.x` 自动 prerelease+make_latest=false）；**`v0.2.0` 最终 5 资产版已于 run `50014723025` 成功发布**（见 §9.6）；但从未对已发布二进制做各平台运行冒烟；MSRV 1.85 只声明未在 1.85 工具链实测；macOS 不再是支持平台（v0.1.1 是最后带 darwin 的版本） | 下载 5 个已发布的 Linux/Windows 资产做 `--version`、`check`、最小 echo 冒烟；Release Notes / CHANGELOG 写明放弃 macOS、Rust ≥ 1.85、升级说明与已知限制；加 MSRV 1.85 CI job | 发布已由 GitHub Actions 完成（run `50014723025`）；各架构资产的运行冒烟需对应真机或自托管 runner；macOS 支持为产品决策，已决定放弃 |
 | P2 | 真机 CDN 下的 XHTTP/WS/gRPC 实测、REALITY 与 TLS 指纹抗主动探测评估未做 | 在真实 CDN 与受控探测环境评估；继续改进 REALITY 已认证 flight 与指纹保真度 | 否，需外部环境 |
 | P2 | 文档与流程缺口：部署/故障排查、`SECURITY.md`、校验和/签名、稳定分支、发布节奏、问题响应与上游同步流程 | 1.0 前补齐 `docs/DEPLOY.md` / `SECURITY.md`、在 release 流程加 checksums 与签名、约定发布节奏与响应时限 | 可写文档，流程需项目方决定 |
 | P2 | 依赖面：RustSec 每日更新、10 个重复大版本 warning、cargo-audit 本机未做 yanked 校验 | 保持 fail-closed、出现新 advisory 时升级而非 ignore；逐步收敛重复版本；CI 上 cargo-audit 默认行为覆盖 yanked | 后续维护 |
@@ -273,15 +273,89 @@
 > 注：`tmp/p5/perf-report.md` 已于 13:06 更新：§9「最终二进制复验」是最终结论（12:51:43 构建 `20B0FA9E…`，含 lead 全部 metrics / statsUserOnline / policy 改动；运行期间二进制 SHA-256 五次核对未变）；§0–§8 是更早构建的留痕，文中出现的旧顶层路径（如 `tmp/p5/bench-compare.json`、`tmp/p5/xray-interop.json`、`tmp/p5/stability-*-long.json`）现已归档到 `tmp/p5/build-0944-c225/`。本报告 §4–§5 的最终数字直接取自已核对的顶层 `*-final.json`，与 perf-report §9 一致。
 **v0.2.0 新增证据（`tmp/review/`，未跟踪）**：`perf.md`（13:14 构建 `00B15A8A…` 的性能、内存、单流诊断总报告）、`bench-compare-00B15A8A.json/.log`、`bench-compare-00B15A8A-run2.json/.log`、`memory-footprint.json`、`memory_probe.py`、`single-stream-diag.json`、`single_stream_diag.py`、`docs-gh-run-49987247616.json`（`gh run view --json`：10 个 job success 及时间戳）、`docs-gh-{release-runs,releases,release-v0.1.2,release-v0.1.1,release-v012-run}.json`（发布历史与 v0.1.2 / v0.1.1 资产）、`readiness.md`（生产就绪评审）、`security-release.md`（安全与发布评审）。
 
-## 9. 发布历史与七资产门禁（v0.2.0 新增）
+## 9. 发布历史、macOS 的放弃与 5 资产门禁（2026-12-17 19:50 定稿；`v0.2.0` 已发布）
+
+### 9.1 发布历史一览
 
 | 版本 | 日期（UTC） | 资产 | release 流水线 | 备注 |
 | --- | --- | ---: | --- | --- |
-| `v0.1.0` | 2026-12-16T02:02Z | 6（旧命名：4 个 Linux tar.gz / 2 个 Windows zip；`x86_64-unknown-linux-musl`/`aarch64-apple-darwin` 等当时未构建） | run 49697920164 success | 首个预览版 |
-| `v0.1.1` | 2026-12-16T06:24Z | **7**（`x-rust-linux-amd64/arm64/armv7`、`x-rust-windows-amd64.exe/arm64.exe`、`x-rust-darwin-amd64/arm64`） | run 49733920496 success | 首个完整 7 资产的正式 Release（发布者 `github-actions[bot]`）；`main` 当前仍停在此版本的 `74dbec2` |
-| `v0.1.2` | 2026-12-16T14:14Z | **5**（缺 `x-rust-darwin-amd64`、`x-rust-darwin-arm64`） | run **49808261139 failure** | 5 个构建 job success；两个 macOS job 在 13:46:29Z 启动后约 15 分钟未分配到 runner（`runnerName` 空、无 step 执行记录）于 14:01:31Z 被 cancelled；`Verify the 7 release assets` 与 `Publish GitHub Release` 被 skipped；Release 由维护者手动补发（`target_commitish=main`、发布者非 bot），说明为「macOS 资产本次未构建（GitHub macOS runner 排队超时，已按维护者要求跳过）」 |
-| `v0.2.0` 预览版 | 2026-12-17 | 目标 **7**（完整，含 darwin） | 见下 | 取代仅 5/7 资产的 `v0.1.2`；P5 硬化改动 `301d4db` + 版本号与发布说明 |
+| `v0.1.0` | 2026-12-16T02:02Z | 6（旧命名：4 个 Linux tar.gz / 2 个 Windows zip） | run 49697920164 success | 首个预览版 |
+| `v0.1.1` | 2026-12-16T06:24Z | **7**：`x-rust-linux-amd64/arm64/armv7`、`x-rust-windows-amd64.exe/arm64.exe`、`x-rust-darwin-amd64/arm64` | run 49733920496 success | **最后一个带 darwin 资产的版本**（发布者 `github-actions[bot]`）；历史版本，不再维护；`main` 当前仍停在此版本之后的 `74dbec2` |
+| `v0.1.2` | 2026-12-16T14:14Z | **5**（缺 `x-rust-darwin-amd64`、`x-rust-darwin-arm64`） | run **49808261139 failure** | 5 个构建 job success；两个 macOS job 启动后约 15 分钟未分配到 runner（`runnerName` 空、无 step 执行记录）被 cancelled；`verify` / `publish` skipped；Release 由维护者手动补发（说明：「macOS 资产本次未构建（GitHub macOS runner 排队超时，已按维护者要求跳过）」）；仍是 GitHub 上当前 `isLatest=true` 的正式 Release（非 prerelease） |
+| `v0.2.0` 首次 tag（`134b792`） | 2026-12-17 | 期望 7（当时仍含 darwin） | run **50000928580** attempt 1：**failure**；lead `rerun --failed` 的 attempt 2：仍失败；attempt 3 放弃并取消 | attempt 1（13:28–13:43Z）与 attempt 2（16:28–16:43Z）中两个 darwin job 始终 queued、`runnerName` 空，最终被 cancelled；`verify` failure、`Publish` skipped；该 tag 与其 release run 已删除（tag push 的 CI run `50000928611` 亦为 failure：仅 `Test and build (macos-latest)` 无 runner 被取消，其余 9 个 job success）；提交放弃 macOS 的 `af364ed` 后重新打 tag |
+| `v0.2.0` 预览版（最终） | 2026-12-17 | **5**（全部成功）：`x-rust-linux-amd64`、`x-rust-linux-arm64`、`x-rust-linux-armv7`、`x-rust-windows-amd64.exe`、`x-rust-windows-arm64.exe` | **run 50014723025 success**（tag push `v0.2.0` → `af364ed`，08:54:05Z–08:57:26Z；validate success → 5 个构建 success → `Verify the 5 release assets` success → `Publish GitHub Release` success） | 发布为 **Pre-release**（`prerelease=true`、`make_latest=false`），发布者 `github-actions[bot]`，published 2026-12-17T08:57:20Z；GitHub 上的 Latest 仍为 `v0.1.2`（5 资产、非 prerelease）；`v0.2.0` 自身 5/5 资产齐全，作为推荐预览版取代不完整的 `v0.1.2`；**自 v0.2.0 起放弃 macOS**；正文取自手写 `docs/release-notes/v0.2.0.md`（9,696 字符）|
 
-- **macOS 失败原因已定位为 runner 可用性，不是编译失败**：后续 `workflow_dispatch` run 49814731578（分支 `ci/macos-v0.1.2`，sha `12e12e6`）中 `darwin-amd64` 构建 **success**，`darwin-arm64` 再次因无 runner 被 cancelled；该 run 整体记为 cancelled。另一 run 49808261139 的 5 个 Linux/Windows job 均 success。
-- **`release.yml` 已加硬门禁（lead 修改）**：`verify` job 以 `if: always()` 在上游任何构建失败/取消时仍运行，并因缺少资产而失败；`release` job 在发布前再次校验**恰好 7 个非空资产**；发布说明优先取 `docs/release-notes/<tag>.md` 手写文件并设置 `make_latest`。因此「构建取消却被人工补发降级版」不会再被流水线认可为自动发布。
-- **v0.2.0 七资产实跑结果**：待实跑结果（lead 将在 dry-run / tag 后提供 run 结果；本报告与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) §7 届时补入 run id、各资产大小与结论）。在结果出来前，**不能把 v0.2.0 的七个资产记为已验证**；1.0 仍不可发布。
+### 9.2 关键证据：macOS 代码可编译，失败在托管 runner 可用性
+
+- **同期 dry-run 7/7 成功（历史事实）**：`workflow_dispatch` 的 release dry-run run **49999879115**（`feat/p5-hardening` @ `134b792`，2026-12-17T07:20:51Z→07:25:23Z，`dry_run=true`）中 `validate` success、7 个构建全部 success：`x-rust-darwin-arm64` 07:21:03–07:24:17Z、`x-rust-darwin-amd64` 07:21:05–07:23:18Z（各约 2–3 分钟），Linux ×3 与 Windows ×2 同样 success；`Verify the 7 release assets` success（7 个资产字节数：`x-rust-linux-amd64` 13,082,336、`x-rust-linux-arm64` 11,193,408、`x-rust-linux-armv7` 10,537,212、`x-rust-windows-amd64.exe` 14,278,144、`x-rust-windows-arm64.exe` 12,238,848、`x-rust-darwin-amd64` 12,009,464、`x-rust-darwin-arm64` 11,284,688）；`Publish GitHub Release` 按 dry-run 设计 skipped（`evidence: tmp/review/docs-gh-run-49999879115.json`）。该次 7 资产记录是**历史事实**：随后按用户要求改为 5 资产，`release.yml` 不再构建 darwin。
+- 更早的旁证：`workflow_dispatch` run 49814731578（分支 `ci/macos-v0.1.2`，sha `12e12e6`）中 `darwin-amd64` 构建 **success**，`darwin-arm64` 再次因无 runner 被 cancelled；`v0.1.2` 的 run 49808261139 中 5 个 Linux/Windows job 全部 success。
+- 结论：两个 darwin target（`x86_64-apple-darwin`、`aarch64-apple-darwin`）在拿到 macOS runner 时都能编译出资产；失败模式固定为「macOS job 排队 15 分钟后被取消、`runnerName` 为空、0 步执行」，而同时段 Linux/Windows runner 正常。**问题是 GitHub 托管 macOS runner 的长期不可用/排队，不是编译失败**——发布流水线无法可靠产出 darwin 资产。
+
+### 9.3 决定：自 v0.2.0 起放弃 macOS（darwin）平台支持
+
+- **范围**：v0.2.0 起不再提供 `x-rust-darwin-amd64` / `x-rust-darwin-arm64` 构建资产；`ci.yml` 测试矩阵不再包含 `macos-latest`；macOS 不再是受支持平台（不验证、不修复该平台问题）。`v0.1.1` 是最后一个带 darwin 资产的版本，已被 `v0.1.2`、`v0.2.0` 的 Linux/Windows 资产在功能上取代，不再维护或补发。
+- **理由**：与其发布一个会随机缺两个资产的版本（`v0.1.2` 手动补发 5/7、`v0.2.0` 首次 tag 两轮 attempt 均失败），不如明确收窄平台范围、保证每次发布资产完整。
+- **用户影响**：macOS 用户应停留在历史版本 `v0.1.1`（其功能范围远早于 v0.2.0，不含 P5 的控制面/审计/修复）或自行从源码构建（不受支持）；Linux / Windows 用户使用 v0.2.0 的 5 个资产。该决定由用户指示、lead 执行；`CHANGELOG.md` 与 `docs/release-notes/v0.2.0.md` 由 lead 同步写明。
+
+### 9.4 `release.yml` 的 5 资产门禁（已提交于 `af364ed`，并在 `v0.2.0` tag 上实跑通过）
+
+- `validate`：tag 名与 `Cargo.toml` 版本一致；`docs/release-notes/v<version>.md` 必须存在且非空；`0.x` 自动 `prerelease=true`、`make_latest=false`（否则 `prerelease=false`、`make_latest=true`）。
+- `build`：矩阵为 5 个 target——Linux musl ×3（`cross`，`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` / `armv7-unknown-linux-musleabihf`）+ Windows ×2（原生，`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`）；`timeout-minutes: 45`；env 中删除 `ASSET_DARWIN_*`。
+- `verify`（job 名 `Verify the 5 release assets`）：`needs: build`、`if: always()`，聚合 artifact 后检查**恰好 5 个非空资产**、名字与上表完全一致、无多余文件；任何构建失败/取消都会让它失败。
+- `release`（`Publish GitHub Release`）：`needs: [verify, validate]`；仅 tag push、非 dry-run 且 `verify` success 时运行；**发布前再次校验恰好 5 个非空资产**；`body_path: docs/release-notes/<tag>.md`，标题 `X-Rust <tag>`，`prerelease` / `make_latest` 取自 `validate` 输出，`fail_on_unmatched_files`。
+- **最终状态（2026-12-17 19:50 定稿）**：`ci.yml` / `release.yml` 的 5 资产改动已提交于 `af364ed` 并推送；旧 tag `v0.2.0`（`9fe83cd…`，指向 `134b792`）与其 release run `50000928580` 已删除；新 annotated tag `v0.2.0`（`432c170`）指向 `af364ed`。release run **`50014723025` success**（详见 §9.6）；`af364ed` 上的 CI run **`50014687815`（分支 push）与 `50014723151`（tag push）均 9/9 job success**。此后只有一个 docs-only 同步提交（本报告所在提交），不改变 tag、代码或已发布资产。
+
+### 9.5 相关证据文件（`tmp/review/`，未跟踪）
+
+`docs-gh-run-49999879115.json`（dry-run 10 个 job 及时间戳）、`docs-gh-run-49999808090.json`（`134b792` push CI 10/10）、`docs-gh-run-50000928611.json`（tag push CI：macos job cancelled）、`docs-gh-{release-runs,releases,release-v0.1.2,release-v0.1.1,release-v012-run}.json`（较早抓取的 release 列表与 v0.1.x 资产）。注意：run 50000928580 在 tag 被删除后 `gh run view` 返回 404，其失败细节（attempt 1/2 的 darwin job 排队与取消、verify failure、Publish skipped）来自 lead 的观察与上表记录，未在本目录保留独立 JSON。
+
+
+### 9.6 最终发布记录：`v0.2.0`（2026-12-17 19:50 核对）
+
+**提交与 tag**：分支 `feat/p5-hardening` 的 `af364ed`（`release: drop macOS (darwin) target for v0.2.0; ship 5 assets`）→ annotated tag `v0.2.0`（tag 对象 `432c170cd7301d9a2bbdc9fb8591780735744076`，peeled `af364edacc8f27328b4ebcbfdd2d75b8dcae9e2b`），`git ls-remote` 已核对；`refs/heads/main` 仍为 `74dbec2`。
+
+**release run `50014723025`**（event `push` tag `v0.2.0`，`completed / success`，3m21s，2026-12-17T08:54:05Z 起）：
+
+| job | 结论 | 开始 – 完成（UTC） |
+| --- | --- | --- |
+| Validate version and release notes | success | 08:54:08 – 08:54:11 |
+| Build x-rust-linux-amd64 (`x86_64-unknown-linux-musl`) | success | 08:54:13 – 08:55:50 |
+| Build x-rust-linux-arm64 (`aarch64-unknown-linux-musl`) | success | 08:54:32 – 08:56:34 |
+| Build x-rust-linux-armv7 (`armv7-unknown-linux-musleabihf`) | success | 08:54:16 – 08:56:01 |
+| Build x-rust-windows-amd64.exe (`x86_64-pc-windows-msvc`) | success | 08:54:13 – 08:56:49 |
+| Build x-rust-windows-arm64.exe (`aarch64-pc-windows-msvc`) | success | 08:54:13 – 08:56:53 |
+| Verify the 5 release assets | success | 08:56:56 – 08:57:04 |
+| Publish GitHub Release | success | 08:57:07 – 08:57:26 |
+
+`validate` 的日志输出（`gh run view --log` 核对）：`Cargo.toml version: 0.2.0`、`Release notes: docs/release-notes/v0.2.0.md`、`Publish as prerelease=true make_latest=false`。
+
+**Release（`GET /repos/kaydencevioletvz39-cmd/X-Rust/releases/tags/v0.2.0`，2026-12-17 16:58 CST 核对）**
+
+- `tag_name=v0.2.0`、`name="X-Rust v0.2.0"`、`prerelease=true`、`draft=false`、`published_at=2026-12-17T08:57:20Z`、`author=github-actions[bot]`、URL <https://github.com/kaydencevioletvz39-cmd/X-Rust/releases/tag/v0.2.0>。
+- 正文为手写 `docs/release-notes/v0.2.0.md`（`body_path`，9,696 字符）：包含平台变更（自 v0.2.0 起放弃 macOS、5 个资产）、升级前必读（`policy` 统计开关缺省 `false`、`handshake` 60 s、Rust ≥ 1.85）、已知限制与未审计声明、验证结果、同一提交上的发布经过说明；发布正文中没有任何未填写的占位符。
+- `GET /repos/.../releases/latest` 返回 **`v0.1.2`**（`prerelease=false`）——`v0.2.0` 作为 Pre-release 没有顶替 Latest；GitHub 上 Latest 正式版仍是只有 5/7 资产的 `v0.1.2`，`v0.2.0` 是推荐的预览版并声明取代 `v0.1.2`。
+
+**Release 附件（恰好 5 个，全部 `state=uploaded`；大小单位字节；SHA-256 取自 GitHub Release API 的 `digest` 字段，由 GitHub 对上传内容计算）**
+
+| 资产 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `x-rust-linux-amd64` | 13,082,336 | `483fb01ab0fa32d9570421578a4c2fa1827b9e5ae6c86b0ba15aa59fcf674cb3` |
+| `x-rust-linux-arm64` | 11,193,408 | `256c90b1498263ef9ac41847a2ad3de60dbb3af3190060ed19bd937b5421cdb5` |
+| `x-rust-linux-armv7` | 10,537,212 | `24774948e2f1843090cc3cdcf2d0269c91e0e1e6b4ad825d647135b30455f2d9` |
+| `x-rust-windows-amd64.exe` | 14,278,144 | `f3a73767b5ea686e516de9dc726596a596e91728939d43878249d63022f56c75` |
+| `x-rust-windows-arm64.exe` | 12,238,848 | `553b52e17df86509deeea4e5b670e2cd391c05938817e1a658e15863e5104ee4` |
+
+未提供 `checksums.txt` 或签名/证明文件；需要核对时可用 GitHub Release API 返回的 `digest` 与上表比对。**未对已发布资产做下载后运行冒烟**（`--version` / `check` / 最小 echo 均未在 Linux/Windows 真机或自托管 runner 上对附件执行；本机测试用的是自编译的 Windows x64 release/debug 构建）。
+
+**最终发布提交 `af364ed` 的 CI（采集自 GitHub Actions API）**
+
+- run `50014687815`（`push` 分支 `feat/p5-hardening`，08:53:52Z 起，4m23s）：**success**。
+- run `50014723151`（`push` tag `v0.2.0`，08:54:05Z 起，4m1s）：**success**。
+- 两次运行均为 **9 个 job 全部 success**：`rustfmt`、`clippy`、`Test and build (ubuntu-latest)`、`Test and build (windows-latest)`、`Dependency audit (cargo-deny + cargo-audit)`、`Parser fuzz smoke (deterministic, ubuntu-latest)`、`Parser fuzz smoke (deterministic, windows-latest)`、`Xray-core interop (v1.8.20 and v26.11.9)`、`cargo-fuzz smoke (libFuzzer, ubuntu-latest)`。此前 `301d4db`（run `49987247616`）与 `134b792`（run `49999808090`）的 10/10（含 `Test and build (macos-latest)`）为历史记录；`134b792` 首次 tag 的 run `50000928611` 仅因 `macos-latest` 测试 job 被取消而 failure（其余 9 个 success）。
+
+**遗留说明**
+
+1. 上述发布结果通过 `gh api` / `gh run view` 核对：Release 元数据、附件清单、大小与摘要来自 GitHub API；未逐一下载附件。
+2. tag 之后追加的 docs-only 同步提交只改 `README.md`、`docs/**`（含本报告、发布检查单、ROADMAP、TEAM）；不改变 tag、代码或已发布资产。该 docs-only 提交的 CI run 以 GitHub Actions 页面为准。
+3. `main` 仍为 `74dbec2`（`0.1.1`），P5 与 `v0.2.0` 仅在 `feat/p5-hardening` 分支与 `v0.2.0` tag 上；是否合入 `main`、何时将 `v0.2.0` 提升为 Latest 由维护者决定。
+4. 证据文件（`tmp/p5/`，未跟踪）：`release-50014723025.json`（release run 的 job 列表）、`gh-release-v0.2.0.json`（Release API 原始响应，含 `digest`）、`gh-release-latest.json`（`releases/latest` 仍为 `v0.1.2`）、`ci-50014687815.json`、`ci-50014723151.json`（最终 CI job 列表）、`ci-oldtag-50000928611.json`（旧 tag 的 CI）。更早的 `tmp/review/docs-gh-*.json` 为 16:48 之前抓取的状态快照，当时 `v0.2.0` 尚未发布，仅作历史留痕；发布结论以 `tmp/p5/` 中 16:58 之后抓取的文件为准。

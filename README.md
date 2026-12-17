@@ -8,13 +8,14 @@
 - 示例配置：[examples/client.json](examples/client.json)、[examples/server.json](examples/server.json)、[examples/xrayr-xray-core.json](examples/xrayr-xray-core.json)
 - 协议兼容性与缺口以本 README 为准
 
-> **状态：v0.2.0 预览版（2026-12-17，分支 `feat/p5-hardening` @ `301d4db`，含控制面补齐、依赖审计、fuzz 与基准验证）—— 能用，但不是 Xray 的功能超集，也不是 1.0，且未经独立安全审计。**
+> **状态：v0.2.0 预览版（2026-12-17，分支 `feat/p5-hardening`，代码提交 `301d4db` + 版本号/发布门禁 `134b792` + 放弃 macOS、改为 5 资产 `af364ed`（annotated tag `v0.2.0`，2026-12-17 发布为 Pre-release）；含控制面补齐、依赖审计、fuzz 与基准验证）—— 能用，但不是 Xray 的功能超集，也不是 1.0，且未经独立安全审计。自 v0.2.0 起仅支持 Linux（amd64 / arm64 / armv7）与 Windows（amd64 / arm64），不再提供 macOS 构建。**
 > 核心代理协议（VLESS、VMess、Trojan、Shadowsocks，含 Mux.Cool/XUDP、VLESS Encryption `mlkem768x25519plus` native 模式、Shadowsocks 2022 relay 与 SIP003 插件）、常用传输（RAW/TCP、WS、HTTPUpgrade、gRPC、h2、XHTTP、mKCP、QUIC、DomainSocket、finalmask 的 TCP 子集）、安全层（TLS + uTLS 风格指纹、REALITY、XTLS Vision padding 模式）以及控制面（Xray 兼容的 access/error 日志、流量统计与按用户在线 IP、`/debug/vars` metrics 导出、gRPC API）已与真实 Xray-core **v1.8.20 / v26.11.9** 双向互通；互通矩阵存在低频间歇性超时（见[已知限制](#已知限制与注意事项)）。Hysteria2、WireGuard、TUN、ECH 等尚未实现，详见[未实现与已知限制](#未实现与已知限制)。把当前版本称为“支持 Xray 所有协议”是不准确的。
 >
-> P5 交付内容、DoD 对照与剩余项见 [docs/P5_REPORT.md](docs/P5_REPORT.md)，发布门禁见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。v0.2.0 取代 2026-12-16 的 `v0.1.2`（该版 Release 仅 5/7 资产，缺 macOS 两个，详见 [docs/P5_REPORT.md](docs/P5_REPORT.md)「发布历史」）；`main` 仍停在 `v0.1.1` 的 `74dbec2`，尚未合入 P5。
+> P5 交付内容、DoD 对照与剩余项见 [docs/P5_REPORT.md](docs/P5_REPORT.md)，发布门禁见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。v0.2.0 是面向 Linux ×3 + Windows ×2 共 **5 个预编译资产**的预览版，取代 2026-12-16 的 `v0.1.2`（该版只发了 5 个资产、缺 macOS 两个，属不完整发布）作为推荐预览版，详见 [docs/P5_REPORT.md](docs/P5_REPORT.md)「发布历史」。**macOS（darwin）支持自 v0.2.0 起放弃**：不再提供 `x-rust-darwin-*` 资产，CI 也不再跑 macOS 测试；`v0.1.1` 是最后一个带 darwin 资产的版本（历史版本，不再维护）。原因见[支持平台](#支持平台)。`main` 仍停在 `v0.1.1` 之后的 `74dbec2`，P5 尚未合入 `main`。
 
 ## 目录
 
+- [支持平台](#支持平台)
 - [特性概览](#特性概览)
 - [快速开始](#快速开始)
 - [配置参考](#配置参考)
@@ -25,9 +26,27 @@
 - [工程化：CI、发布与基准](#工程化ci发布与基准)
 - [License](#license)
 
+## 支持平台
+
+**自 v0.2.0 起，X-Rust 只支持 Linux 与 Windows，放弃 macOS（darwin）平台。**
+
+| 平台 | v0.2.0 起的支持状态 | 预编译资产 | 说明 |
+| --- | --- | --- | --- |
+| Linux x86_64 / aarch64 / armv7（musl 静态） | ✅ 支持 | `x-rust-linux-amd64`、`x-rust-linux-arm64`、`x-rust-linux-armv7` | 首选平台；CI 在 `ubuntu-latest` 跑全部测试与互通矩阵；发布用 `cross` 构建静态 musl 二进制 |
+| Windows x86_64 / arm64（MSVC） | ✅ 支持 | `x-rust-windows-amd64.exe`、`x-rust-windows-arm64.exe` | 本机开发/验证环境（Windows 11 x64 + Rust 1.100.1）；CI 在 `windows-latest` 跑测试 |
+| macOS（x86_64 / Apple Silicon） | ❌ **自 v0.2.0 起不再支持** | 无（`x-rust-darwin-amd64` / `x-rust-darwin-arm64` 已从发布矩阵删除） | 不再提供 darwin 构建资产；CI 测试矩阵不再包含 macOS；不在 macOS 上验证或修复问题 |
+| 其它（FreeBSD、移动端 FFI 等） | — | 无 | 从未提供 |
+
+**为什么放弃 macOS**：GitHub 托管的 macOS runner 长期不可用/排队，导致发布流水线反复无法产出 darwin 资产——
+- `v0.1.2` 的 release run `49808261139`：Linux ×3、Windows ×2 构建 success，两个 darwin job 在队列里约 15 分钟未分配到 runner（`runnerName` 为空、无任何 step 执行）后被 cancelled，`verify` / `publish` 被跳过，Release 只手动补发了 5 个资产；
+- `v0.2.0` 首次 tag（`134b792`）的 release run `50000928580`：attempt 1（13:28–13:43Z）与 lead 手动 `rerun --failed` 的 attempt 2（16:28–16:43Z）中两个 darwin job 始终 queued、最终被取消，`verify` failure、`Publish` skipped；
+- 而同期 `workflow_dispatch` 的 release **dry-run** run `49999879115`（`134b792`，16:20Z 触发）中 `x-rust-darwin-amd64` 与 `x-rust-darwin-arm64` **都构建成功**（各约 2–3 分钟），verify 检查 7 个资产通过（darwin-amd64 12,009,464 字节、darwin-arm64 11,284,688 字节）——**证明 macOS 代码本身可编译，问题是 GitHub 托管 macOS runner 的可用性，而不是编译失败**。
+
+**决定**：与其发布一个会随机缺两个资产的版本，不如自 v0.2.0 起明确放弃 macOS 支持。v0.2.0 只发布 **5 个资产**（Linux ×3 + Windows ×2）；`release.yml` 的 `verify` 与 `release` 硬性校验"恰好 5 个非空资产"；`ci.yml` 的测试矩阵去掉 `macos-latest`。**`v0.1.1` 是最后一个带 darwin 资产的版本**（历史版本，不再维护、不再补发）。仍在使用 macOS 的用户应停留在 `v0.1.1`（其代码与兼容性范围远早于 v0.2.0），或自行从源码构建——但 macOS 不再是受支持平台，相关构建/运行问题不在维护范围内。从 `v0.1.1` 迁移到 v0.2.0 时请改用 Linux 或 Windows 资产；`policy` 统计开关缺省值改为 `false`、`handshake` 默认 60 秒、Rust ≥ 1.85 等升级注意事项见 [CHANGELOG.md](CHANGELOG.md) 与 v0.2.0 Release Notes。
+
 ## 特性概览
 
-验证环境：Windows，Rust 1.100.1（最低支持 Rust 1.85，`Cargo.toml` 的 `rust-version`）；对照内核为 Xray-core **v1.8.20 与 v26.11.9**（官方 Windows x64 发布包）。CI 在 ubuntu-latest 上同样运行互通矩阵。
+验证环境：Windows，Rust 1.100.1（最低支持 Rust 1.85，`Cargo.toml` 的 `rust-version`）；对照内核为 Xray-core **v1.8.20 与 v26.11.9**（官方 Windows x64 发布包）。CI 在 `ubuntu-latest` 上同样运行互通矩阵。**v0.2.0 起 CI 测试矩阵为 `ubuntu-latest` + `windows-latest`，不含 macOS**（v0.2.0 之前的历史 CI run 曾包含 `macos-latest`）。
 
 ### 协议
 
@@ -393,19 +412,19 @@ python tests\xray_interop.py --version both --json target\xray-interop.json
 python scripts\verify_control_plane.py
 ```
 
-Linux / macOS 上同样的命令用 `export` 与 `/` 路径即可；`tests/xray_interop.py` 与 `scripts/*.py` 只用 Python 标准库，会自动补 `.exe` 后缀并识别平台。
+Linux 上同样的命令用 `export` 与 `/` 路径即可（脚本本身是跨平台 Python，会自动补 `.exe` 后缀并识别平台；但 macOS 自 v0.2.0 起不在支持范围，见[支持平台](#支持平台)）。
 
 ### 最近一次验证结果
 
 **v0.2.0 验证结果（2026-12-17）**
 
-- 代码：`feat/p5-hardening` @ `301d4db`（已推送）＋ 版本号升至 `0.2.0`；`main` 仍 `74dbec2`。
-- CI（GitHub Actions，真实托管 runner）：run **49987247616**（push `feat/p5-hardening`）**10/10 个 job 全部 success**：`rustfmt`、`clippy`、`Test and build`（ubuntu / macos / windows）、`Dependency audit (cargo-deny + cargo-audit)`、`Parser fuzz smoke`（ubuntu + windows）、`Xray-core interop (v1.8.20 and v26.11.9)`、`cargo-fuzz smoke (libFuzzer, ubuntu-latest)`。
+- 代码：`feat/p5-hardening` 分支；P5 硬化 `301d4db` → 版本号/发布说明/release 门禁提交 `134b792`（`release: v0.2.0 (preview)`，已推送）→ **`af364ed`（`release: drop macOS (darwin) target for v0.2.0; ship 5 assets`）**：`release.yml` 只构建/校验 5 个资产、`ci.yml` 测试矩阵去掉 macOS、`CHANGELOG.md` 与 `release-notes/v0.2.0.md` 同步；已推送并打 annotated tag **`v0.2.0`**（`432c170` → `af364ed`）。`main` 仍 `74dbec2`，未合入。本 README 所属的 docs-only 同步提交在 tag 之后，只更新文档，不改变 tag、代码或已发布资产。
+- CI（GitHub Actions，真实托管 runner）：`301d4db` 的 run **49987247616** 与 `134b792` 的 run **49999808090** 均为 **10/10 个 job 全部 success**（当时测试矩阵仍含 `Test and build (macos-latest)`）：`rustfmt`、`clippy`、`Test and build`（ubuntu / macos / windows）、`Dependency audit (cargo-deny + cargo-audit)`、`Parser fuzz smoke`（ubuntu + windows）、`Xray-core interop (v1.8.20 and v26.11.9)`、`cargo-fuzz smoke (libFuzzer, ubuntu-latest)`。**自放弃 macOS 的提交起，CI 测试矩阵改为 ubuntu + windows：`test` job 少一个 macos 任务（原 10 个 job 中去掉 `Test and build (macos-latest)`），其余不变；**最终发布提交 `af364ed` 的两次 CI（分支 push run `50014687815`、tag push run `50014723151`）均为 9/9 job success**（rustfmt、clippy、Test and build ubuntu、Test and build windows、Dependency audit、Parser fuzz smoke ubuntu、Parser fuzz smoke windows、Xray-core interop、cargo-fuzz smoke libFuzzer）。** 附：`v0.2.0` tag 首次指向 `134b792` 时的 push CI run `50000928611` 因 `Test and build (macos-latest)` 无 runner 被取消而为 failure（其余 9 个 job success）——这是放弃 macOS 的直接触发因素之一。
 - 本机（Windows 11 + Rust 1.100.1）release 二进制：12:51:43 的 `20B0FA9E…`（12,833,792 字节，全部 P5 功能改动）与 13:14:39 的 `00B15A8A…`（12,835,328 字节，仅多出 `vless_enc` padding 溢出修复 + 2 个回归单测）。性能/内存/稳定性取自 13:14 构建（与 12:51 同一份 relay 数据面代码）；`cargo test --locked` 的 lib **226** / integration 39 / control_plane 23 / p1_security 6 / robustness 13 在 13:14 修复后全过，fmt、clippy `-D warnings` 通过。
 
 | 检查 | 结果 |
 | --- | --- |
-| CI 全部门禁 | **10/10 success**（见上；日志核对：`audit` job 输出 `advisories ok, bans ok, licenses ok, sources ok`） |
+| CI 全部门禁 | `301d4db`（run 49987247616）与 `134b792`（run 49999808090）：**10/10 success**（含当时的 macos-latest 测试；日志核对：`audit` job 输出 `advisories ok, bans ok, licenses ok, sources ok`）。**最终发布提交 `af364ed`：run 50014687815（分支）与 run 50014723151（tag `v0.2.0`）均 9/9 success**（测试矩阵 ubuntu + windows） |
 | `cargo test --locked`（本机，修复后） | lib **226**（含 `vless_enc` 2 个 padding 溢出回归单测）/ integration **39** / control_plane **23** / p1_security **6** / robustness **13**，0 failed |
 | `cargo fmt --all --check` / `cargo clippy --locked --all-targets -- -D warnings` | 本机通过；CI `rustfmt`、`clippy` job 亦通过 |
 | `cargo build --locked --release` | 本机通过：`20B0FA9E…`（12,833,792 字节）→ `00B15A8A…`（12,835,328 字节）；`--version` 随 0.2.0 升版 |
@@ -585,25 +604,29 @@ scripts/
 - `.github/workflows/ci.yml`：
   - `rustfmt`：`cargo fmt --all --check`
   - `clippy`：`cargo clippy --locked --all-targets -- -D warnings`（无 `-A` 放行，告警即失败）
-  - `test`（ubuntu / macos / windows）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、`--test robustness`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
+  - `test`（**v0.2.0 起 ubuntu / windows**；此前含 macOS，历史 CI run 中的 `Test and build (macos-latest)` 即由此而来，自放弃 macOS 的提交起移除）：`cargo test --lib`、`--test integration`、`--test control_plane`、`--test p1_security`、`--test robustness`、debug/release 构建、Python 辅助脚本语法、`scripts/verify_control_plane.py`
   - `interop`（ubuntu）：下载 Xray-core v1.8.20 与 v26.11.9 官方发布包，跑完整互通矩阵；用 `setup-go` 提供 Go 以运行离线 REALITY dest（`tests/reality_dest`），并额外用 `--version 26.11.9 … p1-` 跑一遍 P1 块、用 `xhttp` 过滤跑一遍 XHTTP 块（含 `stream-up`/`stream-one` 双向）
   - `audit`（ubuntu）：`cargo deny --color never check`（advisories / bans / licenses / sources，`deny.toml`、`ignore = []`）+ `cargo audit --color never --deny warnings`，工具钉在 cargo-deny 0.22.3 / cargo-audit 0.23.0
   - `fuzz-smoke`（ubuntu + windows，稳定版）：构建 `fuzz_smoke` 并每目标 50,000 输入（确定性冒烟）
   - `fuzz`（ubuntu + nightly + cargo-fuzz 0.13.2）：对 `cargo +nightly fuzz list` 的 6 个目标逐个 `cargo fuzz run … -- -max_total_time=20 -runs=200000 -max_len=8192 -timeout=10`，失败时上传 `fuzz/artifacts/` 与 `fuzz/corpus/`
-  - 以上 7 个 job（含 `test` 的 3 个矩阵任务共 10 个）在 run 49987247616 上全部 success；v0.2.0 的最终提交（版本号/branch 变更）将再跑一遍 CI
-- `.github/workflows/release.yml`：推送 `v*` 标签（或 `workflow_dispatch` 的 dry-run）构建并发布 7 个预编译资产，文件名固定：
+  - run 49987247616（`301d4db`）与 run 49999808090（`134b792`）上，以上 job 连同当时仍存在的 `Test and build (macos-latest)` 共 10 个全部 success。**放弃 macOS 的提交之后**：`test` 矩阵只保留 ubuntu / windows，job 总数变为 9 个（rustfmt、clippy、Test and build ubuntu、Test and build windows、Dependency audit、Parser fuzz smoke ubuntu、Parser fuzz smoke windows、Xray-core interop、cargo-fuzz smoke）；**最终发布提交 `af364ed`：run 50014687815（分支 push）与 run 50014723151（tag push）均 9/9 job 全部 success**
+- `.github/workflows/release.yml`：**v0.2.0 起只构建并发布 5 个预编译资产（Linux ×3 + Windows ×2；macOS 自 v0.2.0 起不再支持）**。推送 `v*` 标签，或 `workflow_dispatch`（`dry_run` 默认 true 的 dry-run），触发流水线：
 
-  | 资产 | Rust target |
-  | --- | --- |
-  | `x-rust-linux-amd64` | `x86_64-unknown-linux-musl` |
-  | `x-rust-linux-arm64` | `aarch64-unknown-linux-musl` |
-  | `x-rust-linux-armv7` | `armv7-unknown-linux-musleabihf` |
-  | `x-rust-windows-amd64.exe` | `x86_64-pc-windows-msvc` |
-  | `x-rust-windows-arm64.exe` | `aarch64-pc-windows-msvc` |
-  | `x-rust-darwin-amd64` | `x86_64-apple-darwin` |
-  | `x-rust-darwin-arm64` | `aarch64-apple-darwin` |
+  | 资产 | Rust target | 构建方式 |
+  | --- | --- | --- |
+  | `x-rust-linux-amd64` | `x86_64-unknown-linux-musl` | `cross`（静态 musl） |
+  | `x-rust-linux-arm64` | `aarch64-unknown-linux-musl` | `cross`（静态 musl） |
+  | `x-rust-linux-armv7` | `armv7-unknown-linux-musleabihf` | `cross`（静态 musl） |
+  | `x-rust-windows-amd64.exe` | `x86_64-pc-windows-msvc` | 原生 `cargo build` |
+  | `x-rust-windows-arm64.exe` | `aarch64-pc-windows-msvc` | 原生 `cargo build` |
 
-  Linux 三个资产是静态 musl 二进制，与 XrayR-rs `install.sh` 下载的 `x-rust-linux-<arch>`（`amd64` / `arm64` / `armv7`）同名，可直接被其安装脚本使用；`verify` job 会检查恰好产出这 7 个名字。
+  Linux 三个资产是静态 musl 二进制，与 XrayR-rs `install.sh` 下载的 `x-rust-linux-<arch>`（`amd64` / `arm64` / `armv7`）同名，可直接被其安装脚本使用。流水线的 job：
+  - `validate`：校验 tag 与 `Cargo.toml` 版本一致、`docs/release-notes/v<version>.md` 存在（手写发布说明为必需）；对 `0.x` 版本自动置 `prerelease=true`、`make_latest=false`（正式版则 `prerelease=false`、`make_latest=true`）。
+  - `build`：上述 5 个 target 的矩阵（`timeout-minutes: 45`）；每个 job 上传一个以资产名命名的 artifact，`if-no-files-found: error`。
+  - `verify`：`needs: build`、`if: always()`，聚合 artifact 并检查**恰好 5 个非空资产、名字与上表完全一致、无多余资产**；任一构建失败或被取消都会让 `verify` 失败（不再出现"缺资产却绿灯"的部分成功）。
+  - `release`：`needs: [verify, validate]`，仅当 tag push、非 dry-run 且 `verify` success 时运行；**发布前再次校验恰好 5 个非空资产**；说明取自 `docs/release-notes/<tag>.md`（`body_path`），标题 `X-Rust <tag>`，`prerelease` / `make_latest` 取自 `validate` 输出，`fail_on_unmatched_files`。
+  - **状态（已发布）**：annotated tag `v0.2.0`（`432c170` → `af364ed`）的 release run **`50014723025` success**（2026-12-17T08:54:05Z 起，3m21s）：`validate` success（`prerelease=true`、`make_latest=false`）→ 5 个构建 success → `Verify the 5 release assets` success → `Publish GitHub Release` success。Release **`v0.2.0`**（名称 `X-Rust v0.2.0`）已发布为 **Pre-release**（`draft=false`，published 2026-12-17T08:57:20Z，发布者 `github-actions[bot]`），附件恰好 5 个：`x-rust-linux-amd64` 13,082,336 B、`x-rust-linux-arm64` 11,193,408 B、`x-rust-linux-armv7` 10,537,212 B、`x-rust-windows-amd64.exe` 14,278,144 B、`x-rust-windows-arm64.exe` 12,238,848 B；各附件的 `sha256` 摘要见 [docs/P5_REPORT.md](docs/P5_REPORT.md) §9.6。GitHub 的 `releases/latest` 仍为 `v0.1.2`（非 prerelease），即 `v0.2.0` 是 Pre-release、没有顶替 Latest。
+  - **历史**：`v0.1.0`/`v0.1.1`/`v0.1.2` 及 `301d4db`、`134b792` 时代的 `release.yml` 曾把 macOS 两个 target 列入矩阵（共 7 个资产名字）。`v0.1.1` 成功产出全部 7 个资产（最后一个带 darwin 的版本）；`v0.1.2` 因两个 macOS job 无 runner 被取消只发出 5 个资产；`v0.2.0` tag 首次指向 `134b792` 的 run `50000928580` 同样因 macOS runner 长期排队（attempt 1 13:28–13:43Z、attempt 2 16:28–16:43Z 均被取消）而失败。同期 dry-run run `49999879115`（`workflow_dispatch`，`134b792`）曾 7/7 构建成功（darwin-amd64、darwin-arm64 均 success，verify 通过、Publish 按 dry-run 设计 skipped），证明 macOS 代码可编译，问题是 GitHub 托管 macOS runner 的可用性——这是自 v0.2.0 起放弃 macOS 的原因。详见[支持平台](#支持平台)。
 - `scripts/verify_control_plane.py`：只用构建好的 `x-rust` 验证 XrayR-rs 风格配置的 `check`/`run`、access 日志（用 XrayR-rs 解析器的 Python 移植断言字段）、`x-rust api` 的统计读取/reset 与 `RestartLogger`、`AlterInbound` 的 `AddUser`/`RemoveUser`（对实现了 `UserStore` 的 VLESS 入站返回成功）以及 `--version`，共 16 项检查。
 - `scripts/bench.py`：回环吞吐（单流 + 并发）与连接建立延迟（p50/p95/p99），输出 `BENCH_RESULT <json>`。
 - `scripts/stability_smoke.py`：持续建连/回显并采样 RSS，默认 72 小时，可用 `--seconds` 缩短为冒烟。注意：在 Windows 默认动态端口范围较小（如 1024–15000）的机器上，脚本用 `bind(0)` 选的监听端口可能与客户端临时端口冲突，且高频短连接长跑会耗尽临时端口——这只影响压测客户端，不是 x-rust 报错；高频长跑请降低频率或使用非临时端口段。
@@ -611,7 +634,7 @@ scripts/
   - `scripts/bench_compare.py`：x-rust 与真实 Xray-core 的对等回环基准（相同 SOCKS→freedom 配置、同一个 echo 与压测器、7 轮交替引擎顺序取中位），输出 `BENCH_COMPARE_RESULT <json>`，按 DoD 判定单流吞吐 / 32 并发吞吐 / p50 连接延迟；只覆盖明文 SOCKS→freedom，不代表 TLS/REALITY/Vision 场景。
   - `deny.toml` + CI `audit` job：`cargo-deny 0.22.3`（advisories / bans / licenses / sources，`ignore = []`，禁止 OpenSSL/native-tls）+ `cargo-audit 0.23.0 --deny warnings`。首次审计的 2 条 advisory（`curve25519-dalek 4.1.3` RUSTSEC-2026-0620、`rustls-pemfile 2.2.0` RUSTSEC-2025-0134）已通过依赖升级根治：`x25519-dalek 3.0.0 → curve25519-dalek 5.1.0`、移除 `rustls-pemfile` 改用 `rustls::pki_types::pem::PemObject`；`rust-version` 随之升到 1.85。
   - `fuzz/` + CI `fuzz-smoke`（ubuntu + windows，稳定版确定性冒烟，每目标 50,000 输入）与 `fuzz`（ubuntu + nightly + cargo-fuzz，每目标 20 秒 / 200,000 runs 上限）job：6 个 cargo-fuzz 目标（`sniff`、`http_framing`、`http_authority`、`address_targets`、`mux_read_frame`、`vless_enc_parse`）与共享 harness crate `x-rust-fuzz-harness`（含 `fuzz_smoke` 二进制）。本机 Windows 不能构建 libFuzzer，本机只做确定性冒烟与 `cargo +nightly check`；**libFuzzer 已在 CI（ubuntu）真实跑通：6 个目标共 1,152,077 次输入、0 崩溃，新增语料 1,876 个单元**（`mux_read_frame` 152,077 次达 20 s 时限，其余 5 个各 200,000 次达上限；`vless_enc` padding 溢出缺陷由人工定向探针发现并已修复，其复现输入目前只在 Rust 单测中，未加入 fuzz 语料）。
-  - **P5 状态 / v0.2.0 预览版**：控制面补齐（metrics / statsUserOnline / policy 默认值）、依赖审计、fuzz 目标与 CI 门禁、对等基准、内存/体积对比与短时稳定性冒烟已落地；CI 10/10 通过。**仍未解决 / 未完成**：VLESS 服务端（Xray 作客户端 → x-rust 作服务端）间歇性约 15.5 s 超时待排查；单流吞吐在 13:14 构建两轮全过但跨时刻不稳定（12:51 同代码 0.664x / 0.622x），DoD 第 4 条不作稳定通过结论；外部独立安全评审、72 小时稳定性实跑、真机 CDN 与抗主动探测评估未做；七资产发布流水线在 P5 提交上的最终构建结果见 [docs/P5_REPORT.md](docs/P5_REPORT.md)「发布历史」与 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) §7。**1.0 尚不具备发布条件。**
+  - **P5 状态 / v0.2.0 预览版**：控制面补齐（metrics / statsUserOnline / policy 默认值）、依赖审计、fuzz 目标与 CI 门禁、对等基准、内存/体积对比与短时稳定性冒烟已落地；`301d4db` 与 `134b792` 上 CI 10/10 通过（含当时的 macOS 测试），最终发布提交 `af364ed` 的 CI 为 9/9（run 50014687815 / 50014723151），`v0.2.0` 的 release run `50014723025` success：5 个资产齐全、`verify` 与 `Publish` 成功（Pre-release，`make_latest=false`）。**仍未解决 / 未完成**：VLESS 服务端（Xray 作客户端 → x-rust 作服务端）间歇性约 15.5 s 超时待排查；单流吞吐在 13:14 构建两轮全过但跨时刻不稳定（12:51 同代码 0.664x / 0.622x），DoD 第 4 条不作稳定通过结论；外部独立安全评审、72 小时稳定性实跑、真机 CDN 与抗主动探测评估未做；发布流水线已改为 **5 资产（Linux ×3 + Windows ×2）**，自 v0.2.0 起放弃 macOS 支持；v0.2.0 的发布记录（run 50014723025、5 个资产大小与 GitHub 计算的 SHA-256）见 [docs/P5_REPORT.md](docs/P5_REPORT.md) §9 与 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) §7。**1.0 尚不具备发布条件。**
 
 ## License
 

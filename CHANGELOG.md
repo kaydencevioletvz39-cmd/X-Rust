@@ -11,7 +11,7 @@
 
 ## [0.2.0] - 2026-12-17
 
-**预览版（Pre-release）。** `v0.2.0` 是 P5「硬化与发布」的交付版本，基于分支 `feat/p5-hardening`（代码提交 `301d4db` + 本文件所在版本号/发布门禁提交）。它把 GitHub 上早先只发布了 5/7 资产的 `v0.1.2`（仅版本号提交 `d876954`）与其全部代码改动重新打包，并新增 P5 的控制面补齐、依赖审计、fuzz、发布门禁、对等基准与文档。**本版本取代 `v0.1.2`，并自本版本起放弃 macOS（darwin）平台：发布资产固定为 5 个（Linux musl ×3、Windows ×2），CI 测试矩阵不再包含 macOS（原因见下方 Changed「平台范围」）。**
+**预览版（Pre-release）。** `v0.2.0` 是 P5「硬化与发布」的交付版本，基于分支 `feat/p5-hardening`（代码提交 `301d4db` → 版本号/发布门禁/Release Notes `134b792` → 放弃 macOS、改为 5 资产 `af364ed`；annotated tag `v0.2.0` `432c170` → `af364ed`）。`v0.2.0` 已于 2026-12-17T08:57:20Z 由 release run `50014723025` 发布为 **Pre-release**（`prerelease=true`、`make_latest=false`），5 个资产全部产出（大小与 SHA-256 见 docs/P5_REPORT.md §9.6）。它把 GitHub 上早先只发布了 5/7 资产的 `v0.1.2`（仅版本号提交 `d876954`）与其全部代码改动重新打包，并新增 P5 的控制面补齐、依赖审计、fuzz、发布门禁、对等基准与文档。**本版本取代 `v0.1.2`，并自本版本起放弃 macOS（darwin）平台：发布资产固定为 5 个（Linux musl ×3、Windows ×2），CI 测试矩阵不再包含 macOS（原因见下方 Changed「平台范围」）。**
 
 > **升级前必读（行为变化）**：`policy` 统计开关的缺省值改为 `false`（与 Xray 一致）。只写 `"stats": {}` 的配置升级到 `v0.2.0` 后将**不再产生任何流量计数器 / access 日志 email 归属**，必须在 `policy.levels."0"` 与 `policy.system` 中显式打开需要的开关（见下方 Changed 第一条）。`handshake` 默认超时由 4 秒改为 60 秒。最低 Rust 版本变为 **1.85**。
 
